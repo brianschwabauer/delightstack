@@ -1,5 +1,22 @@
 # @delightstack/database
 
+## 3.2.0
+
+### Minor Changes
+
+- 33eed4a: - Each `db_name` gets its own worker. Tabs on the same `db_name` still share one SharedWorker, and a tab on another org no longer takes over the other tabs' worker, so two tabs on two orgs both stay live.
+  - `setScope()` to another `db_name` unhooks the client from the old worker and releases it, then connects to the new one. It no longer switches other tabs.
+  - Two `DatabaseClient`s with different `db_name`s in one tab now work independently.
+  - A write still in flight when the client leaves a worker gets up to 2 seconds to finish, then rejects with `scope_changed` (409) instead of never settling.
+  - New `headers` option: sent on every request the client and its worker make (reads, writes, sync, the offline queue, background refreshes, `fetch`, `uploadImage`). Use `headers: { 'Org-ID': org_id }` to name the org. `setScope()` accepts `{ headers }` too.
+  - `signOut({ databases })` now tells a tab that has one of those databases open to drop it, instead of that tab reopening it empty and showing empty lists.
+
+### Patch Changes
+
+- 75efc13: ListHandle: live pushes keep landing after `refresh()`, or after a query change that was answered once while the subscription was still connecting. The one-shot claimed a newer sequence token than the worker's subscription knew, so every later push was dropped as stale and the list froze until a reload.
+
+  `db.update()` accepts patches again for a table typed only as `Database.Table` (such as the one `defineImageTable()` returns). 3.1.0's readonly-field check read every key of an erased table as readonly, so each field of the patch was typed `never`.
+
 ## 3.1.0
 
 ### Minor Changes

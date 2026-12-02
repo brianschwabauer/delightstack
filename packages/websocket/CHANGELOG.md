@@ -1,5 +1,17 @@
 # @delightstack/websocket
 
+## 2.4.0
+
+### Minor Changes
+
+- ab7acba: `connect(room, { query })` appends query params to the connection URL in dev, in prod and to an explicit `url`. Use `ws.connect(org_id, { query: { org: org_id } })` to name the org, which the default auth resolver reads as `?org=`.
+
+### Patch Changes
+
+- Updated dependencies [75efc13]
+- Updated dependencies [33eed4a]
+  - @delightstack/database@3.2.0
+
 ## 2.3.0
 
 ### Minor Changes
