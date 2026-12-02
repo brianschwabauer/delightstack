@@ -7,6 +7,7 @@ import {
 	idbBatch,
 	idbPutIfPresent,
 	deleteDatabase,
+	databaseChannelName,
 	SIBLING_DELETE_TIMEOUT_MS,
 	type SyncMeta,
 	type CachedEntity,
@@ -138,6 +139,12 @@ export interface WorkerInitConfig {
 	 * rather than the server's row.
 	 */
 	offline?: boolean;
+	/**
+	 * Headers sent on every request the worker makes (see
+	 * `DatabaseClientConfig.headers`). Every `init()` replaces them — tabs on
+	 * the same database share the worker, and the last one to init wins.
+	 */
+	headers?: Record<string, string>;
 	/**
 	 * Injectable clock/timer/jitter for the outbox (tests). Like
 	 * {@link WorkerInitConfig.idb_factory}, this never crosses a Comlink
@@ -641,6 +648,26 @@ export class DatabaseWorker {
 	#tombstones = new Map<string, { updated_at: number; at: number }>();
 	/** Identifies this worker instance on {@link #channel}. */
 	readonly #instance_id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+	/** Sent on every request (`WorkerInitConfig.headers`); replaced by each `init()`. */
+	#headers: Record<string, string> = {};
+
+	/**
+	 * Every request the worker makes goes through here, so none of them misses
+	 * the configured headers. Per-request headers win over configured ones,
+	 * whatever the case of their names.
+	 */
+	#request(
+		path: string,
+		init?: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> },
+	): Promise<Response> {
+		const configured = Object.entries(this.#headers);
+		if (configured.length === 0) return init ? fetch(path, init) : fetch(path);
+		const headers = new Headers(init?.headers);
+		for (const [name, value] of configured) {
+			if (!headers.has(name)) headers.set(name, value);
+		}
+		return fetch(path, { ...init, headers });
+	}
 
 	// -----------------------------------------------------------------------
 	// Lifecycle
@@ -650,6 +677,9 @@ export class DatabaseWorker {
 		// A fresh init un-wipes: after a sign-out wipe, the next sign-in
 		// re-initializes and the worker must come back to life normally.
 		this.#wiped = false;
+		// Before the early return below: a tab joining a running worker (or a
+		// client re-initializing) brings the headers its requests need now.
+		this.#headers = { ...config.headers };
 
 		// A SharedWorker is initialized by EVERY connecting tab. Re-running init
 		// for the same database would discard in-memory sync state (and any
@@ -981,19 +1011,22 @@ export class DatabaseWorker {
 		let response: Response;
 		try {
 			if (row.operation === 'create') {
-				response = await fetch(base, {
+				response = await this.#request(base, {
 					method: 'POST',
 					headers: { ...headers, 'Content-Type': 'application/json' },
 					body: JSON.stringify(row.patch ?? {}),
 				});
 			} else if (row.operation === 'update') {
-				response = await fetch(`${base}/${row.id}`, {
+				response = await this.#request(`${base}/${row.id}`, {
 					method: 'PATCH',
 					headers: { ...headers, 'Content-Type': 'application/json' },
 					body: JSON.stringify(row.patch ?? {}),
 				});
 			} else {
-				response = await fetch(`${base}/${row.id}`, { method: 'DELETE', headers });
+				response = await this.#request(`${base}/${row.id}`, {
+					method: 'DELETE',
+					headers,
+				});
 			}
 		} catch {
 			// A network-level failure (offline, DNS, aborted) — always retryable.
@@ -1104,7 +1137,7 @@ export class DatabaseWorker {
 			if (operation.operation === 'create') {
 				await this.#removeFromIndex(entity_type, id);
 			} else {
-				const response = await fetch(`/api/${entity_type}/${id}`);
+				const response = await this.#request(`/api/${entity_type}/${id}`);
 				if (scope !== this.#scope) return;
 				if (response.status === 404) {
 					await this.#removeFromIndex(entity_type, id);
@@ -1350,7 +1383,7 @@ export class DatabaseWorker {
 	#openChannel(db_name: string): void {
 		if (typeof BroadcastChannel === 'undefined') return;
 		this.#channel?.close();
-		const channel = new BroadcastChannel(`delight-db-${db_name}`);
+		const channel = new BroadcastChannel(databaseChannelName(db_name));
 		// Node exposes `unref` — never keep a process alive for this channel.
 		(channel as unknown as { unref?: () => void }).unref?.();
 		channel.onmessage = (event: MessageEvent) => {
@@ -1677,7 +1710,7 @@ export class DatabaseWorker {
 
 			let body: SyncResponse | undefined;
 			try {
-				const response = await fetch(`/api/sync`, {
+				const response = await this.#request(`/api/sync`, {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({ entity: entity_request }),
@@ -1990,7 +2023,7 @@ export class DatabaseWorker {
 		if (this.#outbox) return this.#createQueued(entity_type, data, state);
 		const scope = this.#scope;
 
-		const response = await fetch(`/api/${entity_type}`, {
+		const response = await this.#request(`/api/${entity_type}`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(data),
@@ -2114,7 +2147,7 @@ export class DatabaseWorker {
 		// PATCH to server
 		let server_entity: Record<string, unknown>;
 		try {
-			const response = await fetch(`/api/${entity_type}/${id}`, {
+			const response = await this.#request(`/api/${entity_type}/${id}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(data),
@@ -2176,7 +2209,7 @@ export class DatabaseWorker {
 
 		// DELETE on server
 		try {
-			const response = await fetch(`/api/${entity_type}/${id}`, {
+			const response = await this.#request(`/api/${entity_type}/${id}`, {
 				method: 'DELETE',
 			});
 			if (!response.ok) {
@@ -3020,7 +3053,7 @@ export class DatabaseWorker {
 			}
 		}
 		const scope = this.#scope;
-		const response = await fetch(`/api/${entity_type}${qs ? '?' : ''}${qs}`);
+		const response = await this.#request(`/api/${entity_type}${qs ? '?' : ''}${qs}`);
 		if (!response.ok) {
 			throw await transferableFromResponse(response, `List ${entity_type} failed`);
 		}
@@ -3071,7 +3104,7 @@ export class DatabaseWorker {
 		if (!state) return undefined;
 		const scope = this.#scope;
 
-		const response = await fetch(`/api/${entity_type}/${id}`);
+		const response = await this.#request(`/api/${entity_type}/${id}`);
 		const abandoned = () => scope !== this.#scope;
 		if (response.status !== 404 && !response.ok) {
 			throw await transferableFromResponse(response, `Get ${entity_type}/${id} failed`);

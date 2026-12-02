@@ -207,6 +207,14 @@ export function deleteDatabase(
 }
 
 /**
+ * The BroadcastChannel the workers of one database talk on: commit
+ * invalidations, and the `wiped` message that makes a worker drop everything.
+ */
+export function databaseChannelName(db_name: string): string {
+	return `delight-db-${db_name}`;
+}
+
+/**
  * How long a sibling delete may block before sign-out gives up on it. A
  * database another tab still holds open blocks forever (that tab has no reason
  * to release it — it is not the one signing out), and sign-out must not hang.
@@ -244,6 +252,23 @@ export async function deleteSiblingDatabases(
 	}
 
 	const targets = [...new Set(names)].filter((name) => !!name && name !== current);
+	// A sibling can be open in another tab's worker (one worker per database).
+	// The delete's `versionchange` makes that worker close its connection, but
+	// on its own the worker would lazily reopen an empty database and keep
+	// answering from sync state that no longer exists. Tell it the database
+	// was wiped, exactly as a peer of the same database is told.
+	if (typeof BroadcastChannel !== 'undefined') {
+		for (const name of targets) {
+			const channel = new BroadcastChannel(databaseChannelName(name));
+			try {
+				channel.postMessage({ type: 'wiped', source: 'sibling-delete' });
+			} catch {
+				// Nothing listening can be told; the delete still goes ahead.
+			} finally {
+				channel.close();
+			}
+		}
+	}
 	await Promise.all(
 		targets.map((name) => {
 			let timer: ReturnType<typeof setTimeout> | undefined;

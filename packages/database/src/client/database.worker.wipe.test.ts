@@ -458,6 +458,35 @@ describe('deleteSiblingDatabases() — the per-org sign-out sweep', () => {
 		expect(names).toContain(bystander);
 	});
 
+	it('a sibling open in another tab’s worker is deleted, and that worker drops it instead of reopening it empty', async () => {
+		const { deleteSiblingDatabases } = await import('./database.idb.js');
+		const server = await createTestServer();
+		server.create('item', { name: 'org b row' });
+		vi.stubGlobal('fetch', bridgeFetchToServer(server));
+		// Another tab, on another org: its own worker over its own database.
+		db_name = `org-${scope}-other-tab`;
+		const other_tab = await createWorker();
+		await other_tab.sync();
+		expect(await searchAllIds(other_tab)).toHaveLength(1);
+
+		// Not stuck: the delete's `versionchange` closes the other worker's
+		// connection.
+		await deleteSiblingDatabases(`org-${scope}-signing-out`, [db_name]);
+		expect(await databaseExists()).toBe(false);
+
+		// Give the BroadcastChannel 'wiped' message time to deliver.
+		await tick();
+		await new Promise((resolve) => setTimeout(resolve, 25));
+
+		// The other worker is inert, as on a same-database wipe. Reopening an
+		// empty database would answer from sync state that no longer exists.
+		await expect(
+			other_tab.list('item', { limit: 10, source: 'client' }),
+		).rejects.toThrow();
+		expect(await databaseExists()).toBe(false);
+		await other_tab.destroy();
+	});
+
 	it('filters the enumeration when given a predicate', async () => {
 		const { deleteSiblingDatabases } = await import('./database.idb.js');
 		const current = `scoped-${scope}-current`;

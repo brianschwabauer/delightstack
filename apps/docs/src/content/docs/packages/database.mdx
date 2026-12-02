@@ -153,6 +153,30 @@ export type AppDatabase = DatabaseClient<typeof tables>;
 - **Props:** type `db` props with the `AppDatabase` alias above instead of repeating
   `DatabaseClient<typeof tables>` in every component.
 
+### Multiple orgs in different tabs
+
+A user can keep one tab on org A and another on org B, with both tabs fully live.
+
+- **One worker per `db_name`.** Scope `db_name` per org. Tabs on the same org share one
+  SharedWorker; a tab on another org gets its own.
+- **`headers` name the org.** Cookies are shared by every tab, so name the org on every request
+  with `headers: { 'Org-ID': org_id }`. It covers the worker's reads, writes, sync and offline
+  queue, and the client's own `fetch` calls.
+- **The websocket names it in the URL.** A WebSocket cannot send headers:
+  `ws.connect(org_id, { query: { org: org_id } })`.
+- **Take the org from the URL** (a route param or `?org=`), not from a cookie or localStorage.
+  Those are shared across tabs, so the last tab to switch would move every tab.
+
+```typescript
+const db = new DatabaseClient({
+	tables,
+	db_name: `app:${org_id}`,
+	headers: { 'Org-ID': org_id },
+	fetch,
+});
+await ws.connect(org_id, { query: { org: org_id } });
+```
+
 ## 5. Entity-backed forms
 
 Every entity carries its table's form wiring (`entity.form.field` / `entity.form.schema`). Hand the

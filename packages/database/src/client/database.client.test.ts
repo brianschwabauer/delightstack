@@ -163,17 +163,48 @@ let worker: FakeWorker;
 /** Resolves `acquireWorker()` — a test can hold it to keep `init()` in flight. */
 let worker_ready: Promise<void>;
 
+/** Workers by `db_name` (one per database); a name not listed gets `worker`. */
+const named_workers = new Map<string, FakeWorker>();
+
+/**
+ * Holds per name, counted like the real module: the hold is taken when the
+ * acquire starts. A release below zero is recorded, never hidden.
+ */
+const holders = new Map<string, number>();
+const over_released: string[] = [];
+
 const fake_init_module = {
-	acquireWorker: async () => {
+	acquireWorker: vi.fn(async (name: string, _dev?: boolean) => {
+		holders.set(name, (holders.get(name) ?? 0) + 1);
 		await worker_ready;
-		return worker;
-	},
-	getWorker: async () => worker,
-	releaseWorker: vi.fn(),
+		return named_workers.get(name) ?? worker;
+	}),
+	getWorker: async (name: string, _dev?: boolean) => named_workers.get(name) ?? worker,
+	releaseWorker: vi.fn((name: string) => {
+		const count = holders.get(name) ?? 0;
+		if (count === 0) over_released.push(name);
+		else holders.set(name, count - 1);
+	}),
 	resetWorker: vi.fn(),
 	isWorkerShared: () => false,
-	workerHolders: () => 1,
+	workerHolders: (name: string) => holders.get(name) ?? 0,
 };
+
+/** Whether `promise` settles within `ms` (a hang fails the test instead of timing it out). */
+async function settlesWithin(promise: Promise<unknown>, ms = 3000): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const settled = await Promise.race([
+		promise.then(
+			() => true,
+			() => true,
+		),
+		new Promise<boolean>((resolve) => {
+			timer = setTimeout(() => resolve(false), ms);
+		}),
+	]);
+	clearTimeout(timer);
+	return settled;
+}
 
 const client = evaluateRunes(
 	readFileSync(join(here, 'database.client.svelte.ts'), 'utf8'),
@@ -232,6 +263,11 @@ function gate() {
 beforeEach(() => {
 	worker = createFakeWorker();
 	worker_ready = Promise.resolve();
+	named_workers.clear();
+	holders.clear();
+	over_released.length = 0;
+	fake_init_module.acquireWorker.mockClear();
+	fake_init_module.releaseWorker.mockClear();
 	// The client only initializes in a browser; give it the two globals it uses.
 	const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
 	vi.stubGlobal('window', new EventTarget());
@@ -336,6 +372,424 @@ describe('DatabaseClient hooks', () => {
 		expect(worker.init).toHaveBeenLastCalledWith(
 			expect.objectContaining({ db_name: 'client-test-b' }),
 		);
+	});
+});
+
+describe('DatabaseClient: one worker per db_name', () => {
+	/** `worker.init` calls, as the `db_name`s they named. */
+	function initNames(target: FakeWorker): string[] {
+		return target.init.mock.calls.map((call) => (call[0] as { db_name: string }).db_name);
+	}
+
+	it('setScope() to another db_name unhooks from the old worker, releases it, and inits the new one', async () => {
+		const worker_a = createFakeWorker();
+		const worker_b = createFakeWorker();
+		named_workers.set('org-a', worker_a);
+		named_workers.set('org-b', worker_b);
+		const db = new DatabaseClient({ tables, db_name: 'org-a', offline: true });
+		await db.init();
+		const posts = db.list('post', { term: '' });
+		const stop = watch(() => {
+			void posts.items;
+		});
+		await settle();
+		expect(worker_a.subscribe).toHaveBeenCalledTimes(1);
+		const sub_a = await worker_a.subscribe.mock.results[0].value;
+
+		await db.setScope('org-b');
+		await settle();
+
+		// Each worker is only ever initialized for its own database.
+		expect(initNames(worker_a)).toEqual(['org-a']);
+		expect(initNames(worker_b)).toEqual(['org-b']);
+		expect(fake_init_module.acquireWorker.mock.calls.map((call) => call[0])).toEqual([
+			'org-a',
+			'org-b',
+		]);
+		expect(fake_init_module.releaseWorker.mock.calls).toEqual([['org-a']]);
+		// Everything this client registered on the old worker is gone from it,
+		// before the release closes the port.
+		expect(worker_a.unsubscribeOutbox).toHaveBeenCalledWith('outbox_1');
+		expect(worker_a.unsubscribeEntityChanges).toHaveBeenCalledWith('entity_1');
+		expect(worker_a.unsubscribe).toHaveBeenCalledWith(sub_a);
+		const released_at = fake_init_module.releaseWorker.mock.invocationCallOrder[0];
+		for (const spy of [
+			worker_a.unsubscribeOutbox,
+			worker_a.unsubscribeEntityChanges,
+			worker_a.unsubscribe,
+		]) {
+			expect(spy.mock.invocationCallOrder[0]).toBeLessThan(released_at);
+		}
+		// The new worker carries the client from here: listeners, the live list,
+		// and writes.
+		expect(worker_b.subscribeOutbox).toHaveBeenCalledTimes(1);
+		expect(worker_b.subscribeEntityChanges).toHaveBeenCalledTimes(1);
+		expect(worker_b.subscribe).toHaveBeenCalledTimes(1);
+		expect(worker_b.unsubscribe).not.toHaveBeenCalled();
+		await db.create('post', { title: 'in org b' });
+		expect(worker_b.create).toHaveBeenCalledTimes(1);
+		expect(worker_a.create).not.toHaveBeenCalled();
+		expect(db.status).toBe('ready');
+		stop();
+	});
+
+	it('a list subscribe still in flight on the old worker is unsubscribed there before the release', async () => {
+		const worker_a = createFakeWorker();
+		const worker_b = createFakeWorker();
+		named_workers.set('org-a', worker_a);
+		named_workers.set('org-b', worker_b);
+		const held = gate();
+		worker_a.subscribe.mockImplementation(async () => {
+			await held.promise;
+			return 'sub_in_flight';
+		});
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		await db.init();
+		const posts = db.list('post', { term: '' });
+		const stop = watch(() => {
+			void posts.items;
+		});
+		await settle();
+		expect(worker_a.subscribe).toHaveBeenCalledTimes(1);
+
+		const switching = db.setScope('org-b');
+		await settle();
+		// The release waits for the subscribe to land, so it can be undone.
+		expect(fake_init_module.releaseWorker).not.toHaveBeenCalled();
+		held.open();
+		await switching;
+		await settle();
+
+		expect(worker_a.unsubscribe).toHaveBeenCalledWith('sub_in_flight');
+		expect(worker_a.unsubscribe.mock.invocationCallOrder[0]).toBeLessThan(
+			fake_init_module.releaseWorker.mock.invocationCallOrder[0],
+		);
+		expect(worker_b.unsubscribe).not.toHaveBeenCalled();
+		expect(worker_b.subscribe).toHaveBeenCalledTimes(1);
+		stop();
+	});
+
+	it('a re-init of the same db_name keeps the worker', async () => {
+		const worker_a = createFakeWorker();
+		named_workers.set('org-a', worker_a);
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		await db.init();
+		await db.init();
+		expect(initNames(worker_a)).toEqual(['org-a', 'org-a']);
+		expect(fake_init_module.acquireWorker).toHaveBeenCalledTimes(1);
+		expect(fake_init_module.releaseWorker).not.toHaveBeenCalled();
+	});
+
+	it('two quick setScope() calls end on the last db_name, holding one worker', async () => {
+		for (const name of ['org-a', 'org-b', 'org-c'])
+			named_workers.set(name, createFakeWorker());
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		await db.init();
+		await Promise.all([db.setScope('org-b'), db.setScope('org-c')]);
+
+		for (const [name, target] of named_workers) {
+			expect(initNames(target).every((db_name) => db_name === name)).toBe(true);
+		}
+		const acquired = fake_init_module.acquireWorker.mock.calls.map((call) => call[0]);
+		const released = fake_init_module.releaseWorker.mock.calls.map((call) => call[0]);
+		// One hold left, on the last scope.
+		expect(acquired.length - released.length).toBe(1);
+		expect(acquired.at(-1)).toBe('org-c');
+		await db.create('post', { title: 'x' });
+		expect(named_workers.get('org-c')!.create).toHaveBeenCalledTimes(1);
+	});
+
+	it('two clients on different db_names in one tab work independently', async () => {
+		const worker_a = createFakeWorker();
+		const worker_b = createFakeWorker();
+		named_workers.set('org-a', worker_a);
+		named_workers.set('org-b', worker_b);
+		const db_a = new DatabaseClient({ tables, db_name: 'org-a' });
+		const db_b = new DatabaseClient({ tables, db_name: 'org-b' });
+		await Promise.all([db_a.init(), db_b.init()]);
+
+		await db_a.create('post', { title: 'a' });
+		await db_b.create('post', { title: 'b' });
+		expect(worker_a.create).toHaveBeenCalledWith('post', { title: 'a' });
+		expect(worker_b.create).toHaveBeenCalledWith('post', { title: 'b' });
+		expect(initNames(worker_a)).toEqual(['org-a']);
+		expect(initNames(worker_b)).toEqual(['org-b']);
+
+		// Destroying one releases only its own worker.
+		await db_b.destroy();
+		expect(fake_init_module.releaseWorker.mock.calls).toEqual([['org-b']]);
+		await db_a.update('post', 'p1', { title: 'a2' });
+		expect(worker_a.update).toHaveBeenCalledTimes(1);
+		expect(db_a.status).toBe('ready');
+	});
+});
+
+describe('DatabaseClient: switches, destroy and sign-out racing each other', () => {
+	function fakeWorkers(...names: string[]) {
+		return names.map((name) => {
+			const target = createFakeWorker();
+			named_workers.set(name, target);
+			return target;
+		});
+	}
+
+	/** `worker.init` calls, as `db_name → Org-ID`. */
+	function initsOf(target: FakeWorker): string[] {
+		return target.init.mock.calls.map((call) => {
+			const config = call[0] as { db_name: string; headers?: Record<string, string> };
+			return `${config.db_name} → ${config.headers?.['Org-ID']}`;
+		});
+	}
+
+	it('a superseded setScope() inits nothing, so no worker gets another scope’s headers', async () => {
+		const [worker_a, worker_b, worker_c] = fakeWorkers('org-a', 'org-b', 'org-c');
+		const db = new DatabaseClient({
+			tables,
+			db_name: 'org-a',
+			headers: { 'Org-ID': 'org-a' },
+		});
+		await db.init();
+
+		// org-b's acquire is still in flight when org-c arrives.
+		const acquiring = gate();
+		worker_ready = acquiring.promise;
+		const to_b = db.setScope('org-b', { headers: { 'Org-ID': 'org-b' } });
+		await settle();
+		expect(fake_init_module.acquireWorker.mock.calls.at(-1)?.[0]).toBe('org-b');
+		const to_c = db.setScope('org-c', { headers: { 'Org-ID': 'org-c' } });
+		acquiring.open();
+		await Promise.all([to_b, to_c]);
+
+		expect(initsOf(worker_a)).toEqual(['org-a → org-a']);
+		expect(initsOf(worker_b)).toEqual([]);
+		expect(initsOf(worker_c)).toEqual(['org-c → org-c']);
+		expect(worker_b.subscribeEntityChanges).not.toHaveBeenCalled();
+		expect([...holders]).toEqual([
+			['org-a', 0],
+			['org-b', 0],
+			['org-c', 1],
+		]);
+		expect(over_released).toEqual([]);
+	});
+
+	it('destroy() during a pending acquire releases it once, and later writes reject instead of hanging', async () => {
+		const [worker_a] = fakeWorkers('org-a');
+		const acquiring = gate();
+		worker_ready = acquiring.promise;
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		const initializing = db.init();
+		await settle();
+		const destroying = db.destroy();
+		acquiring.open();
+
+		expect(await settlesWithin(Promise.allSettled([initializing, destroying]))).toBe(
+			true,
+		);
+		expect(worker_a.init).not.toHaveBeenCalled();
+		expect(holders.get('org-a')).toBe(0);
+		expect(over_released).toEqual([]);
+		const write = db.create('post', { title: 'x' });
+		expect(await settlesWithin(write, 500)).toBe(true);
+		await expect(write).rejects.toMatchObject({ status: 503 });
+		expect(worker_a.create).not.toHaveBeenCalled();
+	});
+
+	it('destroy() during a leave releases once, keeping the port of another client on that name', async () => {
+		const [worker_a] = fakeWorkers('org-a', 'org-b');
+		const first = new DatabaseClient({ tables, db_name: 'org-a', offline: true });
+		const second = new DatabaseClient({ tables, db_name: 'org-a' });
+		await first.init();
+		await second.init();
+		expect(holders.get('org-a')).toBe(2);
+
+		// Hold the leave in the middle of unhooking from org-a.
+		const unhooking = gate();
+		worker_a.unsubscribeOutbox.mockImplementation(async () => {
+			await unhooking.promise;
+		});
+		const switching = first.setScope('org-b');
+		await settle();
+		const destroying = first.destroy();
+		unhooking.open();
+
+		expect(await settlesWithin(Promise.allSettled([switching, destroying]))).toBe(true);
+		// Only the first client's hold went; the second keeps org-a open.
+		expect(holders.get('org-a')).toBe(1);
+		expect(holders.get('org-b') ?? 0).toBe(0);
+		expect(over_released).toEqual([]);
+		await second.create('post', { title: 'still here' });
+		expect(worker_a.create).toHaveBeenCalledWith('post', { title: 'still here' });
+		// And a later init of the destroyed client is not stuck behind the switch.
+		expect(await settlesWithin(first.init())).toBe(true);
+	});
+
+	it('signOut() during a switch waits for it, wipes the new scope, and stays signed out', async () => {
+		const [, worker_b] = fakeWorkers('org-a', 'org-b');
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		await db.init();
+
+		const acquiring = gate();
+		worker_ready = acquiring.promise;
+		const switching = db.setScope('org-b');
+		await settle();
+		const signing_out = db.signOut();
+		acquiring.open();
+		await Promise.all([switching, signing_out]);
+		await settle();
+
+		expect(worker_b.wipe).toHaveBeenCalledTimes(1);
+		expect(db.status).toBe('signed_out');
+		// The switch's init did not bring the client back (no sync started).
+		expect(worker_b.sync).not.toHaveBeenCalled();
+	});
+
+	it('a list that stops while the leave waits for an attach still unsubscribes on the old worker', async () => {
+		const [worker_a] = fakeWorkers('org-a', 'org-b');
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		await db.init();
+		const posts = db.list('post', { term: '' });
+		const stop = watch(() => {
+			void posts.items;
+		});
+		await settle();
+		const sub_a = await worker_a.subscribe.mock.results[0].value;
+
+		// A re-init whose `worker.init` is held keeps an attach in flight, so
+		// the switch's leave waits on it.
+		const attaching = gate();
+		worker_a.init.mockImplementation(async () => {
+			await attaching.promise;
+		});
+		const reinit = db.init();
+		await settle();
+		const switching = db.setScope('org-b');
+		await settle();
+		stop();
+		await settle();
+		attaching.open();
+		await Promise.all([reinit, switching]);
+
+		expect(worker_a.unsubscribe).toHaveBeenCalledWith(sub_a);
+	});
+
+	it('a superseded init() resolves only once the init that replaced it is done', async () => {
+		const [, worker_b] = fakeWorkers('org-a', 'org-b');
+		const initializing_b = gate();
+		worker_b.init.mockImplementation(async () => {
+			await initializing_b.promise;
+		});
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		let first_done = false;
+		const first = db.init().then(() => {
+			first_done = true;
+		});
+		const second = db.setScope('org-b');
+		await settle();
+		expect(first_done).toBe(false);
+
+		initializing_b.open();
+		await Promise.all([first, second]);
+		expect(db.status).toBe('ready');
+	});
+
+	it('a write in flight on the worker the client leaves rejects with scope_changed instead of hanging', async () => {
+		const [worker_a] = fakeWorkers('org-a', 'org-b');
+		worker_a.create.mockImplementation(() => new Promise<{ id: string }>(() => {}));
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		await db.init();
+
+		const write = db.create('post', { title: 'never answered' });
+		await settle();
+		const switching = db.setScope('org-b');
+
+		expect(await settlesWithin(write, 4000)).toBe(true);
+		await expect(write).rejects.toMatchObject({ status: 409, code: 'scope_changed' });
+		expect(await settlesWithin(switching)).toBe(true);
+	});
+});
+
+describe('DatabaseClient headers', () => {
+	function jsonResponse(body: unknown) {
+		return new Response(JSON.stringify(body), {
+			status: 200,
+			headers: { 'content-type': 'application/json' },
+		});
+	}
+
+	/** A fetch that records the `Org-ID` header of every request. */
+	function recordingFetch() {
+		const seen: string[] = [];
+		const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const path = String(input);
+			seen.push(`${path.split('?')[0]} → ${new Headers(init?.headers).get('Org-ID')}`);
+			if (path.startsWith('/api/image')) return jsonResponse({ id: 'img' });
+			if (path.startsWith('/api/post/')) return jsonResponse({ ...server_row, id: 'p1' });
+			return jsonResponse({ hits: [], count: 0 });
+		});
+		return { fetch, seen };
+	}
+
+	const server_row = { id: 'p1', title: 't', created_at: 1, updated_at: 1 };
+
+	it('reach the worker on init, and setScope() can replace them', async () => {
+		const worker_a = createFakeWorker();
+		const worker_b = createFakeWorker();
+		named_workers.set('org-a', worker_a);
+		named_workers.set('org-b', worker_b);
+		const db = new DatabaseClient({
+			tables,
+			db_name: 'org-a',
+			headers: { 'Org-ID': 'org-a' },
+		});
+		await db.init();
+		expect(worker_a.init).toHaveBeenCalledWith(
+			expect.objectContaining({ headers: { 'Org-ID': 'org-a' } }),
+		);
+		await db.setScope('org-b', { headers: { 'Org-ID': 'org-b' } });
+		expect(worker_b.init).toHaveBeenCalledWith(
+			expect.objectContaining({ db_name: 'org-b', headers: { 'Org-ID': 'org-b' } }),
+		);
+	});
+
+	it('ride on every main-thread request: get, entity, list and uploadImage', async () => {
+		const { fetch, seen } = recordingFetch();
+		vi.stubGlobal('fetch', fetch);
+		// No init(): the SSR / pre-init path reads through `fetch`.
+		const db = new DatabaseClient({
+			tables,
+			db_name: 'org-a',
+			fetch,
+			headers: { 'Org-ID': 'org-a' },
+		});
+		await db.get('post', 'p1').load();
+		await db.entity('post', 'p1').load();
+		await db.list('post', { term: 'x' }).load();
+		await db.uploadImage(new Blob(['x']));
+
+		expect(seen).toEqual([
+			'/api/post/p1 → org-a',
+			'/api/post/p1 → org-a',
+			'/api/post → org-a',
+			'/api/image → org-a',
+		]);
+	});
+
+	it('ride on a per-call fetch passed to entity.load()', async () => {
+		const { fetch: per_call, seen } = recordingFetch();
+		const db = new DatabaseClient({
+			tables,
+			db_name: 'org-a',
+			headers: { 'Org-ID': 'org-a' },
+		});
+		await db.entity('post', 'p1').load({ fetch: per_call });
+		expect(seen).toEqual(['/api/post/p1 → org-a']);
+	});
+
+	it('leave the request alone when none are configured', async () => {
+		const { fetch } = recordingFetch();
+		const db = new DatabaseClient({ tables, db_name: 'org-a', fetch });
+		await db.get('post', 'p1').load();
+		expect(fetch.mock.calls[0]).toEqual(['/api/post/p1']);
 	});
 });
 

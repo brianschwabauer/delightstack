@@ -16,7 +16,6 @@ import type { SearchQueryInput, ValidSearchQuery } from '../search-query.js';
 import { DelightError } from '@delightstack/utilities';
 import {
 	acquireWorker,
-	getWorker,
 	releaseWorker,
 	isWorkerShared,
 	workerHolders,
@@ -97,6 +96,24 @@ export interface DatabaseClientConfig<T extends TableMap = TableMap> {
 	 * ```
 	 */
 	fetch?: typeof globalThis.fetch;
+
+	/**
+	 * Headers sent on every HTTP request the client makes: the worker's
+	 * requests (reads, writes, sync, the offline queue, background refreshes),
+	 * requests through `fetch` above, and `uploadImage`. A header a request
+	 * sets itself wins.
+	 *
+	 * The intended use is naming the org, so two tabs on two different orgs
+	 * each reach their own (cookies are shared by every tab):
+	 *
+	 * ```ts
+	 * new DatabaseClient({ tables, db_name: `app:${org_id}`, headers: { 'Org-ID': org_id } });
+	 * ```
+	 *
+	 * Tabs on the same `db_name` share one worker, and every `init()` replaces
+	 * the headers it sends, so keep them the same for one `db_name`.
+	 */
+	headers?: Record<string, string>;
 
 	/**
 	 * Hooks for external integration — the client half of the
@@ -339,6 +356,8 @@ export class EntityState<
 	#id: string | number | undefined;
 	#worker: Remote<DatabaseWorker> | null;
 	#fetch: typeof globalThis.fetch | undefined;
+	/** See the `wrapFetch` option. */
+	#wrap_fetch: ((fetch: typeof globalThis.fetch) => typeof globalThis.fetch) | undefined;
 	#primary_key: string;
 	/**
 	 * Called by `load()` to decide whether to prefer a main-thread fetch
@@ -530,6 +549,11 @@ export class EntityState<
 			 */
 			fetch?: typeof globalThis.fetch;
 			/**
+			 * Applied to a per-call `load({ fetch })`, so it carries what the
+			 * configured `fetch` does (`DatabaseClient` adds its `headers`).
+			 */
+			wrapFetch?: (fetch: typeof globalThis.fetch) => typeof globalThis.fetch;
+			/**
 			 * Starting value for the entity's local state.
 			 *
 			 * When passed together with an `id` it's also treated as the
@@ -589,6 +613,7 @@ export class EntityState<
 		this.#worker = options?.worker ?? null;
 		this.#form = options?.form as T['form'];
 		this.#fetch = options?.fetch;
+		this.#wrap_fetch = options?.wrapFetch;
 		this.#primary_key = options?.primary_key ?? 'id';
 		this.#prefer_fetch = options?.prefer_fetch;
 		this.#skip_background_refresh = options?.skip_background_refresh;
@@ -804,7 +829,11 @@ export class EntityState<
 		try {
 			let data: Database.Entity<T> | undefined;
 			let missing = false;
-			const fetchFn = options?.fetch ?? this.#fetch ?? globalThis.fetch;
+			const per_call = options?.fetch;
+			const fetchFn =
+				(per_call && (this.#wrap_fetch?.(per_call) ?? per_call)) ??
+				this.#fetch ??
+				globalThis.fetch;
 			const worker = await this.#resolveWorker(false);
 
 			// No worker means SSR / pre-init — we have to use the main-thread
@@ -1363,6 +1392,14 @@ export class ListHandle<
 	readonly entity_type: EntityType;
 	#deps: ListHandleDeps;
 	#subscriber_id: string | null = null;
+	/**
+	 * The worker `#subscriber_id` lives on. Unsubscribing goes there, never to
+	 * whatever worker the client has now: mid-switch that is none, or the new
+	 * scope's, where the id means nothing (or another tab's subscription).
+	 */
+	#subscriber_worker: Remote<DatabaseWorker> | null = null;
+	/** The `worker.subscribe` call in flight, for {@link detachWorker}. */
+	#subscribing: Promise<string> | null = null;
 	#init_promise: Promise<void> | null = null;
 	#subscriber: () => void;
 	#destroyed = false;
@@ -1686,6 +1723,27 @@ export class ListHandle<
 		this.#start();
 	}
 
+	/**
+	 * Called by the owning client before it leaves `worker` for another
+	 * database's worker: drop this handle's subscription there, waiting for one
+	 * still being set up. {@link rescope} subscribes again on the new worker.
+	 * @internal
+	 */
+	async detachWorker(worker: Remote<DatabaseWorker>): Promise<void> {
+		const subscribing = this.#subscribing;
+		if (subscribing) {
+			// Its own continuation runs first: it records the id, or unsubscribes
+			// it when its cycle has ended.
+			await subscribing.catch(() => {});
+			if (this.#subscribing === subscribing) this.#subscribing = null;
+		}
+		const id = this.#subscriber_id;
+		if (!id || this.#subscriber_worker !== worker) return;
+		this.#subscriber_id = null;
+		this.#subscriber_worker = null;
+		await worker.unsubscribe(id).catch(() => {});
+	}
+
 	// -- private --
 
 	/** Start the subscription and reactive effects. Called by createSubscriber. */
@@ -1748,11 +1806,9 @@ export class ListHandle<
 			this.#effect_cleanup = null;
 		}
 		if (this.#subscriber_id) {
-			this.#deps
-				.getWorker()
-				?.unsubscribe(this.#subscriber_id)
-				.catch(() => {});
+			void this.#subscriber_worker?.unsubscribe(this.#subscriber_id).catch(() => {});
 			this.#subscriber_id = null;
+			this.#subscriber_worker = null;
 		}
 		this.#init_promise = null;
 		this.#sent_query = null;
@@ -1804,7 +1860,7 @@ export class ListHandle<
 		await this.#whenReady();
 		if (this.#destroyed || this.#deps.isFrozen?.()) return;
 		const worker = this.#deps.getWorker();
-		if (this.#subscriber_id && worker) {
+		if (this.#subscriber_id && worker && worker === this.#subscriber_worker) {
 			const token = ++this.#push_token;
 			if (this.#status !== 'loading') this.#status = 'refreshing';
 			try {
@@ -1863,7 +1919,7 @@ export class ListHandle<
 				);
 				this.#sent_query = JSON.stringify(initial_query);
 				const subscribe_token = this.#push_token;
-				const subscriber_id = await worker.subscribe(
+				const subscribing = worker.subscribe(
 					this.entity_type,
 					initial_query,
 					proxy((result: WorkerSearchResult) => {
@@ -1896,6 +1952,8 @@ export class ListHandle<
 					// without an unsubscribe — crash, hard navigation).
 					proxy(async () => true),
 				);
+				this.#subscribing = subscribing;
+				const subscriber_id = await subscribing;
 				// Stopped (or stopped and restarted) while `subscribe` was in
 				// flight: `#stop` had no id to unsubscribe, so this cycle must,
 				// or the worker keeps running the query for nobody.
@@ -1904,6 +1962,7 @@ export class ListHandle<
 					return;
 				}
 				this.#subscriber_id = subscriber_id;
+				this.#subscriber_worker = worker;
 				// The query may have moved while subscribe was in flight (or in the
 				// flush that started this subscription) — bring the subscription up
 				// to date, or it serves the stale query on every future notification.
@@ -1926,6 +1985,84 @@ export class ListHandle<
 
 		await this.#init_promise;
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Worker call tracking (for leaving a worker)
+// ---------------------------------------------------------------------------
+
+const SETTLE_CALLS = Symbol('settle_calls');
+const ABANDON_CALLS = Symbol('abandon_calls');
+
+/** How long each step of leaving a worker may wait on it before moving on. */
+const LEAVE_WAIT_MS = 2000;
+
+/** A worker remote that knows which of the client's calls on it are still in flight. */
+type TrackedWorker = Remote<DatabaseWorker> & {
+	/** Resolves once every call in flight on this worker has settled. */
+	[SETTLE_CALLS](): Promise<void>;
+	/** Rejects every call still in flight (and any later one) with `scope_changed`. */
+	[ABANDON_CALLS](): void;
+};
+
+/** Waits for `promise` to settle, or `ms`, whichever comes first. Never rejects. */
+async function within(promise: Promise<unknown>, ms: number): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	await Promise.race([
+		promise.then(
+			() => {},
+			() => {},
+		),
+		new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, ms);
+		}),
+	]);
+	clearTimeout(timer);
+}
+
+/**
+ * Wrap a worker remote so every call made through it is tracked. A Comlink
+ * call on a port that has closed never settles, so before the client closes
+ * the port it lets the calls in flight finish and rejects the rest.
+ */
+function trackWorkerCalls(remote: Remote<DatabaseWorker>): TrackedWorker {
+	const pending = new Set<Promise<unknown>>();
+	let abandon: (error: unknown) => void = () => {};
+	const abandoned = new Promise<never>((_, reject) => {
+		abandon = reject;
+	});
+	abandoned.catch(() => {});
+	const settle = async () => {
+		await Promise.allSettled(pending);
+	};
+	return new Proxy(remote, {
+		get(target, property) {
+			if (property === SETTLE_CALLS) return settle;
+			if (property === ABANDON_CALLS) {
+				return () =>
+					abandon(
+						new DelightError({
+							message: 'The database scope changed while the operation was in flight',
+							status: 409,
+							code: 'scope_changed',
+						}),
+					);
+			}
+			const value: unknown = Reflect.get(target, property);
+			if (typeof value !== 'function') return value;
+			// Only calls are tracked; a property read (a Comlink getter is a
+			// thenable) passes straight through to the original.
+			return new Proxy(value, {
+				apply(fn, this_arg, args) {
+					const call = Promise.race([Reflect.apply(fn, this_arg, args), abandoned]);
+					pending.add(call);
+					const done = () => void pending.delete(call);
+					call.then(done, done);
+					return call;
+				},
+			});
+		},
+	}) as TrackedWorker;
 }
 
 // ---------------------------------------------------------------------------
@@ -1956,8 +2093,56 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	#external_unreconnect: (() => void) | void = undefined;
 	/** Why the last `init()` failed (`status === 'error'`). */
 	#error = $state.raw<unknown>(null);
-	/** Whether this client holds the tab's worker connection (see `acquireWorker`). */
-	#holds_worker = false;
+	/**
+	 * The worker connection this client holds (see `acquireWorker`), by
+	 * `db_name`. There is one worker per `db_name`, so a different `db_name`
+	 * means leaving this worker for another. `worker` is `null` while the
+	 * acquire is in flight. Only code running on {@link #worker_switch} changes
+	 * it. `#worker` is the worker calls go to, and is set only for the current
+	 * init.
+	 */
+	#held: { name: string; worker: TrackedWorker | null } | null = null;
+	/**
+	 * Serializes every acquire, leave and release (init, setScope, destroy), so
+	 * a hold is never taken twice or released twice.
+	 */
+	#worker_switch: Promise<unknown> = Promise.resolve();
+	/**
+	 * Bumped by every `init()` and by `destroy()`. An init whose epoch is no
+	 * longer current has been superseded: it attaches nothing and changes
+	 * nothing.
+	 */
+	#init_epoch = 0;
+	/**
+	 * The last `init()`'s work on the held worker (its `init` and listener
+	 * registrations). Leaving the worker waits for it, so whatever it
+	 * registered is there to unhook before the port closes.
+	 */
+	#worker_attach: Promise<unknown> | null = null;
+
+	/**
+	 * `base` (by default `config.fetch`, else the global `fetch`) with
+	 * `config.headers` added. A header the request sets itself wins. The
+	 * headers are read per call, so headers passed to `setScope()` apply at
+	 * once.
+	 */
+	#withHeaders(base?: typeof globalThis.fetch): typeof globalThis.fetch {
+		return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+			const fetcher = base ?? this.#config.fetch ?? globalThis.fetch;
+			const extra = Object.entries(this.#config.headers ?? {});
+			if (extra.length === 0) {
+				return init === undefined ? fetcher(input) : fetcher(input, init);
+			}
+			const headers = new Headers(init?.headers);
+			for (const [name, value] of extra) {
+				if (!headers.has(name)) headers.set(name, value);
+			}
+			return fetcher(input, { ...init, headers });
+		};
+	}
+
+	/** {@link #withHeaders} over `config.fetch`. */
+	#fetchWithHeaders = this.#withHeaders();
 	/** This client's listener registrations in the worker, for re-init and destroy. */
 	#outbox_listener_id: string | null = null;
 	#entity_listener_id: string | null = null;
@@ -2125,12 +2310,13 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	 */
 	init(): Promise<void> {
 		if (typeof window === 'undefined') return Promise.resolve(); // SSR guard
-		const promise = this.#init();
+		const epoch = ++this.#init_epoch;
+		const promise = this.#init(epoch);
 		this.#ready_promise = promise;
 		return promise;
 	}
 
-	async #init(): Promise<void> {
+	async #init(epoch: number): Promise<void> {
 		this.#destroyed = false;
 		// A fresh init un-freezes: after signOut(), a new sign-in calls init()
 		// and the client must come back to life normally.
@@ -2138,11 +2324,15 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		this.#status = 'initializing';
 		this.#error = null;
 		try {
-			await this.#initWorker();
+			if (await this.#initWorker(epoch)) return;
+			// Superseded by a later init() (or destroy()). Resolve with the
+			// client as that one leaves it, never half switched.
+			const ready = this.#ready_promise;
+			if (ready) await ready;
 		} catch (error) {
 			const wrapped = DelightError.fromWorker(error) ?? error;
-			// A destroy() that landed mid-init owns the status now.
-			if (!this.#destroyed) {
+			// A later init() or a destroy() owns the status now.
+			if (epoch === this.#init_epoch && !this.#destroyed) {
 				this.#error = wrapped;
 				this.#status = 'error';
 			}
@@ -2150,17 +2340,118 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		}
 	}
 
-	async #initWorker(): Promise<void> {
-		// One hold per client, however many times init() runs (setScope,
-		// re-sign-in): destroy() releases exactly what was acquired.
-		if (!this.#holds_worker) {
-			this.#holds_worker = true;
-			this.#worker = await acquireWorker(this.#config.dev);
-		} else {
-			this.#worker = await getWorker(this.#config.dev);
-		}
-		const worker = this.#worker;
+	/** Returns whether this init completed; `false` when it was superseded. */
+	async #initWorker(epoch: number): Promise<boolean> {
+		// Snapshot what this init is for: a later setScope() changes the config
+		// while this one is still in flight.
+		const db_name = this.#config.db_name;
+		const headers = { ...this.#config.headers };
+		const worker = await this.#holdWorker(db_name, epoch);
+		if (!worker || epoch !== this.#init_epoch) return false;
+		const attach = this.#attachWorker(worker, db_name, headers);
+		this.#worker_attach = attach.catch(() => {});
+		await attach;
+		if (epoch !== this.#init_epoch) return false;
+		this.#activate();
+		return true;
+	}
 
+	/**
+	 * Hold the worker for `db_name`, on the switch queue. One hold per client,
+	 * however many times init() runs (setScope, re-sign-in): destroy()
+	 * releases exactly what was acquired. There is one worker per `db_name`,
+	 * so a new `db_name` first leaves the current worker (other tabs on it
+	 * keep it) and then acquires the new one. A worker is never re-pointed at
+	 * another database.
+	 *
+	 * Resolves `null` when the init was superseded. Whatever it acquired stays
+	 * in `#held`, for the next init to reuse or leave, or for destroy() to
+	 * release.
+	 */
+	#holdWorker(db_name: string, epoch: number): Promise<TrackedWorker | null> {
+		const run = this.#worker_switch.then(async () => {
+			if (epoch !== this.#init_epoch) return null;
+			if (this.#held && this.#held.name !== db_name) await this.#leaveWorker();
+			if (epoch !== this.#init_epoch) return null;
+			if (!this.#held) {
+				const held: { name: string; worker: TrackedWorker | null } = {
+					name: db_name,
+					worker: null,
+				};
+				this.#held = held;
+				try {
+					held.worker = trackWorkerCalls(await acquireWorker(db_name, this.#config.dev));
+				} catch (error) {
+					// The failed connection is dropped from the cache; nothing to release.
+					this.#held = null;
+					throw error;
+				}
+			}
+			if (epoch !== this.#init_epoch) return null;
+			this.#worker = this.#held.worker;
+			return this.#held.worker;
+		});
+		this.#worker_switch = run.catch(() => {});
+		return run;
+	}
+
+	/**
+	 * Leave the held worker, on the switch queue: unhook everything this
+	 * client registered on it (outbox and entity-change listeners, live list
+	 * subscriptions), let calls still in flight on it settle, then release
+	 * it. Comlink callbacks run over their own channels, which stay open after
+	 * the port closes, so anything left registered would keep being called
+	 * (and pass the worker's liveness sweep) for as long as this tab lives.
+	 *
+	 * Every wait is bounded: a call on a port that never answers must not
+	 * hang the switch queue, and everything behind it.
+	 */
+	async #leaveWorker(): Promise<void> {
+		const held = this.#held;
+		if (!held) return;
+		// Before any await: a handle that stops meanwhile leaves the set.
+		const lists = [...this.#live_lists];
+		const tracked = held.worker;
+		if (tracked && this.#worker === tracked) this.#worker = null;
+		if (tracked) {
+			const worker = tracked;
+			await within(this.#worker_attach ?? Promise.resolve(), LEAVE_WAIT_MS);
+			await within(
+				Promise.all([
+					this.#unsubscribeWorkerListeners(worker),
+					...lists.map((handle) => handle.detachWorker(worker)),
+				]),
+				LEAVE_WAIT_MS,
+			);
+			// The port closes on release when this is the last holder in the
+			// tab. A call still in flight there would never settle: give it a
+			// moment to finish, then reject it.
+			const last_holder = workerHolders(held.name) <= 1;
+			if (last_holder) await within(worker[SETTLE_CALLS](), LEAVE_WAIT_MS);
+			// Same rule as destroy(): only the last holder of a dedicated Worker
+			// tears its state down; a SharedWorker's belongs to its other tabs.
+			if (last_holder && !isWorkerShared(held.name)) {
+				await within(
+					worker.destroy().catch(() => {}),
+					LEAVE_WAIT_MS,
+				);
+			}
+			if (last_holder) worker[ABANDON_CALLS]();
+		}
+		this.#held = null;
+		this.#worker_attach = null;
+		releaseWorker(held.name);
+	}
+
+	/**
+	 * Initialize `worker` for `db_name` and register this client's listeners
+	 * on it. `headers` are the ones the init was started with.
+	 */
+	async #attachWorker(
+		worker: Remote<DatabaseWorker>,
+		db_name: string,
+		headers: Record<string, string>,
+	): Promise<void> {
 		// Extract serializable config from table definitions
 		const tables: Record<
 			string,
@@ -2206,14 +2497,15 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		await worker.init({
 			tables,
 			entities,
-			db_name: this.#config.db_name,
+			db_name,
 			max_synced_docs: this.#config.max_synced_docs,
 			offline: this.#config.offline,
+			headers,
 		});
 
 		// A re-init (setScope, a second init()) replaces this client's
 		// listeners rather than stacking a second set beside the first.
-		this.#unsubscribeWorkerListeners(worker);
+		void this.#unsubscribeWorkerListeners(worker);
 
 		if (this.#config.offline) {
 			const { id, snapshot } = await worker.subscribeOutbox(
@@ -2228,6 +2520,13 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 				// Liveness probe for the worker's dead-port sweep.
 				proxy(async () => true),
 			);
+			// The client left this worker while the call was in flight (a leave
+			// that stopped waiting for this attach): undo it rather than leave a
+			// listener behind there.
+			if (this.#held?.worker !== worker) {
+				void worker.unsubscribeOutbox(id).catch(() => {});
+				return;
+			}
 			this.#outbox_listener_id = id;
 			if (snapshot) this.#outbox = snapshot;
 			this.#attachForegroundDrain();
@@ -2238,7 +2537,7 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		// versions here so `db.get` readers of those rows refetch. Only rows
 		// something on this page has asked for are bumped — a backfill page can
 		// name thousands of ids nobody is reading.
-		this.#entity_listener_id = await worker.subscribeEntityChanges(
+		const entity_listener_id = await worker.subscribeEntityChanges(
 			proxy((changes: EntityChangeBatch[]) => {
 				if (this.#frozen || this.#destroyed) return;
 				for (const { entity_type, ids } of changes) {
@@ -2256,7 +2555,19 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			}),
 			proxy(async () => true),
 		);
+		// See the outbox listener above.
+		if (this.#held?.worker !== worker) {
+			void worker.unsubscribeEntityChanges(entity_listener_id).catch(() => {});
+			return;
+		}
+		this.#entity_listener_id = entity_listener_id;
+	}
 
+	/** The rest of `init()`, once the worker is ready: handles, sync, hooks. */
+	#activate(): void {
+		// signOut() froze the client while this init was in flight (it waited
+		// for the init, then wiped): it stays signed out.
+		if (this.#frozen || this.#destroyed) return;
 		if (this.#initialized) {
 			// A re-init (setScope, re-sign-in): the worker dropped the list
 			// subscriptions of a previous scope, and handles still on screen show
@@ -2375,15 +2686,19 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	}
 
 	/** Drop this client's outbox and entity-change listeners from the worker. */
-	#unsubscribeWorkerListeners(worker: Remote<DatabaseWorker>): void {
+	async #unsubscribeWorkerListeners(worker: Remote<DatabaseWorker>): Promise<void> {
+		const pending: Promise<void>[] = [];
 		if (this.#outbox_listener_id) {
-			void worker.unsubscribeOutbox(this.#outbox_listener_id).catch(() => {});
+			pending.push(worker.unsubscribeOutbox(this.#outbox_listener_id).catch(() => {}));
 			this.#outbox_listener_id = null;
 		}
 		if (this.#entity_listener_id) {
-			void worker.unsubscribeEntityChanges(this.#entity_listener_id).catch(() => {});
+			pending.push(
+				worker.unsubscribeEntityChanges(this.#entity_listener_id).catch(() => {}),
+			);
 			this.#entity_listener_id = null;
 		}
+		await Promise.all(pending);
 	}
 
 	/** At most one trigger-driven sync per this window. */
@@ -2523,7 +2838,9 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		const handle = new EntityHandle<T[K], K>(entity_type, id, {
 			getWorker: () => this.#worker,
 			whenReady: () => this.#ready_promise,
-			fetch: this.#config.fetch,
+			// Only with a configured fetch: without one the handle has no fetch
+			// path at all (it waits for the worker).
+			fetch: this.#config.fetch ? this.#fetchWithHeaders : undefined,
 			trackVersion: (t, i) => this.#trackEntity(t, i),
 			refreshProxy: (t, i) => this.#refreshProxyFor(t, i),
 			skipBackgroundRefresh: () => this.#config.hooks?.isLive?.() ?? false,
@@ -2699,6 +3016,9 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			return new Promise<Record<string, unknown>>((resolve, reject) => {
 				const xhr = new XMLHttpRequest();
 				xhr.open('POST', '/api/image');
+				for (const [name, value] of Object.entries(this.#config.headers ?? {})) {
+					xhr.setRequestHeader(name, value);
+				}
 				xhr.responseType = 'json';
 				xhr.upload.onprogress = (e) => {
 					if (e.lengthComputable) options.onProgress!(e.loaded / e.total);
@@ -2729,7 +3049,11 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			});
 		}
 
-		const response = await fetch('/api/image', { method: 'POST', body: form });
+		const response = await fetch('/api/image', {
+			method: 'POST',
+			body: form,
+			headers: { ...this.#config.headers },
+		});
 		if (!response.ok) {
 			const body = (await response.json().catch(() => null)) as {
 				message?: string;
@@ -2819,7 +3143,8 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			worker: this.#worker,
 			getWorker: () => this.#worker,
 			whenReady: () => this.#ready_promise,
-			fetch: this.#config.fetch,
+			fetch: this.#fetchWithHeaders,
+			wrapFetch: (fetch) => this.#withHeaders(fetch),
 			initial_data,
 			primary_key: table.config.primary_key,
 			form: table.form as T[K]['form'],
@@ -2897,7 +3222,7 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		const deps = (release: () => void) => ({
 			getWorker: () => this.#worker,
 			whenReady: () => this.#ready_promise,
-			fetch: this.#config.fetch,
+			fetch: this.#fetchWithHeaders,
 			isFrozen: () => this.#frozen,
 			release,
 			onLive: (live: boolean) => {
@@ -2969,9 +3294,10 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	 * entity handle flips to `undefined`, and no subscriber notification
 	 * fires — displayed values stay exactly as they are.
 	 *
-	 * Under a SharedWorker the wipe applies to every tab of the origin by
+	 * Under a SharedWorker the wipe applies to every tab on this `db_name` by
 	 * design (sign-out is account-level); dedicated-Worker peers are told over
-	 * the broadcast channel and drop their state just as silently. With no
+	 * the broadcast channel and drop their state just as silently, and so are
+	 * the workers of the sibling databases below (other tabs on other orgs). With no
 	 * worker (SSR / pre-init) there is nothing persisted — this just freezes,
 	 * clears the in-memory caches, and resolves.
 	 *
@@ -3014,7 +3340,11 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			this.#hydrate_timer = null;
 		}
 
-		// 2. Silence the worker, then wipe the IndexedDB database.
+		// 2. Silence the worker, then wipe the IndexedDB database. An init (a
+		//    setScope) still in flight finishes first: mid-switch there is no
+		//    worker yet, and the new scope's database would survive the wipe.
+		//    The freeze keeps that init from bringing the client back.
+		await this.#ready_promise?.catch(() => {});
 		if (this.#worker) {
 			await this.#worker.wipe();
 		}
@@ -3042,18 +3372,19 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 
 	/**
 	 * Change scope (e.g. user switches org). Clears cache and re-initializes.
-	 * The worker is kept alive and re-pointed at the new scope — with a
-	 * SharedWorker this applies to every tab (a scope switch is a global
-	 * decision), and the worker handles the database transition internally:
-	 * work still in flight for the old scope is abandoned, never written into
-	 * the new one.
+	 * There is one worker per `db_name`: this client unhooks from the old
+	 * scope's worker and releases it (other tabs on that scope keep it,
+	 * untouched), then connects to the new scope's worker. Other tabs are not
+	 * affected.
 	 *
 	 * Pass `hooks` when the live channel is scoped too (a websocket per org):
-	 * the previous hooks are unsubscribed and the new ones registered.
+	 * the previous hooks are unsubscribed and the new ones registered. Pass
+	 * `headers` when they name the scope (`{ 'Org-ID': org_id }`): they
+	 * replace `config.headers`.
 	 */
 	async setScope(
 		db_name: string,
-		options?: { hooks?: DatabaseClientHooks },
+		options?: { hooks?: DatabaseClientHooks; headers?: Record<string, string> },
 	): Promise<void> {
 		// The handle caches are kept until `init()` completes: it clears and
 		// restarts the handles still on screen against the new scope, and drops
@@ -3073,6 +3404,7 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			this.#detachHooks();
 			this.#config.hooks = options.hooks;
 		}
+		if (options && 'headers' in options) this.#config.headers = options.headers;
 		await this.init();
 	}
 
@@ -3100,24 +3432,21 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			clearTimeout(this.#hydrate_timer);
 			this.#hydrate_timer = null;
 		}
-		if (this.#worker) {
-			const worker = this.#worker;
-			this.#worker = null;
-			this.#unsubscribeWorkerListeners(worker);
-			// A SharedWorker's state belongs to ALL connected tabs, and a
-			// dedicated one to every client in this tab — destroying it here
-			// would brick them. Only the last holder of a dedicated Worker tears
-			// its state down (it is terminated just below anyway).
-			if (!isWorkerShared() && this.#holds_worker && workerHolders() <= 1) {
-				await worker.destroy();
-			}
-		}
-		// Closes the port (this tab's, for a SharedWorker) only when no other
-		// client in the tab still holds it.
-		if (this.#holds_worker) {
-			this.#holds_worker = false;
-			releaseWorker();
-		}
+		// Any init in flight is superseded: it attaches nothing, and whatever it
+		// acquires is released below.
+		this.#init_epoch++;
+		// Writes from here on reject with a 503 instead of reaching the worker.
+		this.#worker = null;
+		// On the switch queue, after any acquire or leave in flight, so the
+		// hold is released exactly once. The leave unhooks this client's
+		// listeners and closes the port (this tab's, for a SharedWorker) only
+		// when no other client in the tab still holds it. A SharedWorker's
+		// state belongs to all its tabs, and a dedicated one's to every client
+		// in this tab: only the last holder of a dedicated Worker tears its
+		// state down (it is terminated on release anyway).
+		const release = this.#worker_switch.then(() => this.#leaveWorker());
+		this.#worker_switch = release.catch(() => {});
+		await release.catch(() => {});
 		this.#error = null;
 		this.#status = 'idle';
 		this.#syncing = false;

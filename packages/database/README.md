@@ -1572,7 +1572,7 @@ The client package provides a reactive, type-safe API client for the browser. It
               └─────────────────────┘
 ```
 
-All heavy work (indexing, IndexedDB reads/writes, fetch calls) runs in a Web Worker. In production, a SharedWorker is used so multiple tabs share a single writer. In dev mode, a regular Worker is used for HMR compatibility.
+All heavy work (indexing, IndexedDB reads/writes, fetch calls) runs in a Web Worker. In production, there is one SharedWorker per `db_name`, so tabs on the same database share a single writer. In dev mode, a regular Worker is used for HMR compatibility.
 
 ### Setup
 
@@ -1592,6 +1592,10 @@ export const load = async ({ fetch }) => {
 		// SvelteKit's fetch — used on SSR / pre-init so server-side calls carry
 		// the request's cookies, and so SSR responses replay during hydration
 		fetch,
+
+		// Sent on every request the client makes (see "Multiple orgs in
+		// different tabs" below)
+		headers: { 'Org-ID': org_id },
 
 		// Per-entity overrides (all optional)
 		entities: {
@@ -1946,11 +1950,12 @@ the reason; call `init()` again to retry. Calling `init()` again (or
 `setScope()`) replaces the websocket hook registrations rather than adding a
 second set.
 
-**Scope switch.** `setScope()` re-points the worker at another database. Work
-still in flight for the old scope — a sync page, a write's local echo, a query —
-is abandoned rather than written into the new one, and the worker drops the old
-scope's list subscriptions and outbox listeners. Under a SharedWorker the switch
-applies to every tab. Once the switch completes, list and `db.get` handles a
+**Scope switch.** There is one worker per `db_name`, so `setScope()` moves the
+client to another worker. It removes this client's list subscriptions and
+outbox and entity listeners from the old worker, releases it (other tabs on
+that scope keep using it), and initializes the new scope's worker. Other tabs
+are not affected. Pass `{ headers }` too when the headers name the scope.
+Once the switch completes, list and `db.get` handles a
 component still reads are cleared and subscribe again against the new scope,
 and cached `db.entity()` instances drop their row (and any unsaved edit) and load
 again on their next read. Handles nothing reads are dropped.
@@ -1959,9 +1964,10 @@ again on their next read. Handles nothing reads are dropped.
 again when the browser comes back online and when the tab becomes visible, at
 most once every 30 seconds, unless `hooks.isLive()` reports a live change feed.
 
-**Several clients in one tab** share one worker connection. `destroy()` on one
-of them leaves the connection open for the others; it closes when the last one
-is destroyed.
+**Several clients in one tab** on the same `db_name` share one worker
+connection. `destroy()` on one of them leaves the connection open for the
+others; it closes when the last one is destroyed. Clients on different
+`db_name`s each have their own worker and work independently.
 
 **Sign-out.** `db.signOut()` deletes the scope's entire IndexedDB database —
 cached entities, sync cursors, and the local search index — so nothing
@@ -1971,7 +1977,38 @@ subscriber notifications, currently displayed data stays put), then wipes, so
 you can `await db.signOut()` and navigate without any list visibly emptying.
 Peer tabs are wiped silently over the same channel. After sign-out the client
 is inert (`db.status` is `'signed_out'`); a fresh `init()` on the next sign-in
-brings it back.
+brings it back. Pass `databases` to delete the other orgs' databases too; a
+tab that has one of them open stops using it the same silent way.
+
+### Multiple orgs in different tabs
+
+A signed-in user can keep one tab on org A and another on org B, with both
+tabs fully live. Four things make that work:
+
+- **One worker per `db_name`.** Scope `db_name` per org (`app:${org_id}`). Tabs
+  on the same org share one SharedWorker; a tab on another org gets its own.
+- **`headers` name the org on every request.** Cookies are shared by every
+  tab, so the server cannot tell from them which org a request is for.
+  `headers: { 'Org-ID': org_id }` goes on every request the client and its
+  worker make: reads, writes, sync, the offline queue, background refreshes
+  and `uploadImage`. The default `@delightstack/auth` resolver reads `Org-ID`.
+- **The websocket names the org in its URL.** A WebSocket cannot send headers,
+  so pass a query: `ws.connect(org_id, { query: { org: org_id } })`. The auth
+  resolver reads `?org=`.
+- **Take the org from the URL.** Read it from a route param
+  (`/org/[org_id]/...`) or `?org=`, never from a cookie or localStorage. Those
+  are shared across tabs, so the last tab to switch would move every tab.
+
+```typescript
+const db = new DatabaseClient({
+	tables,
+	db_name: `app:${org_id}`,
+	headers: { 'Org-ID': org_id },
+	hooks: ws.databaseHooks(),
+	fetch,
+});
+await ws.connect(org_id, { query: { org: org_id } });
+```
 
 **Reactive state on DatabaseClient:**
 
