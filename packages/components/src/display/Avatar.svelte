@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { tooltip } from '@delightstack/utilities';
 	import { type Snippet } from 'svelte';
+	import { getInitials } from './avatar-initials.js';
 
 	const propId = $props.id();
 	let {
@@ -61,14 +62,6 @@
 	let imgError = $state(false);
 	let imgLoaded = $state(false);
 	let img_el = $state<HTMLImageElement | undefined>(undefined);
-
-	function getInitials(value: string): string {
-		// A whitespace-only name splits to [''] — guard so we don't read [0] of ''
-		const parts = value.trim().split(/\s+/).filter(Boolean);
-		if (parts.length === 0) return '';
-		if (parts.length === 1) return parts[0][0].toUpperCase();
-		return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-	}
 
 	/** FNV-1a: spreads similar names ("Ann", "Anne") across the wheel, which
 	 * a plain char-code sum clustered. */
