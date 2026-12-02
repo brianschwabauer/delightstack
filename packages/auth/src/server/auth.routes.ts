@@ -27,10 +27,9 @@ async function signOauthState(
 	data: Record<string, unknown>,
 	secret: string,
 ): Promise<string> {
-	const payload = btoa(JSON.stringify(data))
-		.replace(/\+/g, '-')
-		.replace(/\//g, '_')
-		.replace(/=+$/g, '');
+	// UTF-8 first: `btoa` only takes Latin-1, and the redirect path can carry any text
+	const json = String.fromCharCode(...new TextEncoder().encode(JSON.stringify(data)));
+	const payload = btoa(json).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 	const key = await getSecretKey(secret);
 	const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
 	const sig_b64 = btoa(String.fromCharCode(...new Uint8Array(sig)))
@@ -62,7 +61,9 @@ async function verifyOauthState(
 			new TextEncoder().encode(payload),
 		);
 		if (!valid) return null;
-		return JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')));
+		const binary = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
+		const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+		return JSON.parse(new TextDecoder().decode(bytes));
 	} catch {
 		return null;
 	}
@@ -219,8 +220,20 @@ function noContent(): Response {
  */
 export function safeRedirect(path: string | null | undefined): string {
 	if (!path || !path.startsWith('/')) return '/';
-	if (path.startsWith('//') || path.startsWith('/\\')) return '/';
-	return path;
+	// Browsers drop tabs and newlines from a URL (`/\t/evil` is `//evil`) and read a
+	// backslash anywhere as a slash
+	// eslint-disable-next-line no-control-regex
+	if (/[\\\u0000-\u001f\u007f]/.test(path)) return '/';
+	if (path.startsWith('//')) return '/';
+	// Resolved the way a browser would, which also percent-encodes non-ASCII text so
+	// the path can go in a Location header
+	const base = 'https://same-site.invalid';
+	try {
+		const url = new URL(path, base);
+		return url.origin === base ? url.pathname + url.search + url.hash : '/';
+	} catch {
+		return '/';
+	}
 }
 
 function redirect(url: string): Response {

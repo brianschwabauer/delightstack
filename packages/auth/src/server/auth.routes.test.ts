@@ -137,7 +137,10 @@ async function callOauthCallback(path: string, options: OauthCtxOptions) {
 /** Reads the payload of a signed OAuth state (without checking it) */
 function decodeState(state: string): Record<string, unknown> {
 	const payload = state.slice(0, state.lastIndexOf('.'));
-	return JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')));
+	const binary = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
+	return JSON.parse(
+		new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0))),
+	);
 }
 
 describe('matchRoute', () => {
@@ -809,6 +812,10 @@ describe('safeRedirect', () => {
 		expect(safeRedirect('/\\evil.example.com')).toBe('/');
 		expect(safeRedirect('https://evil.example.com')).toBe('/');
 		expect(safeRedirect('javascript:alert(1)')).toBe('/');
+		// Browsers strip tabs/newlines and treat any backslash as a slash
+		expect(safeRedirect('/\t/evil.example.com')).toBe('/');
+		expect(safeRedirect('/\n/evil.example.com')).toBe('/');
+		expect(safeRedirect('/app\\..\\..\\evil')).toBe('/');
 	});
 
 	it('falls back to the root for empty values', () => {
@@ -1174,6 +1181,34 @@ describe('OAuth state is bound to the browser that started the flow', () => {
 		});
 		const again = await startOauth('/signin/google', { uid: null, oauth: { google } });
 		expect(again.nonce).not.toBe(started.nonce);
+	});
+
+	it('carries text outside Latin-1 in the state (a curly apostrophe, emoji)', async () => {
+		stubProvider();
+		const query = new URLSearchParams({
+			redirect: '/deals?q=Nguyễn',
+			name: 'Siobhán O’Brien 🌳',
+		});
+		const started = await startOauth(`/signin/google?${query}`, {
+			uid: null,
+			oauth: { google },
+		});
+		expect(started.response.status).toBe(302);
+		expect(decodeState(started.state)).toMatchObject({
+			redirect: '/deals?q=Nguy%E1%BB%85n',
+			signup: { name: 'Siobhán O’Brien 🌳' },
+		});
+		const callback = await callOauthCallback(
+			`/signin/google/callback?code=abc&state=${started.state}`,
+			{
+				uid: null,
+				oauth: { google },
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: { signInWithOauth: signInStub() },
+			},
+		);
+		expect(callback.status).toBe(302);
+		expect(callback.headers.get('location')).toBe('/deals?q=Nguy%E1%BB%85n');
 	});
 
 	it('follows the cookie config, so the flow works on a plain-http dev origin', async () => {
