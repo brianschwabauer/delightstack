@@ -124,6 +124,6 @@ ${'  '}<Input label="Email" name="email" skeleton={loading} bind:value={email} /
 - Semantic `<fieldset>` and `<legend>` HTML elements
 - `aria-describedby` links to description and error text
 - Collapsible label is keyboard-activated with Enter/Space and uses `aria-expanded`
-- Native `<fieldset disabled>` propagates disabled state to all child form controls
+- `disabled` reaches every child form control: native `<fieldset disabled>` for native inputs, and a context the custom controls (Checkbox, Toggle, Radio, Range, Rating, Select) read
 - Error message uses `role="alert"` for screen reader announcements
 - Required indicator shows red asterisk with `aria-hidden="true"`

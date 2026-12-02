@@ -381,5 +381,7 @@ interface InputOption {
 - `aria-required` when required
 - `aria-invalid` on error state
 - Full keyboard support for all modes
-- Autocomplete: screen reader announces result count, keyboard navigation with arrow keys
+- Autocomplete: screen reader announces result count, keyboard navigation with arrow keys; Escape closes the open panel and stops there
+- While a `Form` submits, fields are `readonly` with `aria-disabled` instead of `disabled`, so the focused field keeps focus
+- Password visibility toggle and chip remove buttons are reachable by keyboard
 - Focus ring visible on `:focus-visible`

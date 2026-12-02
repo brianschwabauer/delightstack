@@ -55,7 +55,7 @@ A circular upload area for profile pictures. Automatically single-file only.
 
 ### File Validation
 
-Validate file type, size, and count. Errors are reported per file via the `onerror` callback.
+Validate file type, size, and count. Errors are reported per file via the `onerror` callback. Without an `onerror` handler, the reason a file was turned away shows below the upload area instead (an `error` prop takes its place).
 
 <ComponentPreview code={`<FileUpload
 ${'  '}bind:files
@@ -133,5 +133,5 @@ ${'  '}{/snippet}
 - Keyboard navigation: Tab to focus, Enter/Space to open file picker
 - `aria-label` on the drop zone describes the action
 - Each file in the list has a labeled remove button
-- Focus management after file selection
+- Focus management after file selection; removing a file moves focus to the next file's remove button, or back to the upload control when the list is empty
 - Drag-and-drop provides visual feedback with border and background color changes

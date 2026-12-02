@@ -2,11 +2,15 @@
 	import { tooltip } from '@delightstack/utilities';
 	import { getContext, untrack } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import type { FieldsetContext } from './Fieldset.svelte';
+	import { roundToStep, snapToStep, stepCount } from './range-step.js';
 
 	const propId = $props.id();
 	let {
-		/** Current value: number for single, [number, number] for range mode */
-		value = $bindable(0) as number | [number, number],
+		/** Current value: number for single, [number, number] for range mode.
+		 *  When omitted inside a Form (with a name), the value is driven by the
+		 *  form data instead. */
+		value = $bindable() as number | [number, number] | undefined,
 
 		/** Minimum value */
 		min = 0,
@@ -98,13 +102,20 @@
 	/* ------------------------------------------------------------------ */
 
 	const form_ctx = getContext<FormContext | undefined>('form');
+	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
 	let lower_input = $state<HTMLInputElement | undefined>(undefined);
 
-	/** Inside a Form with a name, the slider value flows through the form data */
-	const context_driven = untrack(() => !!(form_ctx && name));
+	/**
+	 * Context-driven mode: inside a Form, with a name, and no value passed,
+	 * the slider value flows through the form data. Decided once at mount so
+	 * an explicit binding is never overwritten by the form.
+	 */
+	const context_driven = untrack(() => !!(form_ctx && name && value === undefined));
 
-	/** Disabled merges the parent form's disabled/submitting state */
-	const effectively_disabled = $derived(disabled || (form_ctx?.disabled ?? false));
+	/** Disabled merges the parent form's disabled/submitting state and a Fieldset's */
+	const effectively_disabled = $derived(
+		disabled || (form_ctx?.disabled ?? false) || (fieldset_ctx?.disabled ?? false),
+	);
 
 	/** Error from the local prop or the parent form context */
 	const resolved_error = $derived.by(() => {
@@ -141,13 +152,14 @@
 	// Push the current value into the form data. Called synchronously from the
 	// value-change handlers (not a $effect) so the form data is fresh before the
 	// pull effect above re-runs — otherwise it would read the stale value and
-	// clobber the change.
+	// clobber the change. Writing does not depend on context_driven: a bound
+	// value still has to reach the submitted form data.
 	function pushValue() {
-		if (context_driven && form_ctx && name) form_ctx.setValue(name, emitValue());
+		if (form_ctx && name) form_ctx.setValue(name, emitValue());
 	}
 
 	const lower_value = $derived(
-		range && Array.isArray(value) ? value[0] : (value as number),
+		range && Array.isArray(value) ? value[0] : ((value as number | undefined) ?? 0),
 	);
 	const upper_value = $derived(range && Array.isArray(value) ? value[1] : max);
 
@@ -165,11 +177,16 @@
 	const lower_visual_offset = $derived(active_thumb === 'lower' ? overshoot_px : 0);
 	const upper_visual_offset = $derived(active_thumb === 'upper' ? overshoot_px : 0);
 
-	const tick_count = $derived(Math.floor((max - min) / step));
+	const tick_count = $derived(stepCount(min, max, step));
 
 	function formatDisplay(n: number): string {
 		if (format_value) return format_value(n);
 		return String(n);
+	}
+
+	/** Spoken value: the formatted text when a formatter is given */
+	function valueText(n: number): string | undefined {
+		return format_value ? format_value(n) : undefined;
 	}
 
 	function emitValue() {
@@ -220,9 +237,7 @@
 
 	function valueFromPointer(e: PointerEvent): number {
 		const pct = Math.max(0, Math.min(1, rawPctFromPointer(e)));
-		const raw = min + pct * (max - min);
-		const snapped = Math.round(raw / step) * step;
-		return Math.max(min, Math.min(max, snapped));
+		return snapToStep(min + pct * (max - min), min, max, step);
 	}
 
 	function setValueForThumb(v: number) {
@@ -451,7 +466,10 @@
 			aria-valuenow={lower_value}
 			aria-valuemin={min}
 			aria-valuemax={range ? upper_value : max}
+			aria-valuetext={valueText(lower_value)}
 			aria-label={aria_label || label || 'Range value'}
+			aria-invalid={!!resolved_error || undefined}
+			aria-describedby={resolved_error ? `${id}-error` : undefined}
 			oninput={onLowerInput}
 			onchange={onLowerChange}
 			onpointerenter={() => (lower_hovering = true)}
@@ -471,6 +489,9 @@
 				aria-valuenow={upper_value}
 				aria-valuemin={lower_value}
 				aria-valuemax={max}
+				aria-valuetext={valueText(upper_value)}
+				aria-invalid={!!resolved_error || undefined}
+				aria-describedby={resolved_error ? `${id}-error` : undefined}
 				aria-label={aria_label
 					? `${aria_label} upper`
 					: label
@@ -508,7 +529,7 @@
 		{#if show_ticks && tick_count <= 50}
 			<div class="ticks" aria-hidden="true">
 				{#each { length: tick_count + 1 } as _, i}
-					{@const tick_value = min + i * step}
+					{@const tick_value = roundToStep(min + i * step, min, step)}
 					{@const tick_pct = ((tick_value - min) / (max - min)) * 100}
 					{@const tick_offset = 0.5 - tick_pct / 100}
 					<span
@@ -535,7 +556,7 @@
 	{/if}
 
 	{#if resolved_error}
-		<span class="error-text">{resolved_error}</span>
+		<span class="error-text" id="{id}-error">{resolved_error}</span>
 	{/if}
 </div>
 
@@ -649,10 +670,7 @@
 
 	/* During drag: no position transition (track follows handle via reactive offset) */
 	.dragging .track-segment.active {
-		transition:
-			height 200ms ease,
-			box-shadow 200ms ease;
-		box-shadow: 0 0 8px rgb(from var(--fill-color) r g b / 0.35);
+		transition: height 200ms ease;
 	}
 	.dragging .track-segment.inactive {
 		transition: height 200ms ease;
@@ -721,12 +739,12 @@
 
 	/* Focus ring — drawn on the (transparent) thumb so it traces the handle box */
 	input:focus-visible::-webkit-slider-thumb {
-		outline: 2px solid var(--color-border-active, currentColor);
+		outline: 2px solid var(--focus-ring-color, var(--color-action));
 		outline-offset: 2px;
 		border-radius: calc(var(--handle-width) / 2);
 	}
 	input:focus-visible::-moz-range-thumb {
-		outline: 2px solid var(--color-border-active, currentColor);
+		outline: 2px solid var(--focus-ring-color, var(--color-action));
 		outline-offset: 2px;
 		border-radius: calc(var(--handle-width) / 2);
 	}
@@ -914,6 +932,35 @@
 			transform: translateX(-50%) rotate(90deg);
 		}
 	}
+	/* Forced colours drop background colours, which draw the whole slider
+	   (handle, fill and track), so paint them with system colours. */
+	@media (forced-colors: active) {
+		.track-segment,
+		.handle,
+		.tick {
+			forced-color-adjust: none;
+		}
+		.track-segment.active,
+		.handle {
+			background: Highlight;
+		}
+		.track-segment.inactive {
+			background: CanvasText;
+		}
+		.tick {
+			background: CanvasText;
+		}
+		.tick.active {
+			background: HighlightText;
+		}
+		.disabled {
+			.track-segment.active,
+			.handle {
+				background: GrayText;
+			}
+		}
+	}
+
 	/* Reduced motion: state still changes, but nothing travels — transitions
 	   keep only color/opacity, and presses and hover lifts stay put. Loading
 	   spinners keep spinning (a frozen ring stops reading as "busy"). */

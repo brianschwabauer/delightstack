@@ -2,6 +2,7 @@
 	import { tooltip } from '@delightstack/utilities';
 	import { getContext, untrack, type Snippet } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import type { FieldsetContext } from './Fieldset.svelte';
 
 	/** `boolean` normally; widened to `boolean | null` in indeterminate mode */
 	type Checked = Indeterminate extends true ? boolean | null : boolean;
@@ -96,11 +97,17 @@
 	/* ------------------------------------------------------------------ */
 
 	const form_ctx = getContext<FormContext | undefined>('form');
-	let track_element = $state<HTMLElement | undefined>(undefined);
+	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
+	let input_element = $state<HTMLInputElement | undefined>(undefined);
+
+	/** Disabled by the prop, the Form (which includes while it submits), or a Fieldset */
+	const is_disabled = $derived(
+		disabled || (form_ctx?.disabled ?? false) || (fieldset_ctx?.disabled ?? false),
+	);
 
 	$effect(() => {
 		if (!form_ctx || !name) return;
-		if (track_element) form_ctx.register(name, track_element, parse);
+		if (input_element) form_ctx.register(name, input_element, parse);
 		return () => {
 			if (name) form_ctx.unregister(name);
 		};
@@ -179,7 +186,7 @@
 	}
 
 	function toggle() {
-		if (disabled) return;
+		if (is_disabled) return;
 		if (three_state) {
 			// Cycle off → middle → on → off (matching the legacy three-state toggle)
 			setChecked((current === false ? null : current === null ? true : false) as Checked);
@@ -188,8 +195,10 @@
 		}
 	}
 
+	/* Space is the native checkbox's own click (handled in onchange); Enter and
+	   the arrows are added here. */
 	function onKeyDown(e: KeyboardEvent) {
-		if (e.key === ' ' || e.key === 'Enter') {
+		if (e.key === 'Enter') {
 			e.preventDefault();
 			toggle();
 		} else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -198,7 +207,7 @@
 			e.preventDefault();
 			const order = (three_state ? [false, null, true] : [false, true]) as Checked[];
 			const next = order[order.indexOf(current) + (e.key === 'ArrowRight' ? 1 : -1)];
-			if (next !== undefined) setChecked(next);
+			if (next !== undefined && !is_disabled) setChecked(next);
 		}
 	}
 
@@ -241,7 +250,7 @@
 	}
 
 	function onTrackPointerDown(e: PointerEvent) {
-		if (disabled) return;
+		if (is_disabled) return;
 		pressed = true;
 		const track = e.currentTarget as HTMLElement;
 		const rect = track.getBoundingClientRect();
@@ -264,7 +273,7 @@
 	}
 
 	function onTrackPointerMove(e: PointerEvent) {
-		if (!pressed || disabled) return;
+		if (!pressed || is_disabled) return;
 		if (!dragging) {
 			/* A few px of slop so taps stay clicks (the label's native click
 			   handles those) */
@@ -323,7 +332,7 @@
 	class:mixed={current === null}
 	class:indeterminate={three_state}
 	class:has-error={!!resolved_error}
-	class:disabled
+	class:disabled={is_disabled}
 	class:dense
 	class:comfortable
 	class:pressed
@@ -332,17 +341,26 @@
 	for={id}
 	{@attach tooltip_message ? tooltip(tooltip_message) : () => {}}>
 	{#if label && label_position === 'start'}
-		<span class="label">{label}</span>
+		<span class="label" id="{id}-label">{label}</span>
 	{/if}
 
+	<!-- The native checkbox is the one focusable control (a switch, or a
+	     checkbox with a mixed state in three-state mode); the track below is
+	     its visual stand-in. -->
 	<input
+		bind:this={input_element}
 		type="checkbox"
+		role={three_state ? undefined : 'switch'}
 		{name}
 		{value}
 		{id}
-		{disabled}
+		disabled={is_disabled}
 		checked={current === true}
 		indeterminate={current === null}
+		aria-labelledby={label ? `${id}-label` : undefined}
+		aria-invalid={!!resolved_error || undefined}
+		aria-describedby={resolved_error ? `${id}-error` : undefined}
+		onkeydown={onKeyDown}
 		onclick={(e) => {
 			/* A drag just set the value directly — swallow the synthesized label
 			   click so it can't immediately cycle the value again. */
@@ -362,17 +380,11 @@
 			e.currentTarget.indeterminate = current === null;
 		}} />
 
+	<!-- Pointer drags only; a tap reaches the input through the label -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
-	<!-- The dynamic role is always interactive (checkbox/switch), Svelte just
-	     can't see that statically -->
-	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<span
-		bind:this={track_element}
 		class="track"
-		role={three_state ? 'checkbox' : 'switch'}
-		aria-checked={current === null ? 'mixed' : current === true}
-		tabindex={disabled ? -1 : 0}
-		onkeydown={onKeyDown}
+		aria-hidden="true"
 		onpointerdown={onTrackPointerDown}
 		onpointermove={onTrackPointerMove}
 		onlostpointercapture={endDrag}>
@@ -390,11 +402,11 @@
 	{/if}
 
 	{#if label && label_position === 'end'}
-		<span class="label">{label}</span>
+		<span class="label" id="{id}-label">{label}</span>
 	{/if}
 
 	{#if resolved_error}
-		<span class="error-text">{resolved_error}</span>
+		<span class="error-text" id="{id}-error">{resolved_error}</span>
 	{/if}
 </label>
 
@@ -526,8 +538,8 @@
 		transform: none;
 	}
 
-	.track:focus-visible {
-		outline: 2px solid var(--color-border-active, currentColor);
+	input:focus-visible + .track {
+		outline: 2px solid var(--focus-ring-color, var(--color-action));
 		outline-offset: 2px;
 	}
 
@@ -642,6 +654,42 @@
 		font-size: 0.8em;
 		color: var(--color-error-fg, var(--color-error, #d32f2f));
 	}
+	/* Forced colours drop background colours, which carry the whole on/off
+	   state here, so paint the track and thumb with system colours. */
+	@media (forced-colors: active) {
+		.track,
+		.thumb {
+			forced-color-adjust: none;
+		}
+		.track {
+			background-color: Canvas;
+			box-shadow: inset 0 0 0 1px CanvasText;
+		}
+		.thumb {
+			background-color: CanvasText;
+		}
+		.checked .track {
+			background-color: Highlight;
+			box-shadow: none;
+		}
+		.checked .thumb {
+			background-color: HighlightText;
+		}
+		.disabled .track {
+			box-shadow: inset 0 0 0 1px GrayText;
+		}
+		.disabled .thumb,
+		.disabled.checked .track {
+			background-color: GrayText;
+		}
+		.disabled.checked .thumb {
+			background-color: Canvas;
+		}
+		input:focus-visible + .track {
+			outline-color: Highlight;
+		}
+	}
+
 	/* Reduced motion: state still changes, but nothing travels — transitions
 	   keep only color/opacity, and presses and hover lifts stay put. Loading
 	   spinners keep spinning (a frozen ring stops reading as "busy"). */

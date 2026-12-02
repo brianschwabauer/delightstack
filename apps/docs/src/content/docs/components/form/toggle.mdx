@@ -191,9 +191,9 @@ ${'  '}/>
 
 ## Accessibility
 
-- Hidden native `<input type="checkbox">` for form submission and semantics (its `indeterminate` property is set while `checked` is `null`)
-- `role="switch"` on the custom element — `role="checkbox"` in indeterminate mode, since the switch role has no mixed state
-- `aria-checked` reflects toggle state (`"mixed"` while `checked` is `null`)
+- One focusable control: the visually hidden native `<input type="checkbox">`, which also submits the value. The track is its visual stand-in (its `indeterminate` property is set while `checked` is `null`)
+- `role="switch"` on the input; a plain checkbox in indeterminate mode, since the switch role has no mixed state
+- Named by `label`; `aria-invalid` and `aria-describedby` tie an error to it
 - Full keyboard support: Space and Enter to toggle (cycles all three states in indeterminate mode); Arrow Left/Right step directly between stops
 - The thumb is draggable with pointer or touch, with magnetic snap points and spring physics
 - Focus ring visible on keyboard focus (`:focus-visible`)

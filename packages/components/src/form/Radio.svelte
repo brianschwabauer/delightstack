@@ -12,6 +12,17 @@
 		size: '0' | '1' | '2' | '3';
 		/** Selects the radio with the given value */
 		select: (value: string) => void;
+		/** The value of the one radio that takes Tab focus (roving tabindex):
+		 *  the checked radio, or the first enabled one when none is checked */
+		readonly tab_stop?: string;
+		/** Adds a radio to the group's roving tabindex; returns its removal */
+		register?: (radio: RadioGroupMember) => () => void;
+	}
+
+	export interface RadioGroupMember {
+		readonly value: string;
+		readonly disabled: boolean;
+		readonly element: HTMLElement | undefined;
 	}
 </script>
 
@@ -19,6 +30,7 @@
 	import { ripple, tooltip } from '@delightstack/utilities';
 	import { getContext, setContext, untrack, type Snippet } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import type { FieldsetContext } from './Fieldset.svelte';
 
 	const propId = $props.id();
 
@@ -27,8 +39,10 @@
 	/* ------------------------------------------------------------------ */
 	let {
 		/* --- Radio props --- */
-		/** The value of this radio option (required for Radio) */
-		value = $bindable(''),
+		/** The value of this radio option (required for Radio). On a RadioGroup,
+		 *  the selected value; when omitted inside a Form (with a name), the
+		 *  selection is driven by the form data instead. */
+		value = $bindable() as string | undefined,
 
 		/** Whether this individual radio is checked (bindable, for standalone use) */
 		checked = $bindable(false),
@@ -98,10 +112,47 @@
 	/* ------------------------------------------------------------------ */
 
 	const form_ctx = getContext<FormContext | undefined>('form');
+	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
 	let group_element = $state<HTMLElement | undefined>(undefined);
 
-	/** Disabled merges the parent form's disabled/submitting state */
-	const effectively_disabled = $derived(disabled || (form_ctx?.disabled ?? false));
+	/** Disabled merges the parent form's disabled/submitting state and a Fieldset's */
+	const effectively_disabled = $derived(
+		disabled || (form_ctx?.disabled ?? false) || (fieldset_ctx?.disabled ?? false),
+	);
+
+	/** The value as a string: a group with nothing selected, or a radio
+	 *  missing its value, reads as '' */
+	const own_value = $derived(value ?? '');
+
+	/**
+	 * Context-driven mode (RadioGroup): inside a Form, with a name, and no
+	 * value passed, the selection mirrors the form data. Decided once at
+	 * mount so an explicit binding is never overwritten by the form.
+	 */
+	const context_driven = untrack(
+		() => isGroup && !!(form_ctx && name && value === undefined),
+	);
+
+	/** The group's radios, for the roving tabindex */
+	let members = $state.raw<RadioGroupMember[]>([]);
+
+	/** The value of the radio Tab lands on: the checked one, else the first enabled */
+	const tab_stop = $derived.by(() => {
+		const enabled = members.filter((m) => !m.disabled);
+		if (enabled.some((m) => m.value === own_value)) return own_value;
+		const placed = enabled.filter((m) => m.element);
+		placed.sort((a, b) =>
+			a.element!.compareDocumentPosition(b.element!) & Node.DOCUMENT_POSITION_FOLLOWING
+				? -1
+				: 1,
+		);
+		return (placed[0] ?? enabled[0])?.value;
+	});
+
+	/** The element that takes focus for the group (Form focus-on-error) */
+	const focus_target = $derived(
+		members.find((m) => !m.disabled && m.value === tab_stop)?.element,
+	);
 
 	/** Group error from the local prop or the parent form context */
 	const resolved_error = $derived.by(() => {
@@ -119,7 +170,7 @@
 				return name || id;
 			},
 			get value() {
-				return value;
+				return own_value;
 			},
 			get disabled() {
 				return effectively_disabled;
@@ -135,20 +186,38 @@
 				}
 				onchange?.({ value: val });
 			},
+			get tab_stop() {
+				return tab_stop;
+			},
+			register(member: RadioGroupMember) {
+				members = [...members, member];
+				return () => {
+					members = members.filter((m) => m !== member);
+				};
+			},
 		};
 		setContext<RadioGroupContext>('radio-group', ctx);
 
-		// Register the group with a parent Form (focus-on-error + field validator)
+		// Register the group with a parent Form (focus-on-error + field
+		// validator). The registered element is the radio Tab would land on, so
+		// the Form's focus() reaches a focusable control; re-registering as the
+		// selection moves just updates the entry, so the unregister (which also
+		// clears the field's error) only runs on unmount or a name change.
 		$effect(() => {
 			if (!form_ctx || !name) return;
-			if (group_element) form_ctx.register(name, group_element, parse);
-			return () => form_ctx.unregister(name);
+			const registered_name = name;
+			return () => form_ctx.unregister(registered_name);
+		});
+		$effect(() => {
+			if (!form_ctx || !name) return;
+			const element = focus_target ?? group_element;
+			if (element) form_ctx.register(name, element, parse);
 		});
 
 		// Context-driven: drive the selected value from the form data when the
 		// group lives inside a Form and has a name — no bind:value needed.
 		$effect(() => {
-			if (!form_ctx || !name) return;
+			if (!context_driven || !form_ctx || !name) return;
 			const ctx_value = form_ctx.getValue(name);
 			const next = ctx_value == null ? '' : String(ctx_value);
 			if (next !== value) value = next;
@@ -160,8 +229,40 @@
 	/* ------------------------------------------------------------------ */
 	const group = getContext<RadioGroupContext | undefined>('radio-group');
 
-	const isSelected = $derived(group ? group.value === value : checked);
-	const isDisabled = $derived(group ? group.disabled || disabled : disabled);
+	const isSelected = $derived(group ? group.value === own_value : checked);
+	const isDisabled = $derived(
+		group
+			? group.disabled || disabled
+			: disabled || (form_ctx?.disabled ?? false) || (fieldset_ctx?.disabled ?? false),
+	);
+	let indicator_element = $state<HTMLElement | undefined>(undefined);
+
+	/* Join the group's roving tabindex. Getters keep the entry live; untrack
+	   because registering reads and writes the group's member list. */
+	$effect(() => {
+		if (isGroup || !group?.register) return;
+		const register = group.register;
+		return untrack(() =>
+			register({
+				get value() {
+					return own_value;
+				},
+				get disabled() {
+					return isDisabled;
+				},
+				get element() {
+					return indicator_element;
+				},
+			}),
+		);
+	});
+
+	/** Only one radio in a group is a Tab stop; arrows move between them */
+	const tab_index = $derived.by(() => {
+		if (isDisabled) return -1;
+		if (!group || group.tab_stop === undefined) return 0;
+		return group.tab_stop === own_value ? 0 : -1;
+	});
 	const effectiveSize = $derived(group ? group.size : size);
 	const effectiveName = $derived(group ? group.name : name);
 	const px = $derived(sizes[effectiveSize] ?? 20);
@@ -196,10 +297,10 @@
 	function select() {
 		if (isDisabled) return;
 		if (group) {
-			group.select(value);
+			group.select(own_value);
 		} else {
 			checked = true;
-			onchange?.({ value });
+			onchange?.({ value: own_value });
 		}
 	}
 
@@ -249,6 +350,8 @@
 		role="radiogroup"
 		aria-labelledby={label ? `${id}-group-label` : undefined}
 		aria-required={required || undefined}
+		aria-invalid={!!resolved_error || undefined}
+		aria-describedby={resolved_error ? `${id}-error` : undefined}
 		{id}>
 		{#if label}
 			<span id="{id}-group-label" class="group-label">{label}</span>
@@ -257,7 +360,7 @@
 			{@render children?.()}
 		</div>
 		{#if resolved_error}
-			<span class="error-text">{resolved_error}</span>
+			<span class="error-text" id="{id}-error">{resolved_error}</span>
 		{/if}
 	</div>
 {:else}
@@ -281,7 +384,7 @@
 			type="radio"
 			id="{id}-input"
 			name={effectiveName}
-			{value}
+			value={own_value}
 			checked={isSelected}
 			disabled={isDisabled}
 			{required}
@@ -289,10 +392,11 @@
 			aria-hidden="true" />
 
 		<div
+			bind:this={indicator_element}
 			class="indicator-wrapper"
 			class:selected={isSelected}
 			role="radio"
-			tabindex={isDisabled ? -1 : 0}
+			tabindex={tab_index}
 			aria-checked={isSelected}
 			aria-disabled={isDisabled}
 			aria-labelledby={label ? `${id}-label` : undefined}
@@ -462,7 +566,7 @@
 		}
 
 		&:focus-visible {
-			box-shadow: 0 0 0 2px var(--color-text, currentColor);
+			box-shadow: 0 0 0 2px var(--focus-ring-color, var(--color-action));
 		}
 	}
 
@@ -538,6 +642,37 @@
 		color: var(--color-text-disabled, #888);
 		line-height: 1.3;
 	}
+	/* Forced colours: the selected dot is a fill, so paint it with system
+	   colours rather than let it drop out. */
+	@media (forced-colors: active) {
+		.indicator {
+			forced-color-adjust: none;
+
+			.ring {
+				stroke: CanvasText;
+			}
+			&.selected {
+				.ring {
+					stroke: Highlight;
+				}
+				.dot {
+					fill: Highlight;
+				}
+			}
+		}
+		.disabled .indicator {
+			.ring {
+				stroke: GrayText;
+			}
+			&.selected .dot {
+				fill: GrayText;
+			}
+		}
+		.indicator-wrapper:focus-visible {
+			outline: 2px solid Highlight;
+		}
+	}
+
 	/* Reduced motion: state still changes, but nothing travels — transitions
 	   keep only color/opacity, and presses and hover lifts stay put. Loading
 	   spinners keep spinning (a frozen ring stops reading as "busy"). */

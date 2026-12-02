@@ -1,6 +1,6 @@
 ---
 title: Select
-description: A dropdown selection component with search, multi-select with chips, option groups, async loading, creatable mode, and virtual scrolling for large lists.
+description: A dropdown selection component with search, multi-select with chips, option groups, async loading, and creatable mode.
 ---
 
 import { Select } from '@delightstack/components/form';
@@ -117,7 +117,7 @@ ${'  '}];
 
 ### Async Loading
 
-Use `onsearch` to load options dynamically. The component debounces search input internally.
+Use `onsearch` to load options dynamically. The component debounces search input internally, and shows the options you pass as they are: with `onsearch`, filtering is up to you.
 
 <ComponentPreview code={`<script>
   import { Select } from '@delightstack/components';
@@ -284,6 +284,8 @@ interface SelectOption {
 - Options: `role="option"`, `aria-selected`
 - Multi-select: `aria-multiselectable="true"` on listbox
 - Search input: `aria-label="Search options"`
+- Named by `label` (`aria-labelledby`); `aria-activedescendant` follows the highlighted option
+- Chip remove and clear controls are buttons with labels; Backspace in an empty search removes the last chip
+- Escape closes an open dropdown and stops there, so a surrounding modal stays open
 - Full keyboard navigation: Tab, Arrow keys, Enter to select, Escape to close, Home/End
 - Focus management: focus moves to search/first option on open, returns to trigger on close
-- Virtual scrolling activates automatically for 100+ options

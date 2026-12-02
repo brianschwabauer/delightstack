@@ -2,6 +2,7 @@
 	import { ripple, tooltip } from '@delightstack/utilities';
 	import { getContext, untrack } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import type { FieldsetContext } from './Fieldset.svelte';
 
 	const propId = $props.id();
 	let {
@@ -85,6 +86,12 @@
 	/* ------------------------------------------------------------------ */
 
 	const form_ctx = getContext<FormContext | undefined>('form');
+	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
+
+	/** Disabled by the prop, the Form (which includes while it submits), or a Fieldset */
+	const is_disabled = $derived(
+		disabled || (form_ctx?.disabled ?? false) || (fieldset_ctx?.disabled ?? false),
+	);
 
 	$effect(() => {
 		if (!form_ctx || !name) return;
@@ -156,7 +163,7 @@
 	$effect(() => () => clearTimeout(animation_timer));
 
 	function toggle() {
-		if (disabled) return;
+		if (is_disabled) return;
 		checked = !is_checked;
 		if (form_ctx && name) {
 			form_ctx.setValue(name, checked);
@@ -182,7 +189,7 @@
 	class={['checkbox', class_name].filter(Boolean).join(' ')}
 	class:dense
 	class:comfortable
-	class:disabled
+	class:disabled={is_disabled}
 	class:has-error={!!resolved_error}
 	{@attach tooltip(tooltip_message)}
 	style:--size="{px}px"
@@ -195,7 +202,7 @@
 		{name}
 		{value}
 		{required}
-		{disabled}
+		disabled={is_disabled}
 		checked={is_checked}
 		indeterminate={show_indeterminate}
 		tabindex={-1}
@@ -207,11 +214,13 @@
 		class:checked={is_checked}
 		class:indeterminate={show_indeterminate}
 		role="checkbox"
-		tabindex={disabled ? -1 : 0}
+		tabindex={is_disabled ? -1 : 0}
 		aria-checked={show_indeterminate ? 'mixed' : is_checked}
-		aria-disabled={disabled}
+		aria-disabled={is_disabled}
 		aria-labelledby={label ? `${id}-label` : undefined}
-		{@attach ripple({ enabled: !disabled, centered: true, opacity: 0.15 })}
+		aria-invalid={!!resolved_error || undefined}
+		aria-describedby={resolved_error ? `${id}-error` : undefined}
+		{@attach ripple({ enabled: !is_disabled, centered: true, opacity: 0.15 })}
 		onkeydown={onKeyDown}>
 		<svg
 			class="indicator"
@@ -256,7 +265,7 @@
 	{/if}
 
 	{#if resolved_error}
-		<span class="error-text">{resolved_error}</span>
+		<span class="error-text" id="{id}-error">{resolved_error}</span>
 	{/if}
 </div>
 
@@ -362,7 +371,7 @@
 		}
 
 		&:focus-visible {
-			box-shadow: 0 0 0 2px var(--color-text, currentColor);
+			box-shadow: 0 0 0 2px var(--focus-ring-color, var(--color-action));
 			border-radius: 50%;
 		}
 	}
@@ -484,6 +493,43 @@
 		color: var(--color-error-fg, var(--color-error, #d32f2f));
 		margin-top: -0.25em;
 	}
+	/* Forced colours: the checked state is a filled box, so paint it with
+	   system colours rather than let the fill drop out. */
+	@media (forced-colors: active) {
+		.indicator {
+			forced-color-adjust: none;
+
+			.box {
+				stroke: CanvasText;
+			}
+			&:is(.checked, .indeterminate, .animating-uncheck) .box {
+				stroke: Highlight;
+				fill: Highlight;
+			}
+			&.checked .check,
+			&.indeterminate .dash,
+			&.animating-uncheck .check {
+				stroke: HighlightText;
+			}
+		}
+		.disabled .indicator {
+			.box {
+				stroke: GrayText;
+			}
+			&:is(.checked, .indeterminate) .box {
+				stroke: GrayText;
+				fill: GrayText;
+			}
+			&.checked .check,
+			&.indeterminate .dash {
+				stroke: Canvas;
+			}
+		}
+		.indicator-wrapper:focus-visible {
+			outline: 2px solid Highlight;
+		}
+	}
+
 	/* Reduced motion: state still changes, but nothing travels — transitions
 	   keep only color/opacity, and presses and hover lifts stay put. Loading
 	   spinners keep spinning (a frozen ring stops reading as "busy"). */

@@ -199,7 +199,7 @@ ${'  '}<Button type="submit">Submit</Button>
 |-------|--------|-------------|
 | `onsubmit` | `{ data, is_valid }` | Form submitted. Can return a Promise for automatic loading state |
 | `onchange` | `{ data, errors }` | Form data changed |
-| `onerror` | `{ errors, error? }` | Validation failed on submit, or an entity save rejected |
+| `onerror` | `{ errors, error? }` | Validation failed on submit, or `onsubmit` or an entity save rejected |
 | `onsaved` | `{ entity }` | An entity-backed form saved successfully |
 | `onreset` | - | Form was reset |
 

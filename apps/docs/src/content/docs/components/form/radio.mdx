@@ -165,7 +165,7 @@ ${'  '}<Radio value="b" label="Option B" />
 
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
-| `value` | `string` | `''` | Selected value, bindable |
+| `value` | `string` | - | Selected value, bindable. Omit it inside a `Form` (with `name`) to use the form's data |
 | `name` | `string` | `''` | Shared group name |
 | `disabled` | `boolean` | `false` | Disable all radio options |
 | `size` | `'0' \| '1' \| '2' \| '3'` | `'1'` | Size for all child radios |
@@ -202,6 +202,16 @@ interface RadioGroupContext {
   disabled: boolean;
   size: '0' | '1' | '2' | '3';
   select: (value: string) => void;
+  /** The radio Tab lands on (roving tabindex) */
+  readonly tab_stop?: string;
+  /** Adds a radio to the roving tabindex; returns its removal */
+  register?: (radio: RadioGroupMember) => () => void;
+}
+
+interface RadioGroupMember {
+  readonly value: string;
+  readonly disabled: boolean;
+  readonly element: HTMLElement | undefined;
 }
 ```
 
@@ -212,6 +222,8 @@ interface RadioGroupContext {
 - `aria-describedby` for description text
 - `aria-required` when required
 - RadioGroup rendered as `<div role="radiogroup">` with `aria-labelledby`
-- Full keyboard navigation: Arrow keys move between options within a group, Tab moves between groups
+- One Tab stop per group (roving tabindex): the checked radio, or the first enabled one when none is checked
+- Arrow keys move focus and selection between options within a group, Tab moves between groups
+- `aria-invalid` and `aria-describedby` tie a group error to the `radiogroup`
 - Focus ring visible only on keyboard focus (`:focus-visible`)
 - Selection dot animates with `scale()` for satisfying visual feedback

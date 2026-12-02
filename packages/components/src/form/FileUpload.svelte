@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { type Snippet } from 'svelte';
+	import { getContext, tick, untrack, type Snippet } from 'svelte';
+	import type { FieldsetContext } from './Fieldset.svelte';
 	import { ripple } from '@delightstack/utilities';
 	import Button from '../actions/Button.svelte';
 
@@ -100,7 +101,17 @@
 
 	let drag_counter = $state(0);
 	let input_element = $state<HTMLInputElement | undefined>(undefined);
+	let root_element = $state<HTMLElement | undefined>(undefined);
 	let preview_urls = $state<Map<File, string>>(new Map());
+
+	/** Why the last picked or dropped files were turned away. Shown only when there is
+	 *  neither an `error` prop nor an `onerror` handler, so an app that reports the
+	 *  rejection itself (a toast, say) doesn't show it twice. */
+	let rejection = $state<string | undefined>(undefined);
+	const shown_error = $derived(error ?? (onerror ? undefined : rejection));
+
+	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
+	const is_disabled = $derived(disabled || (fieldset_ctx?.disabled ?? false));
 
 	const is_drag_over = $derived(drag_counter > 0);
 
@@ -132,9 +143,19 @@
 		preview_urls = next;
 	}
 
-	// Note: remaining object URLs are left to be garbage-collected by the
-	// browser when the page unloads; revoking them here would require reading
-	// the reactive `preview_urls` state which caused effect loops.
+	// Keep previews in step with `files` however it changes — including a
+	// parent resetting it. untrack: syncPreviewUrls reads and writes
+	// preview_urls, which must not become a dependency of this effect.
+	$effect(() => {
+		const next = [...files];
+		untrack(() => syncPreviewUrls(next));
+	});
+
+	$effect(() => () => {
+		untrack(() => {
+			for (const url of preview_urls.values()) URL.revokeObjectURL(url);
+		});
+	});
 
 	function isImage(file: File): boolean {
 		return file.type.startsWith('image/');
@@ -166,28 +187,31 @@
 
 	function validateAndAddFiles(incoming: File[]) {
 		const valid_files: File[] = [];
+		const reasons = new Set<string>();
+		const reject = (file: File, message: string) => {
+			reasons.add(message);
+			onerror?.({ file, error: message });
+		};
+		rejection = undefined;
 
 		for (const file of incoming) {
 			// Type validation
 			if (accept && !matchesAccept(file, accept)) {
-				onerror?.({
-					file,
-					error: `File type "${file.type || file.name}" is not accepted`,
-				});
+				reject(file, `File type "${file.type || file.name}" is not accepted`);
 				continue;
 			}
 
 			// Size validation
 			if (max_size && file.size > max_size) {
-				onerror?.({
-					file,
-					error: `File exceeds maximum size of ${formatSize(max_size)}`,
-				});
+				reject(file, `File exceeds maximum size of ${formatSize(max_size)}`);
 				continue;
 			}
 
 			valid_files.push(file);
 		}
+
+		// Assigned again below if the file count limit turns more away
+		rejection = reasons.size ? [...reasons].join('. ') : undefined;
 
 		if (valid_files.length === 0) return;
 
@@ -206,9 +230,8 @@
 			// Count validation
 			if (max_files && new_files.length > max_files) {
 				const excess = new_files.slice(max_files);
-				for (const file of excess) {
-					onerror?.({ file, error: `Maximum of ${max_files} files allowed` });
-				}
+				for (const file of excess) reject(file, `Maximum of ${max_files} files allowed`);
+				rejection = [...reasons].join('. ');
 				new_files = new_files.slice(0, max_files);
 			}
 		} else {
@@ -225,12 +248,31 @@
 		if (!file) return;
 		const next = files.filter((_, i) => i !== index);
 		files = next;
+		rejection = undefined;
 		syncPreviewUrls(next);
 		onremove?.({ file, index });
 	}
 
+	/** The remove button disappears with its file; when it had focus, hand
+	 *  focus to the file now in its place (or the one before), or to the
+	 *  upload control once the list is empty. */
+	async function removeFromButton(index: number, e: MouseEvent) {
+		const had_focus = e.currentTarget === document.activeElement;
+		removeFile(index);
+		if (!had_focus) return;
+		await tick();
+		const buttons = root_element?.querySelectorAll<HTMLElement>(
+			'.file-list .remove-button',
+		);
+		const next = buttons?.[Math.min(index, buttons.length - 1)];
+		const fallback = root_element?.querySelector<HTMLElement>(
+			'.dropzone, .avatar-upload, .compact-wrapper button',
+		);
+		(next ?? fallback)?.focus();
+	}
+
 	function openFilePicker() {
-		if (disabled || skeleton) return;
+		if (is_disabled || skeleton) return;
 		input_element?.click();
 	}
 
@@ -251,7 +293,7 @@
 
 	function onDragEnter(e: DragEvent) {
 		e.preventDefault();
-		if (disabled || skeleton) return;
+		if (is_disabled || skeleton) return;
 		drag_counter++;
 	}
 
@@ -261,13 +303,13 @@
 
 	function onDragLeave(e: DragEvent) {
 		e.preventDefault();
-		if (disabled || skeleton) return;
+		if (is_disabled || skeleton) return;
 		drag_counter--;
 	}
 
 	function onDrop(e: DragEvent) {
 		e.preventDefault();
-		if (disabled || skeleton) return;
+		if (is_disabled || skeleton) return;
 		drag_counter = 0;
 		if (!e.dataTransfer?.files?.length) return;
 		validateAndAddFiles(Array.from(e.dataTransfer.files));
@@ -278,14 +320,15 @@
 </script>
 
 <div
+	bind:this={root_element}
 	class={['file-upload', `size-${size}`, `variant-${variant}`, class_name]
 		.filter(Boolean)
 		.join(' ')}
-	class:disabled
+	class:disabled={is_disabled}
 	class:dense
 	class:comfortable
 	class:skeleton
-	class:has-error={!!error}>
+	class:has-error={!!shown_error}>
 	{#if label}
 		<label id={label_id} for={id}>{label}</label>
 	{/if}
@@ -297,7 +340,7 @@
 		{name}
 		{accept}
 		multiple={avatar ? false : multiple}
-		{disabled}
+		disabled={is_disabled}
 		onchange={onInputChange}
 		tabindex={-1}
 		aria-hidden="true" />
@@ -310,15 +353,16 @@
 			class:drag-over={is_drag_over}
 			class:has-image={!!avatar_preview_url}
 			role="button"
-			tabindex={disabled ? -1 : 0}
+			tabindex={is_disabled ? -1 : 0}
 			aria-label={label || 'Upload avatar'}
+			aria-describedby={shown_error ? error_id : undefined}
 			ondragenter={onDragEnter}
 			ondragover={onDragOver}
 			ondragleave={onDragLeave}
 			ondrop={onDrop}
 			onclick={openFilePicker}
 			onkeydown={onKeyDown}
-			{@attach ripple({ enabled: !disabled && !skeleton })}>
+			{@attach ripple({ enabled: !is_disabled && !skeleton })}>
 			{#if avatar_preview_url}
 				<img class="avatar-preview" src={avatar_preview_url} alt="Avatar preview" />
 			{:else}
@@ -370,7 +414,11 @@
 			ondragover={onDragOver}
 			ondragleave={onDragLeave}
 			ondrop={onDrop}>
-			<Button outline {disabled} onclick={openFilePicker}>
+			<Button
+				outline
+				disabled={is_disabled}
+				aria-describedby={shown_error ? error_id : undefined}
+				onclick={openFilePicker}>
 				<svg
 					class="upload-icon"
 					viewBox="0 0 24 24"
@@ -395,15 +443,16 @@
 			class="dropzone"
 			class:drag-over={is_drag_over}
 			role="button"
-			tabindex={disabled ? -1 : 0}
+			tabindex={is_disabled ? -1 : 0}
 			aria-label={label || 'Drop files here or click to browse'}
+			aria-describedby={shown_error ? error_id : undefined}
 			ondragenter={onDragEnter}
 			ondragover={onDragOver}
 			ondragleave={onDragLeave}
 			ondrop={onDrop}
 			onclick={openFilePicker}
 			onkeydown={onKeyDown}
-			{@attach ripple({ enabled: !disabled && !skeleton })}>
+			{@attach ripple({ enabled: !is_disabled && !skeleton })}>
 			<svg class="upload-icon" viewBox="0 0 24 24" aria-hidden="true">
 				<path
 					d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12"
@@ -441,7 +490,7 @@
 							type="button"
 							class="remove-button"
 							aria-label="Remove {file.name}"
-							onclick={() => removeFile(index)}>
+							onclick={(e) => removeFromButton(index, e)}>
 							<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
 								<path
 									d="M18 6L6 18M6 6l12 12"
@@ -457,8 +506,8 @@
 		</div>
 	{/if}
 
-	{#if error}
-		<p class="error-message" id={error_id} role="alert">{error}</p>
+	{#if shown_error}
+		<p class="error-message" id={error_id} role="alert">{shown_error}</p>
 	{/if}
 </div>
 
@@ -657,6 +706,10 @@
 		position: relative;
 		border: 2px dashed var(--color-border, hsl(0 0% 80%));
 		border-radius: var(--radius-lg, 8px);
+		@supports (corner-shape: squircle) {
+			corner-shape: squircle;
+			border-radius: calc(var(--radius-lg, 8px) * var(--squircle-ratio, 2));
+		}
 		/* A faint well at rest, so the zone reads as a place to put something
 		   rather than a dashed outline around nothing. */
 		background: color-mix(in oklch, var(--color-text, currentColor) 3%, transparent);
@@ -691,7 +744,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-border-active, currentColor);
+			outline: 2px solid var(--focus-ring-color, var(--color-action));
 			outline-offset: 2px;
 		}
 
@@ -777,7 +830,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-border-active, currentColor);
+			outline: 2px solid var(--focus-ring-color, var(--color-action));
 			outline-offset: 2px;
 		}
 
@@ -924,7 +977,7 @@
 		transition: none;
 	}
 	.remove-button:focus-visible {
-		outline: 2px solid var(--color-border-active, currentColor);
+		outline: 2px solid var(--focus-ring-color, var(--color-action));
 		outline-offset: 2px;
 	}
 

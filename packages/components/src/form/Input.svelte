@@ -33,6 +33,7 @@
 	import { flip } from 'svelte/animate';
 	import { backOut, quintOut } from 'svelte/easing';
 	import type { FormContext } from './Form.svelte';
+	import type { FieldsetContext } from './Fieldset.svelte';
 	import type { HTMLInputAttributes } from 'svelte/elements';
 	import Button from '../actions/Button.svelte';
 	import { AsyncChange } from './async-change.svelte.js';
@@ -298,9 +299,30 @@
 		return undefined;
 	});
 
-	/** Whether the input is effectively disabled (loading skeleton counts) */
-	const effectively_disabled = $derived(
-		disabled || skeleton || (form_ctx?.disabled ?? false),
+	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
+
+	/**
+	 * While the Form submits, the field is locked but must stay focusable: a
+	 * `disabled` attribute would blur the field the user just pressed Enter in.
+	 * So submitting maps to `readonly` + `aria-disabled` instead, and only a
+	 * real disable (prop, skeleton, a disabled Form or Fieldset) sets `disabled`.
+	 */
+	const form_submitting = $derived(form_ctx?.is_submitting ?? false);
+
+	/** Disabled in a way that sets the native `disabled` attribute */
+	const hard_disabled = $derived(
+		disabled ||
+			skeleton ||
+			(fieldset_ctx?.disabled ?? false) ||
+			(!!form_ctx?.disabled && !form_submitting),
+	);
+
+	/** Whether the input is effectively disabled (loading skeleton and submitting count) */
+	const effectively_disabled = $derived(hard_disabled || form_submitting);
+
+	const native_readonly = $derived(readonly || (form_submitting && !hard_disabled));
+	const submitting_aria_disabled = $derived(
+		form_submitting && !hard_disabled ? ('true' as const) : undefined,
 	);
 
 	/* ------------------------------------------------------------------ */
@@ -320,6 +342,11 @@
 	let ac_loading = $state(false);
 	let ac_filtered = $state<InputOption[]>([]);
 	let ac_debounce_timer: ReturnType<typeof setTimeout> | undefined;
+	/** Set when the latest `onfilter` call rejected; shown as a row in the panel */
+	let ac_failed = $state(false);
+	/** Bumped per `onfilter` call so a slower, older response can't overwrite a newer one */
+	let ac_request = 0;
+	$effect(() => () => clearTimeout(ac_debounce_timer));
 	let dropdown_element = $state<HTMLElement | undefined>(undefined);
 	/* Whether the panel flipped above the field, so it can expand from the edge
 	   nearest the control (matching Select's panel). */
@@ -468,6 +495,13 @@
 		}
 		return opts;
 	});
+
+	/** The highlighted option's id, only while that option is rendered in the open panel */
+	const ac_active_id = $derived(
+		has_autocomplete && ac_open && !ac_loading && !ac_failed && ac_options[ac_highlighted]
+			? `${id}-option-${ac_highlighted}`
+			: undefined,
+	);
 
 	/** Password strength (0-4) */
 	const password_strength = $derived.by((): number => {
@@ -680,11 +714,19 @@
 
 	async function filterAutocomplete(query: string) {
 		if (!onfilter) return;
+		const request = ++ac_request;
 		ac_loading = true;
+		ac_failed = false;
 		try {
-			ac_filtered = await onfilter(query);
+			const results = await onfilter(query);
+			if (request !== ac_request) return;
+			ac_filtered = results;
+		} catch {
+			if (request !== ac_request) return;
+			ac_filtered = [];
+			ac_failed = true;
 		} finally {
-			ac_loading = false;
+			if (request === ac_request) ac_loading = false;
 		}
 	}
 
@@ -886,9 +928,11 @@
 
 	$effect(() => () => stopNumberRepeat(false));
 
-	function handlePasswordToggle() {
+	function handlePasswordToggle(e: MouseEvent) {
 		password_visible = !password_visible;
-		input_element?.focus();
+		// A pointer click took focus from the field, so hand it back. A keyboard
+		// press (detail 0) keeps focus on the toggle, where its new state is read out.
+		if (e.detail !== 0) input_element?.focus();
 	}
 
 	/**
@@ -1045,6 +1089,20 @@
 		commitChange({ value });
 	}
 
+	/** A chip's remove button. When it had keyboard focus, focus moves to the
+	 *  next chip's remove button, or to the text field after the last chip. */
+	function removeChipFrom(index: number, e: MouseEvent) {
+		const button = e.currentTarget as HTMLElement;
+		const had_focus = button === document.activeElement;
+		removeChip(index);
+		if (!had_focus) return;
+		const buttons = Array.from(
+			button.closest('.chips')?.querySelectorAll<HTMLButtonElement>('.chip-remove') ?? [],
+		);
+		const next = buttons[buttons.indexOf(button as HTMLButtonElement) + 1];
+		(next ?? input_element)?.focus();
+	}
+
 	/**
 	 * Out transition for a chip. A plain `out:scale` keeps the leaving chip in
 	 * the layout for the whole outro, so the surviving chips don't reflow into
@@ -1108,7 +1166,10 @@
 				break;
 			}
 			case 'Escape': {
+				// The panel is open (checked above): Escape closes it and goes no
+				// further, so a surrounding Modal doesn't close too.
 				e.preventDefault();
+				e.stopPropagation();
 				closeAutocomplete();
 				break;
 			}
@@ -1162,16 +1223,17 @@
 		return value !== undefined && value !== null && value !== '';
 	});
 
-	/** Highlight matching text in autocomplete option */
-	function highlightMatch(text: string): string {
+	/** Split an option label into before / match / after, so the match can be
+	 *  emphasised. Rendered as text nodes: labels are often server data. */
+	function highlightMatch(text: string): { text: string; match: boolean }[] {
 		const q = ac_query.trim();
-		if (!q) return text;
-		const idx = text.toLowerCase().indexOf(q.toLowerCase());
-		if (idx === -1) return text;
-		const before = text.slice(0, idx);
-		const match = text.slice(idx, idx + q.length);
-		const after = text.slice(idx + q.length);
-		return `${before}<strong>${match}</strong>${after}`;
+		const idx = q ? text.toLowerCase().indexOf(q.toLowerCase()) : -1;
+		if (idx === -1) return [{ text, match: false }];
+		return [
+			{ text: text.slice(0, idx), match: false },
+			{ text: text.slice(idx, idx + q.length), match: true },
+			{ text: text.slice(idx + q.length), match: false },
+		].filter((part) => part.text);
 	}
 
 	/** Counter warning state */
@@ -1242,9 +1304,13 @@
 						out:chipOut={{ duration: 150 }}
 						animate:flip={{ duration: 150, easing: quintOut }}>
 						<span class="chip-text">{chip}</span>
-						<!-- svelte-ignore a11y_click_events_have_key_events -->
-						<!-- svelte-ignore a11y_no_static_element_interactions -->
-						<span class="chip-remove" onclick={() => removeChip(i)}>
+						<button
+							type="button"
+							class="chip-remove"
+							aria-label="Remove {chip}"
+							disabled={effectively_disabled || readonly}
+							onpointerdown={(e) => e.preventDefault()}
+							onclick={(e) => removeChipFrom(i, e)}>
 							<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
 								<path
 									d="M18 6L6 18M6 6l12 12"
@@ -1253,7 +1319,7 @@
 									stroke-linecap="round"
 									fill="none" />
 							</svg>
-						</span>
+						</button>
 					</span>
 				{/each}
 				<input
@@ -1262,8 +1328,9 @@
 					bind:this={input_element}
 					{id}
 					placeholder={native_placeholder}
-					disabled={effectively_disabled}
-					{readonly}
+					disabled={hard_disabled}
+					readonly={native_readonly}
+					aria-disabled={submitting_aria_disabled}
 					{maxlength}
 					value={chip_input_value}
 					autocomplete={has_autocomplete ? 'off' : undefined}
@@ -1271,9 +1338,7 @@
 					aria-expanded={has_autocomplete ? ac_open : undefined}
 					aria-autocomplete={has_autocomplete ? 'list' : undefined}
 					aria-controls={has_autocomplete ? `${id}-listbox` : undefined}
-					aria-activedescendant={has_autocomplete && ac_highlighted >= 0
-						? `${id}-option-${ac_highlighted}`
-						: undefined}
+					aria-activedescendant={ac_active_id}
 					aria-label={label || placeholder || 'Add tag'}
 					onfocus={handleFocus}
 					onblur={handleBlur}
@@ -1289,8 +1354,9 @@
 				{name}
 				class="field"
 				placeholder={native_placeholder}
-				disabled={effectively_disabled}
-				{readonly}
+				disabled={hard_disabled}
+				readonly={native_readonly}
+				aria-disabled={submitting_aria_disabled}
 				{required}
 				{rows}
 				{maxlength}
@@ -1466,8 +1532,9 @@
 				type="text"
 				class="field"
 				placeholder={native_placeholder}
-				disabled={effectively_disabled}
-				{readonly}
+				disabled={hard_disabled}
+				readonly={native_readonly}
+				aria-disabled={submitting_aria_disabled}
 				{required}
 				value={value ?? ''}
 				aria-invalid={has_error || undefined}
@@ -1492,8 +1559,9 @@
 				class="field"
 				class:has-autocomplete={has_autocomplete}
 				placeholder={native_placeholder}
-				disabled={effectively_disabled}
-				{readonly}
+				disabled={hard_disabled}
+				readonly={native_readonly}
+				aria-disabled={submitting_aria_disabled}
 				{required}
 				{maxlength}
 				{minlength}
@@ -1509,9 +1577,7 @@
 				aria-expanded={has_autocomplete ? ac_open : undefined}
 				aria-autocomplete={has_autocomplete ? 'list' : undefined}
 				aria-controls={has_autocomplete ? `${id}-listbox` : undefined}
-				aria-activedescendant={has_autocomplete && ac_highlighted >= 0
-					? `${id}-option-${ac_highlighted}`
-					: undefined}
+				aria-activedescendant={ac_active_id}
 				aria-invalid={has_error || undefined}
 				aria-required={required || undefined}
 				aria-busy={save.busy || undefined}
@@ -1604,7 +1670,6 @@
 				icon
 				transparent
 				class="input-icon-btn"
-				tabindex={-1}
 				aria-label={password_visible ? 'Hide password' : 'Show password'}
 				onclick={handlePasswordToggle}>
 				{#if password_visible}
@@ -1782,21 +1847,35 @@
 					<span class="spinner" aria-hidden="true"></span>
 					Loading...
 				</div>
+			{:else if ac_failed}
+				<div class="status failed" role="alert">
+					Couldn't load suggestions. Keep typing to try again.
+				</div>
 			{:else if ac_options.length === 0}
 				<div class="status">No results</div>
 			{:else}
-				<List>
+				<List role="none">
 					{#each ac_options as opt, i (opt.value)}
 						<ListItem
-							id="{id}-option-{i}"
 							active={ac_highlighted === i}
+							item_role="option"
+							item_id="{id}-option-{i}"
+							item_selected={ac_highlighted === i}
 							disabled={opt.disabled}
 							onclick={() => selectAutocompleteOption(opt)}>
 							{#if option_snippet}
 								{@render option_snippet(opt)}
 							{:else}
 								<span class="option">
-									<span class="option-label">{@html highlightMatch(opt.label)}</span>
+									<span class="option-label">
+										{#each highlightMatch(opt.label) as part, p (p)}
+											{#if part.match}
+												<strong>{part.text}</strong>
+											{:else}
+												{part.text}
+											{/if}
+										{/each}
+									</span>
 									{#if opt.description}
 										<span class="option-desc">{opt.description}</span>
 									{/if}
@@ -2783,7 +2862,9 @@
 		justify-content: center;
 		width: 1.3em;
 		height: 1.3em;
+		margin: 0;
 		padding: 0;
+		font: inherit;
 		border: none;
 		border-radius: var(--radius-full, 999px);
 		background: none;
@@ -2810,6 +2891,14 @@
 		background: color-mix(in oklch, currentColor 22%, transparent);
 		/* Snap the tint in on hover; keep the opacity reveal eased both ways. */
 		transition: opacity var(--_duration) var(--_ease);
+	}
+
+	/* The chip is filled with the action colour, so the ring is drawn in the
+	   chip's own text colour to stay visible against it. */
+	.chip-remove:focus-visible {
+		opacity: 1;
+		outline: 2px solid currentColor;
+		outline-offset: -2px;
 	}
 
 	.chip-remove svg {
@@ -3010,7 +3099,7 @@
 		white-space: nowrap;
 	}
 	/* Emphasise the matched substring (from highlightMatch) */
-	.option-label :global(strong) {
+	.option-label strong {
 		color: var(--_border-focus);
 		font-weight: 700;
 	}
@@ -3031,6 +3120,10 @@
 		padding: 0.85em;
 		color: var(--_text-muted);
 		font-size: 0.9em;
+	}
+
+	.status.failed {
+		color: var(--color-error-fg, var(--_border-error));
 	}
 
 	.spinner {

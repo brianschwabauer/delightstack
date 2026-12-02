@@ -136,7 +136,7 @@ ${'  '}<Range vertical value={treble} label="Treble" />
 
 | Prop           | Type                         | Default | Description                                   |
 | -------------- | ---------------------------- | ------- | --------------------------------------------- |
-| `value`        | `number \| [number, number]` | `0`     | Current value, bindable. Tuple for range mode |
+| `value`        | `number \| [number, number]` | `0`     | Current value, bindable. Tuple for range mode. Omit it inside a `Form` (with `name`) to use the form's data |
 | `min`          | `number`                     | `0`     | Minimum value                                 |
 | `max`          | `number`                     | `100`   | Maximum value                                 |
 | `step`         | `number`                     | `1`     | Step increment                                |
@@ -168,6 +168,8 @@ ${'  '}<Range vertical value={treble} label="Treble" />
 - Uses native `<input type="range">` elements for each thumb
 - `aria-valuenow`, `aria-valuemin`, `aria-valuemax` set on each thumb
 - `aria-label` from the `label` prop
+- `aria-valuetext` from `format_value` when one is given
+- `aria-invalid` and `aria-describedby` tie an error to the slider
 - Full keyboard navigation: Arrow keys adjust by step, Home/End jump to min/max
 - Range mode: two inputs with appropriate min/max constraints (thumbs cannot cross)
 - Focus ring on active thumb via `:focus-visible`

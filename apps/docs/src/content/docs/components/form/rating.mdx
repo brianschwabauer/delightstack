@@ -89,7 +89,8 @@ Allow clicking the current rating again to clear it to 0.
 
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
-| `value` | `number` | `0` | Current rating, bindable |
+| `value` | `number` | `0` | Current rating, bindable. Omit it inside a `Form` (with `name`) to use the form's data |
+| `label` | `string` | - | Label above the icons; also the accessible name |
 | `max` | `number` | `5` | Maximum number of icons |
 | `precision` | `0.5 \| 1` | `1` | Half or whole icon precision |
 | `size` | `'0' \| '1' \| '2' \| '3'` | `'1'` | Icon size |
@@ -116,7 +117,9 @@ Allow clicking the current rating again to clear it to 0.
 
 - Uses `role="slider"` pattern on the container
 - `aria-valuenow`, `aria-valuemin`, `aria-valuemax` set appropriately
-- `aria-label="Rating"` for screen readers
+- Named by `label` (`aria-labelledby`), or `aria-label="Rating"` without one
+- `aria-valuetext` reads the value out of the maximum ("3 of 5")
+- `aria-invalid` and `aria-describedby` tie an error to the rating
 - Keyboard navigation: Arrow Right/Up to increase, Arrow Left/Down to decrease, Home for 0, End for max
 - Focus ring visible on `:focus-visible`
 - Read-only mode prevents interaction but remains visible

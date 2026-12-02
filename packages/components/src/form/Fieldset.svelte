@@ -1,5 +1,12 @@
+<script lang="ts" module>
+	export interface FieldsetContext {
+		/** Whether this fieldset, or a fieldset around it, is disabled */
+		readonly disabled: boolean;
+	}
+</script>
+
 <script lang="ts">
-	import { type Snippet } from 'svelte';
+	import { getContext, setContext, type Snippet } from 'svelte';
 	import Expand from '../display/Expand.svelte';
 	import Button from '../actions/Button.svelte';
 
@@ -53,6 +60,15 @@
 		/** Child elements rendered inside the fieldset */
 		children = undefined as Snippet | undefined,
 	} = $props();
+
+	/* `<fieldset disabled>` only reaches native form controls; the custom
+	   role-based controls (checkbox, switch, radio, slider) read this instead. */
+	const parent_fieldset = getContext<FieldsetContext | undefined>('fieldset');
+	setContext<FieldsetContext>('fieldset', {
+		get disabled() {
+			return disabled || (parent_fieldset?.disabled ?? false);
+		},
+	});
 
 	const description_id = $derived(`${id}-desc`);
 	const error_id = $derived(`${id}-error`);
@@ -130,12 +146,7 @@
 			{#if collapsed}
 				<!-- The collapsed body is a single full-width transparent Button, so a
 			     click anywhere in the fieldset body expands it. -->
-				<Button
-					transparent
-					full_width
-					class="expand-button"
-					onclick={expandIfCollapsed}
-					aria-label="Expand">
+				<Button transparent full_width class="expand-button" onclick={expandIfCollapsed}>
 					<span class="expand-label">Show more</span>
 					<svg
 						class="expand-chevron"
@@ -336,7 +347,7 @@
 				transition: none;
 			}
 			&:focus-visible {
-				outline: 2px solid var(--color-border-active, currentColor);
+				outline: 2px solid var(--focus-ring-color, var(--color-action));
 				outline-offset: 2px;
 			}
 		}

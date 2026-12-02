@@ -1,12 +1,17 @@
 <script lang="ts">
 	import { tooltip } from '@delightstack/utilities';
-	import { getContext } from 'svelte';
+	import { getContext, untrack } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import type { FieldsetContext } from './Fieldset.svelte';
 
 	const propId = $props.id();
 	let {
-		/** The current rating value */
-		value = $bindable(0),
+		/** The current rating value. When omitted inside a Form (with a name),
+		 *  the rating is driven by the form data instead. */
+		value = $bindable() as number | undefined,
+
+		/** Label text shown above the stars; also the rating's accessible name */
+		label = undefined as string | undefined,
 
 		/** The maximum number of stars */
 		max = 5,
@@ -73,10 +78,23 @@
 	/* ------------------------------------------------------------------ */
 
 	const form_ctx = getContext<FormContext | undefined>('form');
+	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
 	let root_element = $state<HTMLElement | undefined>(undefined);
 
-	/** Disabled merges the parent form's disabled/submitting state */
-	const effectively_disabled = $derived(disabled || (form_ctx?.disabled ?? false));
+	/** Disabled merges the parent form's disabled/submitting state and a Fieldset's */
+	const effectively_disabled = $derived(
+		disabled || (form_ctx?.disabled ?? false) || (fieldset_ctx?.disabled ?? false),
+	);
+
+	/** The rating as a number (an omitted value is no stars) */
+	const current = $derived(value ?? 0);
+
+	/**
+	 * Context-driven mode: inside a Form, with a name, and no value passed,
+	 * the rating mirrors the form data. Decided once at mount so an explicit
+	 * binding is never overwritten by the form.
+	 */
+	const context_driven = untrack(() => !!(form_ctx && name && value === undefined));
 
 	/** Error from the local prop or the parent form context */
 	const resolved_error = $derived.by(() => {
@@ -95,7 +113,7 @@
 	// Context-driven: drive the rating value from the form data when inside a
 	// Form with a name — no bind:value needed.
 	$effect(() => {
-		if (!form_ctx || !name) return;
+		if (!context_driven || !form_ctx || !name) return;
 		const ctx_value = form_ctx.getValue(name);
 		const next = ctx_value == null ? 0 : Number(ctx_value);
 		if (!Number.isNaN(next) && next !== value) value = next;
@@ -107,14 +125,14 @@
 			form_ctx.setValue(name, value);
 			form_ctx.setTouched(name);
 		}
-		onchange?.({ value: value });
+		onchange?.({ value: current });
 	}
 
 	let hoverValue = $state(0);
 	let isHovering = $state(false);
 	let bounceStar = $state(-1);
 
-	const displayValue = $derived(isHovering ? hoverValue : value);
+	const displayValue = $derived(isHovering ? hoverValue : current);
 	const isInteractive = $derived(!readonly && !effectively_disabled);
 
 	// Star path (5-pointed star)
@@ -130,7 +148,7 @@
 
 	function selectValue(newValue: number) {
 		if (!isInteractive) return;
-		if (clearable && newValue === value) {
+		if (clearable && newValue === current) {
 			value = 0;
 		} else {
 			value = newValue;
@@ -157,12 +175,12 @@
 		const step = precision === 0.5 ? 0.5 : 1;
 		if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
 			e.preventDefault();
-			const next = Math.min(max, value + step);
+			const next = Math.min(max, current + step);
 			value = next;
 			emitChange();
 		} else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
 			e.preventDefault();
-			const next = Math.max(0, value - step);
+			const next = Math.max(0, current - step);
 			value = next;
 			emitChange();
 		} else if (e.key === 'Home') {
@@ -185,6 +203,9 @@
 </script>
 
 <div class="rating-field" class:has-error={!!resolved_error}>
+	{#if label}
+		<span class="label" id="{id}-label">{label}</span>
+	{/if}
 	<div
 		bind:this={root_element}
 		class={['rating', class_name].filter(Boolean).join(' ')}
@@ -193,10 +214,14 @@
 		class:dense
 		class:comfortable
 		role="slider"
-		aria-valuenow={value}
+		aria-valuenow={current}
 		aria-valuemin={0}
 		aria-valuemax={max}
-		aria-label="Rating"
+		aria-valuetext="{current} of {max}"
+		aria-labelledby={label ? `${id}-label` : undefined}
+		aria-label={label ? undefined : 'Rating'}
+		aria-invalid={!!resolved_error || undefined}
+		aria-describedby={resolved_error ? `${id}-error` : undefined}
 		tabindex={isInteractive ? 0 : -1}
 		onkeydown={onKeyDown}
 		onmouseleave={hoverEnd}
@@ -204,7 +229,7 @@
 		style:font-size={`var(--control-font-${size})`}
 		{id}>
 		<!-- Hidden native input for form submission -->
-		<input type="hidden" {name} value={value.toString()} />
+		<input type="hidden" {name} value={current.toString()} />
 
 		<div class="stars" style:--star-color={color || null}>
 			{#each { length: max } as _, i}
@@ -276,12 +301,12 @@
 		</div>
 
 		{#if show_value}
-			<span class="value-display">{value}</span>
+			<span class="value-display">{current}</span>
 		{/if}
 	</div>
 
 	{#if resolved_error}
-		<span class="error-text">{resolved_error}</span>
+		<span class="error-text" id="{id}-error">{resolved_error}</span>
 	{/if}
 </div>
 
@@ -296,6 +321,12 @@
 			font-size: 0.8em;
 			color: var(--color-error-fg, var(--color-error, #d32f2f));
 		}
+	}
+
+	.label {
+		color: var(--color-text, inherit);
+		font-weight: 500;
+		line-height: 1.4;
 	}
 
 	.rating {
@@ -319,7 +350,7 @@
 		}
 
 		&:focus-visible .stars {
-			outline: 2px solid var(--color-text, currentColor);
+			outline: 2px solid var(--focus-ring-color, var(--color-action));
 			outline-offset: 4px;
 			border-radius: 4px;
 		}
@@ -446,6 +477,31 @@
 			transform: scale(1);
 		}
 	}
+	/* Forced colours: filled stars are a fill colour, so paint them with
+	   system colours rather than let them drop out. */
+	@media (forced-colors: active) {
+		.stars svg {
+			forced-color-adjust: none;
+		}
+		.star-path {
+			fill: Canvas;
+			stroke: CanvasText;
+			stroke-width: 1px;
+
+			&.filled {
+				fill: Highlight;
+				stroke: Highlight;
+			}
+		}
+		.disabled .star-path {
+			stroke: GrayText;
+
+			&.filled {
+				fill: GrayText;
+			}
+		}
+	}
+
 	/* Reduced motion: state still changes, but nothing travels — transitions
 	   keep only color/opacity, and presses and hover lifts stay put. Loading
 	   spinners keep spinning (a frozen ring stops reading as "busy"). */

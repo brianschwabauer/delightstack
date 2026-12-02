@@ -153,7 +153,7 @@
 			  }) => void)
 			| undefined,
 
-		/** Called when validation fails on submit, or when an entity save rejects */
+		/** Called when validation fails on submit, or when `onsubmit` or an entity save rejects */
 		onerror = undefined as
 			| ((detail: { errors: Record<string, string>; error?: unknown }) => void)
 			| undefined,
@@ -468,7 +468,13 @@
 
 		if (!onsubmit) return;
 
-		const result = onsubmit({ data, is_valid: valid });
+		let result: void | Promise<void>;
+		try {
+			result = onsubmit({ data, is_valid: valid });
+		} catch (error) {
+			onerror?.({ errors: {}, error });
+			return;
+		}
 
 		// Promise-aware submission
 		if (result && typeof result === 'object' && 'then' in result) {
@@ -478,6 +484,8 @@
 				if (reset_on_submit) {
 					resetForm();
 				}
+			} catch (error) {
+				onerror?.({ errors: {}, error });
 			} finally {
 				is_submitting = false;
 			}

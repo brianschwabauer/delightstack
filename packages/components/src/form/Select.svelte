@@ -17,6 +17,7 @@
 	import { tooltip, ripple } from '@delightstack/utilities';
 	import { getContext, untrack, type Snippet } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import type { FieldsetContext } from './Fieldset.svelte';
 	import { AsyncChange } from './async-change.svelte.js';
 	import SaveStatus from './SaveStatus.svelte';
 	import { scale } from 'svelte/transition';
@@ -159,6 +160,12 @@
 	/* ------------------------------------------------------------------ */
 
 	const form_ctx = getContext<FormContext | undefined>('form');
+	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
+
+	/** Disabled by the prop, the Form (which includes while it submits), or a Fieldset */
+	const is_disabled = $derived(
+		disabled || (form_ctx?.disabled ?? false) || (fieldset_ctx?.disabled ?? false),
+	);
 
 	$effect(() => {
 		if (!form_ctx || !name) return;
@@ -245,9 +252,10 @@
 		return options.find((opt) => opt.value === value) ?? null;
 	});
 
-	/** Filtered options based on search query */
+	/** Filtered options based on search query. With `onsearch` the consumer
+	 *  filters (often server-side), so the options it supplies are shown as-is. */
 	const filteredOptions = $derived.by(() => {
-		if (!searchable || !searchQuery.trim()) return options;
+		if (onsearch || !searchable || !searchQuery.trim()) return options;
 		const q = searchQuery.toLowerCase().trim();
 		return options.filter((opt) => opt.label.toLowerCase().includes(q));
 	});
@@ -330,11 +338,23 @@
 	/** Remove a value from multi-select */
 	function removeValue(optValue: unknown, e: Event) {
 		e.stopPropagation();
-		if (disabled) return;
+		if (is_disabled) return;
 		if (!multiple || !Array.isArray(value)) return;
 		value = value.filter((v: unknown) => v !== optValue);
 		commitToForm();
 		commitChange({ value });
+	}
+
+	/** A removed chip or the clear button takes focus with it; hand it to the trigger */
+	function refocusTriggerFrom(target: EventTarget | null) {
+		if (target instanceof HTMLElement && target.contains(document.activeElement)) {
+			triggerElement?.focus();
+		}
+	}
+
+	/** Enter and Space activate the in-trigger buttons, not the trigger's own keys */
+	function stopTriggerKeys(e: KeyboardEvent) {
+		if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
 	}
 
 	/**
@@ -363,15 +383,16 @@
 	/** Clear the value entirely */
 	function clearValue(e: Event) {
 		e.stopPropagation();
-		if (disabled) return;
+		if (is_disabled) return;
 		value = multiple ? [] : undefined;
 		commitToForm();
 		commitChange({ value });
+		refocusTriggerFrom(e.currentTarget);
 	}
 
 	/** Open the dropdown */
 	function openDropdown() {
-		if (disabled || open) return;
+		if (is_disabled || open) return;
 		open = true;
 		highlightedIndex = -1;
 		searchQuery = '';
@@ -495,6 +516,7 @@
 
 	/** Handle keyboard navigation on the trigger */
 	function onTriggerKeyDown(e: KeyboardEvent) {
+		if (is_disabled && !open) return;
 		switch (e.key) {
 			case 'ArrowDown': {
 				e.preventDefault();
@@ -544,7 +566,11 @@
 				break;
 			}
 			case 'Escape': {
+				// Only an open panel consumes Escape; otherwise it belongs to
+				// whatever surrounds the Select (a Modal, a Drawer).
+				if (!open) break;
 				e.preventDefault();
+				e.stopPropagation();
 				closeDropdown();
 				triggerElement?.focus();
 				break;
@@ -630,9 +656,18 @@
 				break;
 			}
 			case 'Escape': {
+				if (!open) break;
 				e.preventDefault();
+				e.stopPropagation();
 				closeDropdown();
 				triggerElement?.focus();
+				break;
+			}
+			case 'Backspace': {
+				if (multiple && searchQuery === '' && Array.isArray(value) && value.length > 0) {
+					e.preventDefault();
+					removeValue(value[value.length - 1], e);
+				}
 				break;
 			}
 			case 'Home': {
@@ -741,6 +776,23 @@
 		return () => document.removeEventListener('pointerdown', onDocPointerDown, true);
 	});
 
+	/** The id of the highlighted option, for aria-activedescendant */
+	const activeDescendant = $derived.by(() => {
+		if (!open) return undefined;
+		if (
+			showCreateOption &&
+			(highlightedIndex === -1 || highlightedIndex >= flatSelectableOptions.length)
+		) {
+			return `${id}-option-create`;
+		}
+		if (highlightedIndex >= 0 && highlightedIndex < flatSelectableOptions.length) {
+			return `${id}-option-${highlightedIndex}`;
+		}
+		return undefined;
+	});
+
+	const errorId = $derived(`${id}-error`);
+
 	/** Get the flat index offset for options within a group */
 	function getFlatGroupIndex(groupName: string, indexInGroup: number): number {
 		let offset = 0;
@@ -757,7 +809,7 @@
 	class:dense
 	class:comfortable
 	class:filled
-	class:disabled
+	class:disabled={is_disabled}
 	class:skeleton
 	class:open
 	class:has-label={!!label}
@@ -777,14 +829,18 @@
 		class="trigger"
 		class:open
 		class:error={!!resolved_error}
-		class:disabled
+		class:disabled={is_disabled}
 		role="combobox"
 		aria-expanded={open}
 		aria-haspopup="listbox"
 		aria-busy={save.busy || undefined}
 		aria-controls="{id}-listbox"
-		aria-disabled={disabled || undefined}
-		tabindex={disabled ? -1 : 0}
+		aria-labelledby={label ? `${id}-label` : undefined}
+		aria-activedescendant={activeDescendant}
+		aria-invalid={!!resolved_error || undefined}
+		aria-describedby={resolved_error ? errorId : undefined}
+		aria-disabled={is_disabled || undefined}
+		tabindex={is_disabled ? -1 : 0}
 		style:anchor-name={anchorName}
 		onclick={toggleDropdown}
 		onkeydown={onTriggerKeyDown}>
@@ -799,9 +855,16 @@
 						out:chipOut={{ duration: 150 }}
 						animate:flip={{ duration: 150, easing: quintOut }}>
 						<span>{opt.label}</span>
-						<!-- svelte-ignore a11y_click_events_have_key_events -->
-						<!-- svelte-ignore a11y_no_static_element_interactions -->
-						<span class="chip-remove" onclick={(e) => removeValue(opt.value, e)}>
+						<button
+							type="button"
+							class="chip-remove"
+							aria-label="Remove {opt.label}"
+							disabled={is_disabled}
+							onclick={(e) => {
+								removeValue(opt.value, e);
+								refocusTriggerFrom(e.currentTarget);
+							}}
+							onkeydown={stopTriggerKeys}>
 							<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
 								<path
 									d="M18 6L6 18M6 6l12 12"
@@ -810,7 +873,7 @@
 									stroke-linecap="round"
 									fill="none" />
 							</svg>
-						</span>
+						</button>
 					</span>
 				{/each}
 			{:else if !multiple && hasValue && selectedOptions && !Array.isArray(selectedOptions)}
@@ -829,7 +892,7 @@
 
 		<!-- Floating notched-outline label -->
 		{#if label}
-			<label class:floated={labelFloated} for={id}>
+			<label id="{id}-label" class:floated={labelFloated} for={id}>
 				<span class="label-text">
 					{label}{#if required}<span class="required-mark" aria-hidden="true">
 							*
@@ -842,11 +905,14 @@
 			<span class="spinner" aria-hidden="true"></span>
 		{/if}
 
-		{#if clearable && hasValue && !disabled}
-			<!-- svelte-ignore a11y_click_events_have_key_events -->
-			<!-- svelte-ignore a11y_no_static_element_interactions -->
-			<span class="clear" onclick={clearValue} aria-label="Clear selection">
-				<svg viewBox="0 0 24 24" width="16" height="16">
+		{#if clearable && hasValue && !is_disabled}
+			<button
+				type="button"
+				class="clear"
+				aria-label="Clear selection"
+				onclick={clearValue}
+				onkeydown={stopTriggerKeys}>
+				<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
 					<path
 						d="M18 6L6 18M6 6l12 12"
 						stroke="currentColor"
@@ -854,7 +920,7 @@
 						stroke-linecap="round"
 						fill="none" />
 				</svg>
-			</span>
+			</button>
 		{/if}
 
 		<SaveStatus status={save} />
@@ -899,6 +965,8 @@
 					oninput={onSearchInput}
 					onkeydown={onSearchKeyDown}
 					aria-label="Search options"
+					aria-controls="{id}-listbox"
+					aria-activedescendant={activeDescendant}
 					autocomplete="off" />
 			</div>
 		{/if}
@@ -911,6 +979,7 @@
 				{@const flatIndex = i}
 				<!-- svelte-ignore a11y_click_events_have_key_events -->
 				<div
+					id="{id}-option-{flatIndex}"
 					class="option"
 					class:selected={isSelected(opt.value)}
 					class:highlighted={highlightedIndex === flatIndex}
@@ -974,6 +1043,7 @@
 						groupedOptions.ungrouped.length + getFlatGroupIndex(groupName, gi)}
 					<!-- svelte-ignore a11y_click_events_have_key_events -->
 					<div
+						id="{id}-option-{flatIndex}"
 						class="option"
 						class:selected={isSelected(opt.value)}
 						class:highlighted={highlightedIndex === flatIndex}
@@ -1034,6 +1104,7 @@
 			{#if showCreateOption}
 				<!-- svelte-ignore a11y_click_events_have_key_events -->
 				<div
+					id="{id}-option-create"
 					class="option create"
 					class:highlighted={highlightedIndex === flatSelectableOptions.length ||
 						highlightedIndex === -1}
@@ -1071,7 +1142,7 @@
 	<!-- Error message / description text. Inside the root so they inherit its
 	     custom properties (--_border-error etc.) and sit at Input's spacing. -->
 	{#if resolved_error}
-		<span class="error-text" role="alert">{resolved_error}</span>
+		<span class="error-text" id={errorId} role="alert">{resolved_error}</span>
 	{:else if description}
 		<span class="description-text">{description}</span>
 	{/if}
@@ -1565,6 +1636,11 @@
 		justify-content: center;
 		width: 1.35em;
 		height: 1.35em;
+		margin: 0;
+		padding: 0;
+		border: none;
+		background: none;
+		font: inherit;
 		flex-shrink: 0;
 		border-radius: var(--radius-full, 999px);
 		color: inherit;
@@ -1588,6 +1664,13 @@
 		/* Snap the tint in on hover; keep the opacity reveal eased both ways. */
 		transition: opacity var(--_duration) var(--_ease);
 	}
+	/* The chip is filled with the action colour, so the ring is drawn in the
+	   chip's own text colour to stay visible against it. */
+	.chip-remove:focus-visible {
+		opacity: 1;
+		outline: 2px solid currentColor;
+		outline-offset: -2px;
+	}
 
 	/* Clear button */
 	.clear {
@@ -1595,7 +1678,11 @@
 		align-items: center;
 		justify-content: center;
 		flex-shrink: 0;
+		margin: 0;
 		padding: 0.35em;
+		border: none;
+		background: none;
+		font: inherit;
 		border-radius: var(--radius-full, 999px);
 		color: var(--_text-muted);
 		cursor: pointer;
@@ -1609,6 +1696,11 @@
 		background: var(--_panel-hover);
 		/* Snap the tint in on hover; keep the opacity reveal eased both ways. */
 		transition: opacity var(--_duration) var(--_ease);
+	}
+	.clear:focus-visible {
+		opacity: 1;
+		outline: 2px solid var(--focus-ring-color, var(--color-action));
+		outline-offset: -2px;
 	}
 
 	/* Chevron */
