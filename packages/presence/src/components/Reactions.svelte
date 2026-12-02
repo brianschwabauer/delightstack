@@ -108,10 +108,11 @@
 		display: inline-flex;
 		gap: 0.25rem;
 		padding: 0.25rem;
-		background: var(--color-bg, #fff);
-		border: 1px solid var(--color-border, #e2e8f0);
+		background: var(--color-bg);
+		border: 1px solid var(--color-border);
 		border-radius: 999px;
-		box-shadow: 0 2px 8px rgb(0 0 0 / 0.08);
+		box-shadow: 0 2px 8px
+			light-dark(oklch(from var(--shadow-color) l c h / 0.08), transparent);
 
 		& button {
 			display: grid;
@@ -129,7 +130,7 @@
 				background 0.12s ease;
 
 			&:hover {
-				background: var(--color-bg-subtle, #f1f5f9);
+				background: var(--color-bg-active);
 				transform: scale(1.15);
 				/* Snap the tint in; keep the scale easing. Base rule eases both out. */
 				transition: transform 0.12s ease;

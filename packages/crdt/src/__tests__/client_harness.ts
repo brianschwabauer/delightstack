@@ -130,9 +130,14 @@ export class LoopbackTransport implements CrdtTransport {
 			} catch (cause) {
 				// A real Durable Object answers a bad frame with an error message; it
 				// does not take the connection down.
-				const error = cause as { code?: string; message?: string };
+				// A 4xx on an update is a permanent refusal of that op, so the
+				// answer names it; anything else is worth retrying and does not.
+				const error = cause as { code?: string; message?: string; status?: number };
+				const refused =
+					message.type === 'update' && error.status !== undefined && error.status < 500;
 				this.deliver({
 					type: 'error',
+					...(refused ? { node_id: message.node_id, op_id: message.op_id } : {}),
 					code: error.code ?? 'server_error',
 					message: error.message ?? 'server error',
 				});

@@ -11,6 +11,7 @@ export {
 	DEFAULT_COMPACT_THRESHOLD_BYTES,
 	DEFAULT_INLINE_SNAPSHOT_MAX_BYTES,
 	DEFAULT_PEER_FLOOR_TTL_MS,
+	MAX_INLINE_BLOB_BYTES,
 } from './document.server.js';
 export { DEFAULT_SESSION_GAP_MS, deriveSessions } from './sessions.js';
 export {

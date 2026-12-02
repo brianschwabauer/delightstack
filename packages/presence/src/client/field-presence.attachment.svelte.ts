@@ -104,15 +104,17 @@ export function fieldPresence(
 						fontSize: '0.7rem',
 						fontWeight: '600',
 						lineHeight: '1.4',
-						color: '#fff',
 						borderRadius: '0.4rem',
 						whiteSpace: 'nowrap',
 						pointerEvents: 'none',
-						boxShadow: '0 1px 4px rgb(0 0 0 / 0.2)',
+						boxShadow:
+							'0 1px 4px light-dark(oklch(from var(--shadow-color) l c h / 0.2), transparent)',
 					} satisfies Partial<CSSStyleDeclaration>);
 					document.body.appendChild(badge_el);
 				}
 				badge_el.style.background = color;
+				// Black or white, whichever reads on this user's colour.
+				badge_el.style.color = `oklch(from ${color} clamp(0, (0.6 - l) * 1000, 1) 0 0)`;
 				badge_el.textContent =
 					peers.length > 1 ? `${peer.user.name} +${peers.length - 1}` : peer.user.name;
 				positionBadge();

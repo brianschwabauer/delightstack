@@ -80,7 +80,7 @@
 				<path
 					d="M5.65 12.37H5.46l-.14.13L.5 16.88V1.2l11.28 11.17H5.65Z"
 					fill="var(--color)"
-					stroke="#fff"
+					stroke="var(--color-bg)"
 					stroke-width="1.5"
 					stroke-linejoin="round" />
 			</svg>
@@ -120,7 +120,9 @@
 
 	.arrow {
 		display: block;
-		filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.25));
+		filter: drop-shadow(
+			0 1px 2px light-dark(oklch(from var(--shadow-color) l c h / 0.25), transparent)
+		);
 	}
 
 	.tag {
@@ -139,10 +141,10 @@
 		font-size: 0.75rem;
 		font-weight: 600;
 		line-height: 1.4;
-		color: #fff;
+		/* Black or white, whichever reads on this user's colour. */
+		color: oklch(from var(--color) clamp(0, (0.6 - l) * 1000, 1) 0 0);
 		background: var(--color);
 		border-radius: 0.5rem;
-		text-shadow: 0 1px 2px rgb(0 0 0 / 0.2);
 	}
 
 	.bubble {
@@ -150,12 +152,13 @@
 		padding: 0.3rem 0.6rem;
 		font-size: 0.8rem;
 		line-height: 1.35;
-		color: var(--color-text, #111);
-		background: var(--color-bg, #fff);
+		color: var(--color-text);
+		background: var(--color-bg);
 		border: 2px solid var(--color);
 		border-radius: 0.75rem;
 		border-end-start-radius: 0.125rem;
-		box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
+		box-shadow: 0 4px 16px
+			light-dark(oklch(from var(--shadow-color) l c h / 0.15), transparent);
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}

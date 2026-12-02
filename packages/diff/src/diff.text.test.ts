@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	diffLines,
 	diffWords,
@@ -90,6 +90,47 @@ describe('tokenizeWords', () => {
 		expect(tokenizeWords('👍🏽')).toEqual(['👍🏽']);
 		expect(tokenizeWords('🇺🇸')).toEqual(['🇺🇸']);
 		expect(tokenizeWords('a🎉b')).toEqual(['a', '🎉', 'b']);
+	});
+
+	it('splits Thai, Lao, Khmer and Myanmar at word boundaries, not per phrase', () => {
+		expect(tokenizeWords('ฉันกินข้าว')).toEqual(['ฉัน', 'กิน', 'ข้าว']);
+		expect(tokenizeWords('ພາສາລາວງ່າຍ')).toEqual(['ພາສາ', 'ລາວ', 'ງ່າຍ']);
+		expect(tokenizeWords('ភាសាខ្មែរងាយស្រួល')).toEqual(['ភាសាខ្មែរ', 'ងាយស្រួល']);
+		expect(tokenizeWords('မြန်မာစာလွယ်ကူသည်')).toEqual(['မြန်မာ', 'စာ', 'လွယ်ကူ', 'သည်']);
+	});
+
+	it('keeps a Korean word whole, since Korean separates words with spaces', () => {
+		expect(tokenizeWords('안녕하세요 세계!')).toEqual(['안녕하세요', ' ', '세계', '!']);
+	});
+
+	it('stays lossless across mixed scripts', () => {
+		const samples = [
+			'Thai ฉันกินข้าว, Korean 안녕하세요 세계, Lao ພາສາລາວ.',
+			'abcไทย123한글',
+			'ភាសា\u200Bខ្មែរ မြန်မာ 🎉 你好',
+		];
+		for (const sample of samples) expect(tokenizeWords(sample).join('')).toBe(sample);
+	});
+
+	it('falls back to the pattern alone without Intl.Segmenter', async () => {
+		const segmenter = Intl.Segmenter;
+		vi.resetModules();
+		Object.defineProperty(Intl, 'Segmenter', { value: undefined, configurable: true });
+		try {
+			const fallback = await import('./diff.text.js');
+			expect(fallback.tokenizeWords('ฉันกินข้าว ครับ')).toEqual(['ฉันกินข้าว', ' ', 'ครับ']);
+			expect(fallback.tokenizeWords('세계')).toEqual(['세', '계']);
+			expect(fallback.tokenizeWords('Hello, world!')).toEqual([
+				'Hello',
+				',',
+				' ',
+				'world',
+				'!',
+			]);
+		} finally {
+			Object.defineProperty(Intl, 'Segmenter', { value: segmenter, configurable: true });
+			vi.resetModules();
+		}
 	});
 });
 
@@ -240,6 +281,18 @@ describe('diffWords — markdown structure', () => {
 });
 
 describe('diffWords — unicode', () => {
+	it('diffs Thai word by word', () => {
+		const old_text = 'ฉันกินข้าว';
+		const new_text = 'ฉันกินน้ำ';
+		const ops = diffWords(old_text, new_text);
+		expectWellFormed(ops, old_text, new_text);
+		expect(ops).toEqual([
+			{ type: 'equal', text: 'ฉันกิน' },
+			{ type: 'delete', text: 'ข้าว' },
+			{ type: 'insert', text: 'น้ำ' },
+		]);
+	});
+
 	it('diffs CJK per character', () => {
 		const old_text = '这是一个测试。';
 		const new_text = '这是两个测试。';

@@ -24,10 +24,15 @@ export interface PeerUpdate {
 /**
  * Apply an incoming update with last-writer-wins on `clock`. A strictly older
  * clock is ignored as stale. Returns `true` when the peer map changed.
+ *
+ * The stored `t` is `received_at` on the local clock, not the sender's `t`:
+ * pruning compares it with the local clock, and a sender whose clock runs
+ * ahead or behind would otherwise never be pruned, or flicker out.
  */
 export function mergeUpdate(
 	peers: Map<string, PeerPresence>,
 	update: PeerUpdate,
+	received_at = Date.now(),
 ): boolean {
 	const existing = peers.get(update.presence_id);
 	if (existing && existing.clock > update.clock) return false;
@@ -36,9 +41,18 @@ export function mergeUpdate(
 		user: update.user,
 		state: update.state,
 		clock: update.clock,
-		t: update.t,
+		t: received_at,
 	});
 	return true;
+}
+
+/**
+ * Whether `presence_id` is this client's own. The presence server prefixes
+ * every id with the sender's connection (`${ws_session_id}:${id}`), so an
+ * echo of our own update comes back in that form.
+ */
+export function isOwnPresenceId(presence_id: string, self_presence_id: string): boolean {
+	return presence_id === self_presence_id || presence_id.endsWith(`:${self_presence_id}`);
 }
 
 /** Merge a full snapshot, skipping our own presence id. */
@@ -46,10 +60,11 @@ export function applySnapshot(
 	peers: Map<string, PeerPresence>,
 	snapshot: PeerUpdate[],
 	self_presence_id: string,
+	received_at = Date.now(),
 ): void {
 	for (const peer of snapshot) {
-		if (peer.presence_id === self_presence_id) continue;
-		mergeUpdate(peers, peer);
+		if (isOwnPresenceId(peer.presence_id, self_presence_id)) continue;
+		mergeUpdate(peers, peer, received_at);
 	}
 }
 
@@ -59,6 +74,22 @@ export function removePeer(
 	presence_id: string,
 ): boolean {
 	return peers.delete(presence_id);
+}
+
+/**
+ * Remove every peer carried by one closed connection: the presence server
+ * prefixes their ids with `${ws_session_id}:`. Returns `true` if any existed.
+ */
+export function removeSession(
+	peers: Map<string, PeerPresence>,
+	ws_session_id: string,
+): boolean {
+	const prefix = `${ws_session_id}:`;
+	let removed = false;
+	for (const id of [...peers.keys()]) {
+		if (id.startsWith(prefix)) removed = peers.delete(id) || removed;
+	}
+	return removed;
 }
 
 /** Drop peers not seen within `ttl_ms`. Returns the removed presence ids. */

@@ -89,23 +89,47 @@ function expectRoundTrip(ops: DiffOp[], old_text: string, new_text: string): voi
 /**
  * Absolute wall-clock budgets, asserted only off CI.
  *
- * These numbers describe the algorithm on a development machine (measured
- * 2026-08: diffWords 50k words ~58ms, diffLines ~9ms, diffStructured 20k
- * blocks ~26ms). A shared CI runner is routinely 5-8x slower — the same suite
- * measured 408ms / 121ms / 334ms on GitHub Actions — so asserting the budget
- * there tests the runner's hardware, not this package.
+ * The algorithm on an idle development machine (measured 2026-08): diffWords
+ * 50k words ~58ms, diffLines ~9ms, diffStructured 20k blocks ~26ms. A shared CI
+ * runner is routinely 5-8x slower — the same suite measured 408ms / 121ms /
+ * 334ms on GitHub Actions — so asserting a budget there tests the runner's
+ * hardware, not this package. And a development machine running every package's
+ * suite at once is contended too: diffWords measured 121ms that way.
  *
- * Raising the number until CI is green would be worse than useless: it would
- * stop catching a real 4x regression while still flaking on a busy runner. The
- * regression these tests exist to catch is algorithmic (someone making Myers
- * quadratic), and `expectSubQuadratic` below catches that on any hardware,
- * because a ratio cancels out machine speed.
+ * So each budget is a guard against an order-of-magnitude blow-up, not a
+ * benchmark: `BUDGET_MS` is several times the idle numbers, and each budgeted
+ * function is timed {@link BUDGET_ROUNDS} times with the fastest round counted,
+ * since contention only ever adds time. An accidental quadratic body takes
+ * seconds at these sizes, far past it. The finer regression (a slower constant,
+ * or a step towards quadratic) is caught by `expectSubQuadratic` below, on any
+ * hardware, because a ratio cancels out machine speed.
  *
- * Set `DIFF_BENCH=1` to assert the budgets anywhere.
+ * Set `DIFF_BENCH=1` to assert the budgets on CI as well.
  */
+const BUDGET_MS = 300;
+
+/** Timed rounds per budget test. The fastest one counts. */
+const BUDGET_ROUNDS = 5;
+
 function expectWithinBudget(elapsed_ms: number, budget_ms: number): void {
 	if (process.env.CI && !process.env.DIFF_BENCH) return;
 	expect(elapsed_ms).toBeLessThan(budget_ms);
+}
+
+/** Run `work` {@link BUDGET_ROUNDS} times; return the fastest time and the last result. */
+function fastestOf<T>(work: () => T): {
+	fastest_ms: number;
+	timings: number[];
+	result: T;
+} {
+	const timings: number[] = [];
+	let result!: T;
+	for (let round = 0; round < BUDGET_ROUNDS; round++) {
+		const started_at = performance.now();
+		result = work();
+		timings.push(performance.now() - started_at);
+	}
+	return { fastest_ms: Math.min(...timings), timings, result };
 }
 
 /** Timed rounds per size, per attempt. The fastest one wins. */
@@ -127,7 +151,7 @@ const SCALING_ATTEMPTS = 3;
 /**
  * Ratio at which doubling the input counts as a regression.
  *
- * Both of these algorithms are O(n log n), not linear, so the honest ratio is
+ * These algorithms are O(n log n), not linear, so the honest ratio is
  * `2 * log(2n)/log(n)` — about 2.15 at these sizes, never 2.0. Measured across
  * ten idle runs it spans 2.0-2.7, and it does not tighten at larger sizes
  * (checked at 20k and 40k). A deliberately quadratic body measures 3.95. So
@@ -202,7 +226,7 @@ function expectSubQuadratic(
 }
 
 describe('performance', () => {
-	it('diffs two 50,000-word documents in under 100ms', () => {
+	it('diffs two 50,000-word documents within budget', () => {
 		const random = makeRandom(0xa11ce);
 		const words = makeDocument(random, 50_000);
 		const old_text = words.join(' ');
@@ -213,26 +237,23 @@ describe('performance', () => {
 		const warm_words = makeDocument(makeRandom(0xfeed), 5_000);
 		diffWords(warm_words.join(' '), scatterEdits(random, warm_words, 20).join(' '));
 
-		const timings: number[] = [];
-		let ops: DiffOp[] = [];
-		for (let round = 0; round < 3; round++) {
-			const started_at = performance.now();
-			ops = diffWords(old_text, new_text);
-			timings.push(performance.now() - started_at);
-		}
+		const {
+			fastest_ms,
+			timings,
+			result: ops,
+		} = fastestOf(() => diffWords(old_text, new_text));
 
 		expectRoundTrip(ops, old_text, new_text);
-		const median_ms = timings.slice().sort((a, b) => a - b)[1];
 		console.log(
 			`diffWords 50k words: ${timings.map((ms) => `${ms.toFixed(1)}ms`).join(' / ')} ` +
-				`(median ${median_ms.toFixed(1)}ms), ${ops.length} ops`,
+				`(fastest ${fastest_ms.toFixed(1)}ms), ${ops.length} ops`,
 		);
-		expectWithinBudget(median_ms, 100);
+		expectWithinBudget(fastest_ms, BUDGET_MS);
 		// A hundred scattered edits should not produce thousands of ops.
 		expect(ops.length).toBeLessThan(800);
 	});
 
-	it('line-diffs a 50,000-word document in under 100ms', () => {
+	it('line-diffs a 50,000-word document within budget', () => {
 		const random = makeRandom(0x11e5);
 		const words = makeDocument(random, 50_000);
 		const lines: string[] = [];
@@ -249,16 +270,14 @@ describe('performance', () => {
 
 		diffLines(old_text.slice(0, 2000), new_text.slice(0, 2000));
 
-		const started_at = performance.now();
-		const ops = diffLines(old_text, new_text);
-		const elapsed_ms = performance.now() - started_at;
+		const { fastest_ms, result: ops } = fastestOf(() => diffLines(old_text, new_text));
 
 		expectRoundTrip(ops, old_text, new_text);
-		console.log(`diffLines 50k words: ${elapsed_ms.toFixed(1)}ms, ${ops.length} ops`);
-		expectWithinBudget(elapsed_ms, 100);
+		console.log(`diffLines 50k words: ${fastest_ms.toFixed(1)}ms, ${ops.length} ops`);
+		expectWithinBudget(fastest_ms, BUDGET_MS);
 	});
 
-	it('structurally diffs 20,000 blocks in under 100ms', () => {
+	it('structurally diffs 20,000 blocks within budget', () => {
 		const random = makeRandom(0xb10c);
 		const old_blocks = Array.from({ length: 20_000 }, (_unused, index) => ({
 			id: `block-${index}`,
@@ -282,16 +301,16 @@ describe('performance', () => {
 		const key = (block: { id: string }): string => block.id;
 		diffStructured(old_blocks.slice(0, 100), new_blocks.slice(0, 100), key);
 
-		const started_at = performance.now();
-		const result = diffStructured(old_blocks, new_blocks, key);
-		const elapsed_ms = performance.now() - started_at;
+		const { fastest_ms, result } = fastestOf(() =>
+			diffStructured(old_blocks, new_blocks, key),
+		);
 
 		console.log(
-			`diffStructured 20k blocks: ${elapsed_ms.toFixed(1)}ms, ` +
+			`diffStructured 20k blocks: ${fastest_ms.toFixed(1)}ms, ` +
 				`${result.counts.moved} moved, ${result.counts.inserted} inserted, ` +
 				`${result.counts.deleted} deleted`,
 		);
-		expectWithinBudget(elapsed_ms, 100);
+		expectWithinBudget(fastest_ms, BUDGET_MS);
 		expect(result.counts.inserted).toBe(100);
 		expect(result.counts.deleted).toBeGreaterThan(0);
 		expect(result.counts.moved).toBeGreaterThan(0);
@@ -308,6 +327,24 @@ describe('performance', () => {
 			const new_text = scatterEdits(random, words, 100).join(' ');
 			return () => void diffWords(old_text, new_text);
 		}, 20_000);
+	});
+
+	it('diffLines stays sub-quadratic as the document doubles', () => {
+		const random = makeRandom(0x5ca3e);
+		expectSubQuadratic((size) => {
+			const words = makeDocument(random, size);
+			const lines: string[] = [];
+			for (let i = 0; i < words.length; i += 12)
+				lines.push(`${words.slice(i, i + 12).join(' ')}\n`);
+			const edited = lines.slice();
+			for (let i = 0; i < 100; i++) {
+				edited[Math.floor(random() * edited.length)] =
+					`${VOCABULARY[i % VOCABULARY.length]} edited\n`;
+			}
+			const old_text = lines.join('');
+			const new_text = edited.join('');
+			return () => void diffLines(old_text, new_text);
+		}, 50_000);
 	});
 
 	it('diffStructured stays sub-quadratic as the block count doubles', () => {

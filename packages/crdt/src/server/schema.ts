@@ -4,7 +4,8 @@
  * This is **not** a `@delightstack/database` schema — it is raw SQLite inside
  * one Durable Object, owned entirely by this package. Nothing else reads it,
  * so it has no config versions and no migrations beyond `CREATE … IF NOT
- * EXISTS`; a new column is added by a guarded `ALTER TABLE` in `migrate()`.
+ * EXISTS`. Nothing alters an existing table yet: a future column needs a
+ * guarded `ALTER TABLE` run after these statements.
  */
 export const SCHEMA_STATEMENTS: readonly string[] = [
 	/*

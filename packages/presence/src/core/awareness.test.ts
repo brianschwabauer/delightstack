@@ -3,6 +3,8 @@ import {
 	mergeUpdate,
 	applySnapshot,
 	removePeer,
+	removeSession,
+	isOwnPresenceId,
 	pruneStale,
 	moreActive,
 	dedupeUsers,
@@ -73,11 +75,42 @@ describe('removePeer', () => {
 describe('pruneStale', () => {
 	it('drops peers older than the ttl and keeps fresh ones', () => {
 		const peers = new Map<string, PeerPresence>();
-		mergeUpdate(peers, update('old', 'alice', 1, {}, 1000));
-		mergeUpdate(peers, update('new', 'bob', 1, {}, 9000));
+		mergeUpdate(peers, update('old', 'alice', 1), 1000);
+		mergeUpdate(peers, update('new', 'bob', 1), 9000);
 		const removed = pruneStale(peers, 10_000, 5000);
 		expect(removed).toEqual(['old']);
 		expect([...peers.keys()]).toEqual(['new']);
+	});
+
+	it('ages a peer by when it was received, whatever its own clock says', () => {
+		const peers = new Map<string, PeerPresence>();
+		// Clock an hour fast: by its own `t` it would never look stale.
+		mergeUpdate(peers, update('ahead', 'alice', 1, {}, 3_600_000), 1000);
+		// Clock an hour slow: by its own `t` it would be pruned on arrival.
+		mergeUpdate(peers, update('behind', 'bob', 1, {}, -3_600_000), 9000);
+		expect(pruneStale(peers, 10_000, 5000)).toEqual(['ahead']);
+		expect([...peers.keys()]).toEqual(['behind']);
+	});
+});
+
+describe('removeSession', () => {
+	it('removes every peer one connection carried, and nothing else', () => {
+		const peers = new Map<string, PeerPresence>();
+		mergeUpdate(peers, update('ws1:p1', 'alice', 1));
+		mergeUpdate(peers, update('ws1:p2', 'alice', 1));
+		mergeUpdate(peers, update('ws10:p3', 'bob', 1));
+		expect(removeSession(peers, 'ws1')).toBe(true);
+		expect([...peers.keys()]).toEqual(['ws10:p3']);
+		expect(removeSession(peers, 'ws1')).toBe(false);
+	});
+});
+
+describe('isOwnPresenceId', () => {
+	it('matches the bare id and the id as the server scopes it', () => {
+		expect(isOwnPresenceId('abc', 'abc')).toBe(true);
+		expect(isOwnPresenceId('ws1:abc', 'abc')).toBe(true);
+		expect(isOwnPresenceId('ws1:xabc', 'abc')).toBe(false);
+		expect(isOwnPresenceId('ws1:abc', 'ws1')).toBe(false);
 	});
 });
 

@@ -6,7 +6,7 @@ Nothing here touches the DOM, the network, or any other package — it is plain 
 
 ## Features
 
-- **Word-level text diff** — `diffWords()` tokenizes prose so a rewrapped paragraph produces a tiny local diff instead of two entirely changed lines. Unicode-aware: CJK per character, emoji per grapheme cluster.
+- **Word-level text diff** — `diffWords()` tokenizes prose so a rewrapped paragraph produces a tiny local diff instead of two entirely changed lines. Unicode-aware: Han and Kana per character, Thai, Lao, Khmer, Myanmar and Korean at word boundaries (via `Intl.Segmenter`), emoji per grapheme cluster.
 - **Line-level text diff** — `diffLines()` for code, logs and configuration, where the line is the unit a reader thinks in.
 - **Bring your own tokenizer** — `diffTokens()` is the engine underneath both, exported directly.
 - **Structural diff with move detection** — `diffStructured()` diffs two sequences by stable key and tells you which items moved, which a text diff fundamentally cannot.
@@ -83,11 +83,12 @@ Tokenization (`tokenizeWords`) is lossless — `tokenizeWords(text).join('') ===
 1. a run of whitespace
 2. a regional-indicator pair (flag emoji)
 3. a pictographic grapheme cluster — emoji with variation selectors, ZWJ joins, skin tones
-4. a single CJK / Kana / Hangul character
-5. a run of word characters (letters, marks, digits, `_`, intra-word apostrophes)
-6. any other single code point (punctuation, symbols, stray surrogates)
+4. a run of Thai / Lao / Khmer / Myanmar / Hangul, split into words by `Intl.Segmenter` (only when the runtime has it)
+5. a single Han / Kana character (and Hangul, without `Intl.Segmenter`)
+6. a run of word characters (letters, marks, digits, `_`, intra-word apostrophes)
+7. any other single code point (punctuation, symbols, stray surrogates)
 
-So a Latin word is one token, a ZWJ family emoji is one indivisible token, and CJK — which is written without word separators — is diffed per character. Whitespace and punctuation are their own tokens, which is what keeps reflow cheap.
+So a Latin word is one token, a ZWJ family emoji is one indivisible token, and Chinese and Japanese — written without word separators — are diffed per character. Thai, Lao, Khmer and Myanmar also have no spaces between words, and Korean does, so those go to `Intl.Segmenter`, which knows each script's word boundaries. Without it they fall back to the pattern: Hangul per character, the other four one token per space-separated run. Whitespace and punctuation are their own tokens, which is what keeps reflow cheap.
 
 ### `diffLines(old_text, new_text, options?)`
 
@@ -243,9 +244,9 @@ Measured by `src/diff.performance.test.ts` on a deterministic pseudo-document co
 | `diffLines`                              | two 50,000-word documents | ~9 ms   |
 | `diffStructured`                         | 20,000 blocks, 100 inserted / 100 deleted / many moved | ~26 ms |
 
-Absolute numbers vary a lot with the machine — the same suite measures 5-8x slower on a shared CI runner — so the 100 ms budgets are asserted only off CI (or anywhere with `DIFF_BENCH=1`).
+Absolute numbers vary a lot with the machine — the same suite measures 5-8x slower on a shared CI runner, and about 2x slower on a development machine running every package's suite at once. So the wall-clock budget is only a guard against an order-of-magnitude blow-up: 300 ms, on the fastest of five runs, asserted off CI (or anywhere with `DIFF_BENCH=1`). An accidentally quadratic implementation takes seconds at these sizes.
 
-What is asserted **everywhere** is that doubling the input does not roughly quadruple the time: a ratio cancels out machine speed, so it holds on a laptop and on a throttled runner alike. Observed ratios are ~2.1x for `diffWords` and ~1.3x for `diffStructured`; the bound is 3x, and a deliberately quadratic implementation measures 4.1x. That is the regression these tests exist to catch — raising a millisecond budget until CI passes would have stopped catching a real 4x slowdown while still flaking on a busy runner.
+What is asserted **everywhere** is that doubling the input does not roughly quadruple the time, for `diffWords`, `diffLines` and `diffStructured`: a ratio cancels out machine speed, so it holds on a laptop and on a throttled runner alike. Observed ratios are ~2.1x for `diffWords`, ~2.0x for `diffLines` and ~2.3x for `diffStructured`; the bound is 3.4x, and a deliberately quadratic implementation measures about 4x. That is the regression these tests exist to catch.
 
 Two design choices carry most of that:
 

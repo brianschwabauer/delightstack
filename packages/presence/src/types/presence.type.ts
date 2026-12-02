@@ -70,7 +70,11 @@ export interface PeerPresence {
 	state: PresenceState;
 	/** Monotonic clock used for last-writer-wins merges. */
 	clock: number;
-	/** Last-seen epoch ms — used to prune peers after `ttl_ms`. */
+	/**
+	 * Last-seen epoch ms, used to prune peers after `ttl_ms`. On the local
+	 * clock: when this client last heard from the peer, never the sender's own
+	 * time, so a peer with a skewed clock is pruned on schedule.
+	 */
 	t: number;
 }
 
@@ -107,6 +111,11 @@ export interface PresenceUpdateMessage {
 export interface PresenceRemoveMessage {
 	event: 'presence:remove';
 	presence_id: string;
+	/**
+	 * Set by the server when a connection closes: remove every presence that
+	 * connection carried. Their ids start with `${ws_session_id}:`.
+	 */
+	ws_session_id?: string;
 }
 
 /** Sent by a newcomer to ask the room (or server) to announce current presence. */

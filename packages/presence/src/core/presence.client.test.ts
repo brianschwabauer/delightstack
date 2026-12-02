@@ -188,6 +188,45 @@ describe('PresenceClient peer merging', () => {
 		c.destroy();
 	});
 
+	it('recognises its own update and reaction once the server has scoped the id', () => {
+		const t = mockTransport();
+		const c = new PresenceClient({
+			transport: t.transport,
+			identity: identity(),
+			page: () => '/a',
+		});
+		c.start();
+		const reactions: PresenceReactionMessage[] = [];
+		c.onReaction((m) => reactions.push(m));
+		t.deliver(peerUpdate(`ws1:${c.presence_id}`, 'me'));
+		t.deliver({
+			event: 'presence:reaction',
+			presence_id: `ws1:${c.presence_id}`,
+			user: { id: 'me', name: 'me', color: '#abc' },
+			emoji: '🎉',
+			at: 1,
+		});
+		expect(c.peers).toHaveLength(0);
+		expect(reactions).toHaveLength(0);
+		c.destroy();
+	});
+
+	it('removes every peer of a closed connection', () => {
+		const t = mockTransport();
+		const c = new PresenceClient({
+			transport: t.transport,
+			identity: identity(),
+			page: () => '/a',
+		});
+		c.start();
+		t.deliver(peerUpdate('ws1:p1', 'alice'));
+		t.deliver(peerUpdate('ws1:p2', 'alice'));
+		t.deliver(peerUpdate('ws2:p3', 'bob'));
+		t.deliver({ event: 'presence:remove', presence_id: 'ws1:', ws_session_id: 'ws1' });
+		expect(c.peers.map((p) => p.presence_id)).toEqual(['ws2:p3']);
+		c.destroy();
+	});
+
 	it('removes a peer on presence:remove', () => {
 		const t = mockTransport();
 		const c = new PresenceClient({
@@ -414,6 +453,31 @@ describe('PresenceClient heartbeat & TTL', () => {
 		vi.advanceTimersByTime(11_000);
 		expect(c.peers).toHaveLength(0);
 		expect(changes).toBeGreaterThanOrEqual(1);
+		c.destroy();
+	});
+
+	it('prunes on when it heard from a peer, not on the peer’s clock', () => {
+		vi.useFakeTimers();
+		const t = mockTransport();
+		const c = new PresenceClient({
+			transport: t.transport,
+			identity: identity(),
+			page: () => '/a',
+			ttl_ms: 5000,
+			heartbeat_ms: 100_000,
+		});
+		c.start();
+		const HOUR = 3_600_000;
+		t.deliver(peerUpdate('behind', 'alice', {}, 1, Date.now() - HOUR));
+		t.deliver(peerUpdate('ahead', 'bob', {}, 1, Date.now() + HOUR));
+
+		// A slow clock is not stale on arrival…
+		vi.advanceTimersByTime(5_000);
+		expect(c.peers.map((p) => p.presence_id).sort()).toEqual(['ahead', 'behind']);
+
+		// …and a fast one is not kept alive past the ttl.
+		vi.advanceTimersByTime(6_000);
+		expect(c.peers).toHaveLength(0);
 		c.destroy();
 	});
 });

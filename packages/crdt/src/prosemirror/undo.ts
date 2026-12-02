@@ -69,14 +69,39 @@ export function loroUndo(options: LoroUndoOptions = {}): Plugin<LoroUndoState> {
 			},
 			apply: (_tr, value) => value,
 		},
-		view: (view) => ({
-			destroy: () => {
-				// The manager holds a wasm object. Nothing else will drop it, and it
-				// outlives the document if it is not freed here.
-				loroUndoKey.getState(view.state)?.manager.free();
-			},
-		}),
+		view: (view) => {
+			const manager = loroUndoKey.getState(view.state)?.manager;
+			return {
+				destroy: () => {
+					if (!manager) return;
+					// The manager holds a wasm object. Nothing else will drop it, and it
+					// outlives the document if it is not freed. But ProseMirror also
+					// destroys every plugin view whenever the plugin list changes and
+					// builds the new ones straight after, with this same manager still
+					// in the state when the plugin survived the reconfigure. So the
+					// decision waits until that has settled: free only when the view
+					// is gone or its state no longer holds this manager.
+					queueMicrotask(() => {
+						if (
+							view.isDestroyed ||
+							loroUndoKey.getState(view.state)?.manager !== manager
+						) {
+							freeManager(manager);
+						}
+					});
+				},
+			};
+		},
 	});
+}
+
+/** Two plugin views can both decide to release the same manager. */
+const freed_managers = new WeakSet<UndoManager>();
+
+function freeManager(manager: UndoManager): void {
+	if (freed_managers.has(manager)) return;
+	freed_managers.add(manager);
+	manager.free();
 }
 
 function step(state: EditorState, kind: 'undo' | 'redo', dispatch: boolean): boolean {

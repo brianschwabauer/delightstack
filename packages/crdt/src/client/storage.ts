@@ -94,6 +94,13 @@ export interface CrdtDocStore {
 	byteSize(): number;
 	/** Release handles. The files stay. */
 	close(): Promise<void>;
+	/**
+	 * Optional. Subscribe to writes that failed after the call that issued them
+	 * returned (an async append or snapshot hitting a quota or IO error). The
+	 * client reports them on `sync_state` / `last_error`, because from then on
+	 * edits may not survive a reload. Returns an unsubscribe function.
+	 */
+	onWriteError?(handler: (error: DelightError) => void): () => void;
 }
 
 /** The storage backend for a whole workspace of documents. */

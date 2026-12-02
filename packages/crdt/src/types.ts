@@ -104,7 +104,14 @@ export type CompactionSkipReason =
 	/** `retention()` returned `'forever'` — op blobs are never discarded. */
 	| 'retention_forever'
 	/** There were no update blobs to discard. */
-	| 'nothing_to_do';
+	| 'nothing_to_do'
+	/**
+	 * A snapshot the run needs is too large for a SQLite row: the boundary
+	 * snapshot always (hydration reads it synchronously, so it cannot live in
+	 * R2), or a checkpoint snapshot when no R2 bucket is configured. Nothing was
+	 * written or deleted.
+	 */
+	| 'snapshot_too_large';
 
 export interface CompactionResult {
 	/** True when nothing was worth doing — see `skipped_reason`. */

@@ -36,6 +36,13 @@ export const DEFAULT_COMPACT_THRESHOLD_BYTES = 2_000_000;
  */
 export const DEFAULT_INLINE_SNAPSHOT_MAX_BYTES = 512_000;
 
+/**
+ * The largest blob this class writes into one SQLite row: an update, or a
+ * snapshot kept inline. DO SQLite caps a value, and a whole row, at 2MB; the
+ * margin leaves room for the row's other columns.
+ */
+export const MAX_INLINE_BLOB_BYTES = 1_900_000;
+
 /** How long a silent peer keeps history pinned. See {@link CrdtDocumentServer.peerFloor}. */
 export const DEFAULT_PEER_FLOOR_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -334,6 +341,16 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 		}
 
 		const bytes = toBytes(blob);
+		// Checked before the import: a blob the log cannot hold must never reach
+		// the live document, or memory would hold ops a restart cannot reproduce.
+		if (bytes.byteLength > MAX_INLINE_BLOB_BYTES) {
+			throw new DelightError({
+				message: 'The update is too large to store.',
+				status: 413,
+				code: 'update_too_large',
+				detail: `op_id ${op_id} is ${bytes.byteLength} bytes; the limit is ${MAX_INLINE_BLOB_BYTES}.`,
+			});
+		}
 		try {
 			this.#doc.import(bytes);
 		} catch (cause) {
@@ -350,18 +367,39 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 		// rail and groups sessions, and a device with a skewed clock must not be
 		// able to reorder anyone else's edits.
 		const created_at = Date.now();
-		this.sql.exec(
-			`INSERT INTO crdt_update (op_id, actor, peer_id, update_blob, frontier, byte_size, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			op_id,
-			actor,
-			peerOf(bytes),
-			bytes,
-			frontier,
-			bytes.byteLength,
-			created_at,
-		);
+		try {
+			this.sql.exec(
+				`INSERT INTO crdt_update (op_id, actor, peer_id, update_blob, frontier, byte_size, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				op_id,
+				actor,
+				peerOf(bytes),
+				bytes,
+				frontier,
+				bytes.byteLength,
+				created_at,
+			);
+		} catch (cause) {
+			// The import already changed the live document. Without the row a
+			// restart would not reproduce it, and later updates would be logged
+			// against a state nobody can rebuild, so drop back to what is stored.
+			this.rehydrate();
+			throw new DelightError({
+				message: 'The update could not be stored.',
+				status: 500,
+				code: 'update_not_persisted',
+				detail: `op_id ${op_id}`,
+				cause,
+			});
+		}
 		return { applied: true, frontier, seq: this.lastInsertRowId() };
+	}
+
+	/** Throw away the in-memory document and rebuild it from SQLite. */
+	private rehydrate(): void {
+		this.#doc = new LoroDoc();
+		this.#hydrated = false;
+		this.ensureHydrated();
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -983,6 +1021,15 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 		if (discardable === 0) return skip(floor === null ? 'nothing_to_do' : 'peer_floor');
 
 		/* Phase A — produce every blob. Async, because tiering to R2 is. */
+		const boundary_doc =
+			boundary_seq === head ? this.#doc : await this.replayTo(boundary_seq);
+		const boundary_frontier = encodeFrontier(boundary_doc.frontiers());
+		const boundary_blob = exportShallowHere(boundary_doc);
+		// The boundary snapshot has to stay inline (see below), and a row cannot
+		// hold it. Checked first so a run that cannot finish uploads nothing.
+		if (boundary_blob.byteLength > MAX_INLINE_BLOB_BYTES)
+			return skip('snapshot_too_large');
+
 		const prepared: PreparedSnapshot[] = [];
 		const snapshotted = new Set(
 			this.sql
@@ -997,22 +1044,24 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 			const replayed = await this.replayTo(seq);
 			// Already unreachable (an earlier run trimmed past it); nothing to save.
 			if (encodeFrontier(replayed.frontiers()) !== checkpoint.frontier) continue;
-			prepared.push(
-				await this.prepareSnapshot({
-					frontier: checkpoint.frontier,
-					kind: 'shallow',
-					covers_seq: seq,
-					pinned: true,
-					blob: exportShallowHere(replayed),
-				}),
-			);
+			const checkpoint_snapshot = await this.prepareSnapshot({
+				frontier: checkpoint.frontier,
+				kind: 'shallow',
+				covers_seq: seq,
+				pinned: true,
+				blob: exportShallowHere(replayed),
+			});
+			// Left inline because no bucket is configured, and too large for a row.
+			if (
+				checkpoint_snapshot.blob &&
+				checkpoint_snapshot.blob.byteLength > MAX_INLINE_BLOB_BYTES
+			) {
+				return skip('snapshot_too_large');
+			}
+			prepared.push(checkpoint_snapshot);
 			snapshotted.add(checkpoint.frontier);
 		}
 
-		const boundary_doc =
-			boundary_seq === head ? this.#doc : await this.replayTo(boundary_seq);
-		const boundary_frontier = encodeFrontier(boundary_doc.frontiers());
-		const boundary_blob = exportShallowHere(boundary_doc);
 		const boundary_snapshot = await this.prepareSnapshot({
 			frontier: boundary_frontier,
 			kind: 'shallow',

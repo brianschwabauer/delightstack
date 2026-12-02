@@ -77,6 +77,19 @@ The snapshot map is in-memory per Durable Object and intentionally not
 persisted: clients re-announce after a hibernation wake, and client-side TTL is
 the ultimate backstop.
 
+The server owns identity and ids, not the client:
+
+- **Identity is pinned to the session.** On every `presence:update` and
+  `presence:reaction`, `user.id` is replaced with the session's
+  `meta.user_id`, and `name` / `image` with `meta.user_name` / `meta.user_image`
+  when the session has them (otherwise the client's values stay). A session with
+  no `user_id` is relayed as sent.
+- **Presence ids are scoped to the connection.** Every relayed id becomes
+  `${ws_session_id}:${presence_id}`, so a client can only update or remove its
+  own presences. When a connection closes, one `presence:remove` carrying its
+  `ws_session_id` removes all of them, which works even after the Durable Object
+  hibernated and lost its in-memory maps.
+
 ## Features
 
 ### Online facepile — `<PresenceAvatars />`
@@ -94,8 +107,8 @@ with status dots, idle dimming, overflow `+N`, and hovercards.
 `trackCursor` publishes the local pointer relative to the nearest
 `data-presence-stage` element (or the document root). Coordinates are normalized
 so cursors land on the same logical point across viewport sizes. `<Cursors />`
-renders remote cursors for peers on the same page, spring-smoothed and faded when
-idle.
+renders remote cursors for peers on the same page, gliding to each new position
+with a 90 ms linear transition and faded when idle.
 
 ```svelte
 <main data-presence-stage {@attach trackCursor()}>
@@ -162,7 +175,9 @@ Your transport must relay every `presence:*` message room-wide. With
 - **Awareness model.** Each tab owns a small ephemeral `state` object (page,
   cursor, message, focus, status, custom). Changes broadcast as `presence:update`
   with a monotonic `clock`; peers merge with last-writer-wins. State is never
-  persisted and clears on disconnect (graceful `presence:remove`, or TTL).
+  persisted and clears on disconnect (graceful `presence:remove`, or TTL). The
+  TTL is measured from when this client last heard from a peer, on its own clock,
+  so a peer with a skewed clock is neither pruned early nor kept forever.
 - **Per-tab keys.** A SharedWorker-based transport shares one connection across a
   browser's tabs, so presence is keyed by a per-tab `presence_id`, not the
   connection id. Cursors filter out your own user by default.
@@ -179,5 +194,8 @@ Your transport must relay every `presence:*` message room-wide. With
 - **Accessible.** Cursors and reaction layers are `aria-hidden`; motion respects
   `prefers-reduced-motion`.
 - **Colors.** Each user gets a stable vivid color from their id (override via the
-  `color` option).
+  `color` option). Text on a user's color (avatar initials, cursor labels, field
+  badges) is black or white, whichever reads on it. Components read
+  `@delightstack/styles` tokens (`--color-bg`, `--color-success`, `--shadow-color`,
+  …), and their shadows show in light mode only.
 ```

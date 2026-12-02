@@ -9,6 +9,7 @@ import type {
 	PresenceUser,
 	PresenceUpdateMessage,
 	PresenceReactionMessage,
+	PresenceRemoveMessage,
 	PresenceSnapshotMessage,
 } from '../types/index.js';
 
@@ -27,7 +28,12 @@ const updateMsg = (
 	t: 1000,
 });
 
-const session = (ws_session_id: string): WebsocketSessionMeta => ({ ws_session_id });
+// `user_image` is not on `AuthSessionMeta`; an app that wants avatars pinned adds it.
+const session = (
+	ws_session_id: string,
+	meta?: Record<string, unknown>,
+): WebsocketSessionMeta =>
+	({ ws_session_id, ...(meta ? { meta } : {}) }) as WebsocketSessionMeta;
 
 function setup() {
 	const server = { broadcast: vi.fn() } as unknown as WebsocketServer;
@@ -48,7 +54,7 @@ describe('createPresenceServer.onMessage', () => {
 		expect(broadcasts()).toHaveLength(1);
 		expect(broadcasts()[0]).toMatchObject({
 			event: 'presence:update',
-			presence_id: 'p1',
+			presence_id: 'ws1:p1',
 		});
 	});
 
@@ -64,7 +70,7 @@ describe('createPresenceServer.onMessage', () => {
 		) as unknown as PresenceSnapshotMessage;
 
 		expect(reply.event).toBe('presence:snapshot');
-		expect(reply.peers.map((p) => p.presence_id)).toEqual(['p1']); // p2 excluded
+		expect(reply.peers.map((p) => p.presence_id)).toEqual(['ws1:p1']); // p2 excluded
 	});
 
 	it('relays reactions without storing them', () => {
@@ -114,6 +120,83 @@ describe('createPresenceServer.onMessage', () => {
 	});
 });
 
+describe('createPresenceServer identity', () => {
+	it('pins user.id, name and avatar to the session', () => {
+		const { server, onMessage, broadcasts } = setup();
+		const forged = {
+			...updateMsg('p1', 'alice'),
+			user: { ...user('alice'), image: 'a.png' },
+		};
+		onMessage(
+			asMsg(forged),
+			session('ws1', { user_id: 'mallory', user_name: 'Mallory', user_image: 'm.png' }),
+			server,
+		);
+		expect(broadcasts()[0]).toMatchObject({
+			user: { id: 'mallory', name: 'Mallory', image: 'm.png', color: '#abc' },
+		});
+	});
+
+	it('keeps the client’s name and avatar when the session has none, but not its id', () => {
+		const { server, onMessage, broadcasts } = setup();
+		const sent = {
+			...updateMsg('p1', 'alice'),
+			user: { ...user('alice'), image: 'a.png' },
+		};
+		onMessage(asMsg(sent), session('ws1', { user_id: 'mallory' }), server);
+		expect(broadcasts()[0]).toMatchObject({
+			user: { id: 'mallory', name: 'alice', image: 'a.png' },
+		});
+
+		// The snapshot a newcomer receives carries the pinned user too.
+		const reply = onMessage(
+			asMsg({ event: 'presence:request', presence_id: 'pX' }),
+			session('wsX'),
+			server,
+		) as unknown as PresenceSnapshotMessage;
+		expect(reply.peers[0].user.id).toBe('mallory');
+	});
+
+	it('pins the user on a reaction', () => {
+		const { server, onMessage, broadcasts } = setup();
+		const reaction: PresenceReactionMessage = {
+			event: 'presence:reaction',
+			presence_id: 'p1',
+			user: user('alice'),
+			emoji: '🎉',
+			at: 1,
+		};
+		onMessage(asMsg(reaction), session('ws1', { user_id: 'mallory' }), server);
+		expect(broadcasts()[0]).toMatchObject({
+			presence_id: 'ws1:p1',
+			user: { id: 'mallory' },
+		});
+	});
+
+	it('ignores presence:remove for a presence another connection owns', () => {
+		const { server, onMessage } = setup();
+		onMessage(asMsg(updateMsg('p1', 'alice')), session('ws1'), server);
+		// ws2 names alice's presence, both as the client sent it and as relayed.
+		onMessage(
+			asMsg({ event: 'presence:remove', presence_id: 'p1' }),
+			session('ws2'),
+			server,
+		);
+		onMessage(
+			asMsg({ event: 'presence:remove', presence_id: 'ws1:p1' }),
+			session('ws2'),
+			server,
+		);
+
+		const reply = onMessage(
+			asMsg({ event: 'presence:request', presence_id: 'pX' }),
+			session('wsX'),
+			server,
+		) as unknown as PresenceSnapshotMessage;
+		expect(reply.peers.map((p) => p.presence_id)).toEqual(['ws1:p1']);
+	});
+});
+
 describe('createPresenceServer.onDisconnect', () => {
 	it('emits presence:remove for every presence id owned by the closing connection', async () => {
 		const { server, onMessage, onDisconnect, broadcasts } = setup();
@@ -124,11 +207,10 @@ describe('createPresenceServer.onDisconnect', () => {
 
 		await onDisconnect(session('ws1'), server);
 
-		const removed = broadcasts()
-			.filter((m) => m.event === 'presence:remove')
-			.map((m) => (m as unknown as { presence_id: string }).presence_id)
-			.sort();
-		expect(removed).toEqual(['p1', 'p2']);
+		// One message covers every presence the connection carried.
+		expect(broadcasts()).toEqual([
+			{ event: 'presence:remove', presence_id: 'ws1:', ws_session_id: 'ws1' },
+		]);
 
 		// Snapshot is now empty.
 		const reply = onMessage(
@@ -137,6 +219,21 @@ describe('createPresenceServer.onDisconnect', () => {
 			server,
 		) as unknown as PresenceSnapshotMessage;
 		expect(reply.peers).toHaveLength(0);
+	});
+
+	it('still removes a connection’s presences after a hibernation wake', async () => {
+		const before = setup();
+		before.onMessage(asMsg(updateMsg('p1', 'alice')), session('ws1'), before.server);
+		const relayed = before.broadcasts()[0] as unknown as PresenceUpdateMessage;
+
+		// Hibernation drops the Durable Object's memory: a fresh relay, no maps.
+		const after = setup();
+		await after.onDisconnect(session('ws1'), after.server);
+
+		const removal = after.broadcasts()[0] as unknown as PresenceRemoveMessage;
+		expect(removal).toMatchObject({ event: 'presence:remove', ws_session_id: 'ws1' });
+		// Enough for a client to find the peer it was shown.
+		expect(relayed.presence_id.startsWith(`${removal.ws_session_id}:`)).toBe(true);
 	});
 
 	it('runs the chained onDisconnect handler', async () => {

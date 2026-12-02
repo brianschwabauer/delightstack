@@ -105,9 +105,12 @@
 		font-size: calc(var(--size) * 0.4);
 		font-weight: 600;
 		line-height: 1;
-		color: #fff;
-		background: var(--color, var(--color-action, #64748b));
-		box-shadow: 0 0 0 2px var(--color-bg, #fff);
+		/* Black or white, whichever reads on this user's colour. */
+		color: oklch(
+			from var(--color, var(--color-action)) clamp(0, (0.6 - l) * 1000, 1) 0 0
+		);
+		background: var(--color, var(--color-action));
+		box-shadow: 0 0 0 2px var(--color-bg);
 		user-select: none;
 		transition: opacity 0.2s ease;
 
@@ -122,10 +125,6 @@
 			object-fit: cover;
 		}
 
-		& .initials {
-			text-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
-		}
-
 		&.idle {
 			opacity: 0.7;
 		}
@@ -135,8 +134,8 @@
 		}
 
 		&.overflow {
-			background: light-dark(var(--color-border, #e2e8f0), var(--color-border, #334155));
-			color: var(--color-text-muted, #64748b);
+			background: var(--color-border);
+			color: var(--color-text-muted);
 			font-size: calc(var(--size) * 0.32);
 			font-weight: 700;
 		}
@@ -149,18 +148,18 @@
 		inline-size: calc(var(--size) * 0.3);
 		block-size: calc(var(--size) * 0.3);
 		border-radius: 50%;
-		box-shadow: 0 0 0 2px var(--color-bg, #fff);
+		box-shadow: 0 0 0 2px var(--color-bg);
 
 		&.active {
-			background: #22c55e;
+			background: var(--color-success);
 		}
 
 		&.idle {
-			background: #f59e0b;
+			background: var(--color-warning);
 		}
 
 		&.away {
-			background: #9ca3af;
+			background: var(--color-text-muted);
 		}
 	}
 </style>

@@ -43,8 +43,8 @@ two extra cursors are simulated peers so the demo isn't lonely.
 
 - **Online facepile** — a deduplicated roster of online members (merged across each user's tabs)
   with status dots, idle dimming, overflow, and hovercards.
-- **Live cursors** — pointer positions normalized across viewport sizes and spring-smoothed; shown
-  only for peers on the same page.
+- **Live cursors** — pointer positions normalized across viewport sizes and eased with a 90 ms
+  linear transition; shown only for peers on the same page.
 - **Cursor chat** — Figma-style ephemeral messages that ride along your cursor (press `/`).
 - **Reactions** — fire-and-forget emoji that float up for everyone on the page.
 - **Field presence** — a colored ring + name badge showing who's editing which field or cell.
@@ -169,7 +169,12 @@ exactly what `createPresenceServer` does.
 
 - **Awareness model.** Each tab owns a small ephemeral state object; changes broadcast with a
   monotonic clock and merge last-writer-wins. State is never persisted — it clears on disconnect
-  (graceful `presence:remove`, or a TTL backstop).
+  (graceful `presence:remove`, or a TTL backstop measured on the receiving client's clock).
+- **Identity and ids come from the server.** The server pins each update's `user.id` (and
+  `name` / `image` when the session carries `user_name` / `user_image`) to the websocket session,
+  and scopes every presence id to its connection as `${ws_session_id}:${presence_id}`. A client
+  can only change its own presence, and a closed connection's presences are removed even after
+  the Durable Object hibernated.
 - **Per-tab keys.** A SharedWorker shares one connection across a browser's tabs, so presence is
   keyed by a per-tab id; cursors filter out your own user by default.
 - **Joins.** A newcomer sends `presence:request`; the server replies with a snapshot to just that

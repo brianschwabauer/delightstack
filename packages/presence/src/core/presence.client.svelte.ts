@@ -19,6 +19,8 @@ import {
 	mergeUpdate,
 	applySnapshot,
 	removePeer,
+	removeSession,
+	isOwnPresenceId,
 	pruneStale,
 	dedupeUsers,
 } from './awareness.js';
@@ -425,22 +427,28 @@ export class PresenceClient {
 	#onMessage(message: PresenceMessage): void {
 		switch (message.event) {
 			case 'presence:update':
-				if (message.presence_id === this.presence_id) return;
-				if (mergeUpdate(this.#peers, message)) this.#notify();
+				if (isOwnPresenceId(message.presence_id, this.presence_id)) return;
+				if (mergeUpdate(this.#peers, message, Date.now())) this.#notify();
 				break;
-			case 'presence:remove':
-				if (removePeer(this.#peers, message.presence_id)) this.#notify();
+			case 'presence:remove': {
+				const removed = message.ws_session_id
+					? removeSession(this.#peers, message.ws_session_id)
+					: removePeer(this.#peers, message.presence_id);
+				if (removed) this.#notify();
 				break;
+			}
 			case 'presence:request':
 				// A newcomer (or the relay) is asking everyone to re-announce.
-				if (message.presence_id !== this.presence_id) this.#scheduleUpdate(true);
+				if (!isOwnPresenceId(message.presence_id, this.presence_id)) {
+					this.#scheduleUpdate(true);
+				}
 				break;
 			case 'presence:snapshot':
-				applySnapshot(this.#peers, message.peers, this.presence_id);
+				applySnapshot(this.#peers, message.peers, this.presence_id, Date.now());
 				this.#notify();
 				break;
 			case 'presence:reaction':
-				if (message.presence_id === this.presence_id) return;
+				if (isOwnPresenceId(message.presence_id, this.presence_id)) return;
 				for (const cb of this.#reaction_listeners) cb(message);
 				break;
 		}

@@ -60,7 +60,7 @@ export class DocDO extends CrdtDocumentServer<Env> {
 
 | Method | Sync? | What it does |
 |---|---|---|
-| `applyUpdate(op_id, actor, blob)` | sync | Applies one update, deduping on `op_id`. Returns `{ applied, frontier, seq }`. |
+| `applyUpdate(op_id, actor, blob)` | sync | Applies one update, deduping on `op_id`. Returns `{ applied, frontier, seq }`. Refuses a blob over `MAX_INLINE_BLOB_BYTES` (1.9MB) with `update_too_large` (413) before importing it. |
 | `syncFor(peer_key, peer_version)` | sync | What one peer must be sent — and records it against the compaction floor. |
 | `listUpdates({ from, to, limit })` | sync | Op-log metadata. Never reads a blob. |
 | `listSessions({ gap_ms, from, to })` | sync | Edit sessions, derived from that metadata. |
@@ -84,6 +84,11 @@ because DO SQLite and Loro both are.
 **No transport.** There is no WebSocket code here. `syncFor()` says *what* to send; the
 Durable Object that owns the sockets decides how. That keeps this class testable without a
 runtime and leaves the wire protocol yours.
+
+**Memory never runs ahead of the log.** DO SQLite caps a row at 2MB, so an update too large
+to store is refused before it reaches the live document. If the log write still fails after
+the import, the document is rebuilt from what is stored and `update_not_persisted` (500) is
+thrown, so a restart sees the same document the live one does.
 
 **No auto-projection.** `config.project` runs when you call `runProjection()`. The package
 has no opinion about how long "debounced" is, and a markdown serialization on every
@@ -138,6 +143,7 @@ crdt.close(node_id);         // resident for 5 more minutes, then snapshotted an
 | `flush()` / `destroy()` | async | Land every issued write; tear down. |
 | `enforceQuota()` | async | LRU-sweep local storage back under `quota_bytes`. |
 | `sync_state` | `$state` | `synced` / `syncing` / `offline` / `error`. |
+| `last_error` | `$state` | Why `sync_state` is `error`: `{ code, message, node_id?, op_id? }`, or `null`. |
 | `pending_count` | `$state` | Local commits not yet acked, across all open documents. |
 
 | Handle member | Sync? | What it does |
@@ -194,6 +200,12 @@ wire decision. The set maps one-to-one onto the server: `subscribe` → `syncFor
 `applyUpdate()`, and the server's `sync` / `broadcast` / `ack` / `error` come back. Wire it to
 `@delightstack/websocket`, to a `BroadcastChannel`, or to a test double.
 
+**Answer a refused `update` with its `op_id`.** When `applyUpdate()` throws a 4xx (such as
+`update_too_large`), send `{ type: 'error', node_id, op_id, code, message }`. The client
+drops that op from its outbox instead of resending it on every reconnect, and reports it on
+`last_error`. Leave `op_id` off for a failure worth retrying. An error clears from
+`sync_state` the next time a document is synced with nothing pending.
+
 The reason is not purity. In a real app one connection carries metadata sync, presence and
 document bodies; a CRDT package that opens its own is a second socket, a second reconnect
 policy and a second auth handshake. It also makes partitioning a client mid-edit a two-line
@@ -225,6 +237,12 @@ is coalesced into one update by re-exporting from the first one's version vector
 measured ~90 bytes of CRDT inside a ~175 byte frame per keystroke — half the traffic was
 framing. Blobs that have already been sent are never re-coalesced: that would change their
 `op_id` and defeat the server's deduplication.
+
+A write that fails after `transact()` returned (an OPFS quota or IO error on the queued path)
+is not swallowed: it is recorded as `write_error` on the `OpfsCrdtStorage` and its document
+store, and the client goes to `error` with `last_error.code === 'storage_write_failed'` until
+that document is reopened. A custom `CrdtStorage` can report the same through its document
+store's optional `onWriteError()`.
 
 `storage: 'idb'` throws `not_implemented`. IndexedDB cannot offer the synchronous append, so
 an IndexedDB backend would silently weaken the contract rather than widen support. Pass a
@@ -274,8 +292,14 @@ Steps 2–4 run in one `transactionSync`.
 ### Compaction can decline
 
 `compact()` returns `{ skipped: true, skipped_reason }` for `below_threshold`,
-`peer_floor`, `retention_forever`, `nothing_to_do`, and — the interesting one —
-`would_not_shrink`.
+`peer_floor`, `retention_forever`, `nothing_to_do`, `snapshot_too_large`, and — the
+interesting one — `would_not_shrink`.
+
+`snapshot_too_large` means a snapshot the run needs does not fit in a SQLite row. The
+boundary snapshot always stays inline, because hydration reads it synchronously and R2 is
+async; a checkpoint snapshot only hits this when no R2 bucket is configured. Nothing is
+written or deleted, and the log keeps growing until a document that large can be compacted
+some other way.
 
 Checkpoint snapshots are mandatory and they are not free. On a small document, or on any
 document with dense checkpoints, they cost **more** than the op blobs they replace: the
@@ -496,7 +520,8 @@ restorePmDoc(binding, old);      // minimal forward-written operations
   other keystroke is one commit, and the client coalesces unsent commits anyway.
 - **The undo stack lives in the plugin's state.** Rebuilding the plugin array (rather than
   reconfiguring around the same plugin instances) mints a new `UndoManager` and drops the
-  stack. The plugin frees the manager when the editor view is destroyed.
+  stack. Reconfiguring keeps the manager alive even though ProseMirror rebuilds every plugin
+  view; the plugin frees it when the editor view is destroyed or the state stops holding it.
 
 ---
 

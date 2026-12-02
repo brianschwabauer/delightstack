@@ -71,6 +71,15 @@ export class OpfsCrdtStorage implements CrdtStorage {
 	readonly durable: boolean;
 	#root_name: string;
 	#root: FileSystemDirectoryHandle | null = null;
+	#write_error: DelightError | null = null;
+
+	/**
+	 * The most recent write that failed after it was issued, in any document,
+	 * or `null`. Once set, local edits may not survive a reload.
+	 */
+	get write_error(): DelightError | null {
+		return this.#write_error;
+	}
 
 	constructor(root_name = 'crdt') {
 		this.#root_name = root_name;
@@ -86,7 +95,9 @@ export class OpfsCrdtStorage implements CrdtStorage {
 	async open(node_id: string): Promise<CrdtDocStore> {
 		const root = await this.#rootDir();
 		const dir = await root.getDirectoryHandle(node_id, { create: true });
-		const store = new OpfsDocStore(node_id, dir);
+		const store = new OpfsDocStore(node_id, dir, (error) => {
+			this.#write_error = error;
+		});
 		await store.init();
 		return store;
 	}
@@ -148,12 +159,27 @@ class OpfsDocStore implements CrdtDocStore {
 	#has_unacked = false;
 	/** Serializes the async fallback path so appends land in issue order. */
 	#queue: Promise<void> = Promise.resolve();
+	#write_error: DelightError | null = null;
+	#error_handlers = new Set<(error: DelightError) => void>();
+	#onFailure: (error: DelightError) => void;
 
 	constructor(
 		readonly node_id: string,
 		dir: FileSystemDirectoryHandle,
+		onFailure: (error: DelightError) => void,
 	) {
 		this.#dir = dir;
+		this.#onFailure = onFailure;
+	}
+
+	/** The most recent queued write that failed, or `null`. */
+	get write_error(): DelightError | null {
+		return this.#write_error;
+	}
+
+	onWriteError(handler: (error: DelightError) => void): () => void {
+		this.#error_handlers.add(handler);
+		return () => this.#error_handlers.delete(handler);
 	}
 
 	async init(): Promise<void> {
@@ -264,7 +290,23 @@ class OpfsDocStore implements CrdtDocStore {
 	}
 
 	#enqueue(work: () => Promise<void>): void {
-		this.#queue = this.#queue.then(work).catch(() => {});
+		// The chain must survive a failure so later writes still run in order,
+		// but the failure itself is reported: a quota or IO error here means
+		// edits have stopped reaching the disk.
+		this.#queue = this.#queue.then(work).catch((cause: unknown) => this.#fail(cause));
+	}
+
+	#fail(cause: unknown): void {
+		const error = new DelightError({
+			message: 'Local storage stopped saving this document.',
+			status: 507,
+			code: 'storage_write_failed',
+			detail: `${this.node_id}: ${cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause)}`,
+			cause,
+		});
+		this.#write_error = error;
+		this.#onFailure(error);
+		for (const handler of this.#error_handlers) handler(error);
 	}
 
 	async #writeMeta(): Promise<void> {

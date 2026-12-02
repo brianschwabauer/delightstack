@@ -42,7 +42,7 @@
 		"dev": "svelte-package -w -i src",
 		"check": "tsgo --noEmit",
 		"typecheck": "tsgo --noEmit",
-		"test": "vitest"
+		"test": "vitest run"
 	},
 	"devDependencies": {
 		"@sveltejs/package": "^2.4.0",

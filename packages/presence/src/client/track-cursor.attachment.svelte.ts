@@ -78,7 +78,7 @@ export function trackCursor(options: TrackCursorOptions = {}): Attachment<HTMLEl
 			input.maxLength = 120;
 			input.setAttribute('aria-label', 'Cursor chat message');
 			input.autocomplete = 'off';
-			const color = presence.user?.color ?? 'var(--color-action, #6366f1)';
+			const color = presence.user?.color ?? 'var(--color-action)';
 			Object.assign(input.style, {
 				position: 'fixed',
 				left: `${x + 16}px`,
@@ -87,11 +87,12 @@ export function trackCursor(options: TrackCursorOptions = {}): Attachment<HTMLEl
 				padding: '0.25rem 0.6rem',
 				font: 'inherit',
 				fontSize: '0.875rem',
-				color: 'var(--color-text, #111)',
-				background: 'var(--color-bg, #fff)',
+				color: 'var(--color-text)',
+				background: 'var(--color-bg)',
 				border: `2px solid ${color}`,
 				borderRadius: '0.75rem',
-				boxShadow: '0 4px 16px rgb(0 0 0 / 0.15)',
+				boxShadow:
+					'0 4px 16px light-dark(oklch(from var(--shadow-color) l c h / 0.15), transparent)',
 				outline: 'none',
 				minWidth: '12rem',
 			} satisfies Partial<CSSStyleDeclaration>);

@@ -57,34 +57,66 @@ export const DEFAULT_MAX_EDIT_DISTANCE = 8192;
 const CJK_CLASS = '\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Hangul}';
 
 /**
+ * Scripts the pattern alone gets wrong, handed to `Intl.Segmenter` where it exists:
+ * Thai, Lao, Khmer and Myanmar put no spaces between words (so a run of them would
+ * be one token per phrase), and Korean does put spaces between words (so splitting
+ * Hangul per character over-splits it). The segmenter knows each script's word
+ * boundaries; everything else keeps the pattern, so Latin text tokenizes exactly as
+ * it always has.
+ */
+const SEGMENTED_CLASS =
+	'\\p{sc=Thai}\\p{sc=Lao}\\p{sc=Khmer}\\p{sc=Myanmar}\\p{sc=Hangul}';
+
+/** Han and Kana, which stay per character even when a segmenter is available. */
+const HAN_KANA_CLASS = '\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}';
+
+/**
  * Ordered alternation, first match wins:
  *   1. a run of whitespace
  *   2. a regional-indicator pair (flag emoji)
  *   3. a pictographic grapheme cluster (emoji + variation selectors, ZWJ joins, skin tones)
- *   4. a single CJK / Kana / Hangul character
- *   5. a run of word characters (letters, marks, digits, `_`, intra-word apostrophes)
- *   6. any other single code point (punctuation, symbols, stray surrogates)
+ *   4. (with a segmenter) a run of Thai / Lao / Khmer / Myanmar / Hangul, split afterwards
+ *   5. a single CJK / Kana character (and Hangul, without a segmenter)
+ *   6. a run of word characters (letters, marks, digits, `_`, intra-word apostrophes)
+ *   7. any other single code point (punctuation, symbols, stray surrogates)
  */
-const TOKEN_PATTERN = new RegExp(
-	[
-		'\\s+',
-		'\\p{RI}\\p{RI}',
-		'\\p{Extended_Pictographic}(?:[\\uFE0E\\uFE0F\\p{Mn}\\p{Me}]|\\u200D\\p{Extended_Pictographic}[\\uFE0E\\uFE0F]?|[\\u{1F3FB}-\\u{1F3FF}])*',
-		`[${CJK_CLASS}]`,
-		`(?:(?![${CJK_CLASS}])[\\p{L}\\p{M}\\p{N}_])+(?:['\\u2019](?:(?![${CJK_CLASS}])[\\p{L}\\p{M}\\p{N}_])+)*`,
-		'[\\s\\S]',
-	].join('|'),
-	'gu',
-);
+function tokenPattern(segmented: boolean): RegExp {
+	const per_character = segmented ? HAN_KANA_CLASS : CJK_CLASS;
+	const not_word = segmented ? `${per_character}${SEGMENTED_CLASS}` : per_character;
+	const word_character = `(?:(?![${not_word}])[\\p{L}\\p{M}\\p{N}_])`;
+	return new RegExp(
+		[
+			'\\s+',
+			'\\p{RI}\\p{RI}',
+			'\\p{Extended_Pictographic}(?:[\\uFE0E\\uFE0F\\p{Mn}\\p{Me}]|\\u200D\\p{Extended_Pictographic}[\\uFE0E\\uFE0F]?|[\\u{1F3FB}-\\u{1F3FF}])*',
+			...(segmented ? [`[${SEGMENTED_CLASS}]+`] : []),
+			`[${per_character}]`,
+			`${word_character}+(?:['\\u2019]${word_character}+)*`,
+			'[\\s\\S]',
+		].join('|'),
+		'gu',
+	);
+}
+
+const WORD_SEGMENTER: Intl.Segmenter | null =
+	typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+		? new Intl.Segmenter(undefined, { granularity: 'word' })
+		: null;
+
+const TOKEN_PATTERN = tokenPattern(WORD_SEGMENTER !== null);
+const SEGMENTED_RUN = new RegExp(`^[${SEGMENTED_CLASS}]`, 'u');
 
 /**
  * Split text into diff tokens. Lossless: `tokenizeWords(text).join('') === text`.
  *
  * Latin-script words are one token each (whitespace and punctuation are their own
- * tokens, so prose reflow does not register as a change). CJK, Kana and Hangul are
- * tokenized **per character** because they are written without word separators.
- * Emoji are tokenized per grapheme cluster, so a ZWJ family sequence or a
- * skin-toned emoji stays a single indivisible token.
+ * tokens, so prose reflow does not register as a change). Han and Kana are tokenized
+ * **per character** because they are written without word separators. Thai, Lao,
+ * Khmer, Myanmar and Korean are split at word boundaries by `Intl.Segmenter` where
+ * the runtime has it; without it, Hangul falls back to per character and the other
+ * four to one token per space-separated run. Emoji are tokenized per grapheme
+ * cluster, so a ZWJ family sequence or a skin-toned emoji stays a single indivisible
+ * token.
  */
 export function tokenizeWords(text: string): string[] {
 	if (text === '') return [];
@@ -92,10 +124,16 @@ export function tokenizeWords(text: string): string[] {
 	const tokens: string[] = [];
 	let match: RegExpExecArray | null;
 	while ((match = TOKEN_PATTERN.exec(text)) !== null) {
-		tokens.push(match[0]);
+		const token = match[0];
+		if (WORD_SEGMENTER && SEGMENTED_RUN.test(token)) {
+			// Segments cover their input end to end, so this stays lossless.
+			for (const { segment } of WORD_SEGMENTER.segment(token)) tokens.push(segment);
+		} else {
+			tokens.push(token);
+		}
 		// Defensive: a zero-length match would spin forever. The pattern cannot
 		// produce one, but the cost of the guard is nil.
-		if (match[0].length === 0) TOKEN_PATTERN.lastIndex += 1;
+		if (token.length === 0) TOKEN_PATTERN.lastIndex += 1;
 	}
 	return tokens;
 }

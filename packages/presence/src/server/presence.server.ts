@@ -2,10 +2,12 @@ import type { AuthSessionMeta, WebsocketMessage } from '@delightstack/websocket/
 import type { WebsocketServerConfig } from '@delightstack/websocket/server';
 import type {
 	PeerPresence,
+	PresenceUser,
 	PresenceUpdateMessage,
 	PresenceRemoveMessage,
 	PresenceRequestMessage,
 	PresenceSnapshotMessage,
+	PresenceReactionMessage,
 } from '../types/index.js';
 
 /**
@@ -36,7 +38,15 @@ export interface PresenceServerOptions<
  * - relay `presence:*` messages room-wide,
  * - keep an in-memory snapshot so a newcomer's `presence:request` is answered
  *   instantly (delivered only to the requester), and
- * - emit `presence:remove` for a tab's presences when its connection closes.
+ * - emit `presence:remove` for a connection's presences when it closes.
+ *
+ * Every relayed presence id is prefixed with the sender's connection,
+ * `${ws_session_id}:${presence_id}`. That makes a connection's presences
+ * derivable from its session id alone, so a close after a hibernation wake
+ * (which empties every in-memory map) still removes them, and a client can only
+ * ever update or remove its own. The `user` on an update or reaction is pinned
+ * to the session's identity: `user.id` always comes from `session.meta.user_id`,
+ * and `name` / `image` from `user_name` / `user_image` when the session has them.
  *
  * Pair with `rate_limit.ephemeral_events: PRESENCE_EPHEMERAL_EVENTS` so cursor
  * updates use the generous bucket.
@@ -66,59 +76,53 @@ export interface PresenceServerOptions<
 export function createPresenceServer<
 	Meta extends Record<string, unknown> = AuthSessionMeta,
 >(options: PresenceServerOptions<Meta> = {}): Handlers<Meta> {
-	/** Latest state per presence id (one per remote tab). */
+	/** Latest state per scoped presence id (one per remote tab). */
 	const snapshot = new Map<string, PeerPresence>();
-	/** Which presence ids belong to each connection, for disconnect cleanup. */
-	const owners = new Map<string, Set<string>>();
-
-	const track = (ws_session_id: string, presence_id: string) => {
-		let ids = owners.get(ws_session_id);
-		if (!ids) {
-			ids = new Set();
-			owners.set(ws_session_id, ids);
-		}
-		ids.add(presence_id);
-	};
-
-	const untrack = (ws_session_id: string, presence_id: string) => {
-		const ids = owners.get(ws_session_id);
-		if (!ids) return;
-		ids.delete(presence_id);
-		if (ids.size === 0) owners.delete(ws_session_id);
-	};
 
 	return {
 		onMessage: (message, session, server) => {
 			switch (message.event) {
 				case 'presence:update': {
 					const m = message as unknown as PresenceUpdateMessage;
-					snapshot.set(m.presence_id, {
-						presence_id: m.presence_id,
-						user: m.user,
-						state: m.state,
-						clock: m.clock,
-						t: m.t,
+					const relayed: PresenceUpdateMessage = {
+						...m,
+						presence_id: scopedId(session, m.presence_id),
+						user: pinUser(m.user, session),
+					};
+					snapshot.set(relayed.presence_id, {
+						presence_id: relayed.presence_id,
+						user: relayed.user,
+						state: relayed.state,
+						clock: relayed.clock,
+						t: relayed.t,
 					});
-					track(session.ws_session_id, m.presence_id);
-					server.broadcast(message);
+					server.broadcast(relayed as unknown as WebsocketMessage);
 					return;
 				}
 				case 'presence:remove': {
+					// Scoped to the sender, so it can only ever name its own presence.
 					const m = message as unknown as PresenceRemoveMessage;
-					snapshot.delete(m.presence_id);
-					untrack(session.ws_session_id, m.presence_id);
-					server.broadcast(message);
+					const presence_id = scopedId(session, m.presence_id);
+					snapshot.delete(presence_id);
+					server.broadcast({
+						event: 'presence:remove',
+						presence_id,
+					} satisfies PresenceRemoveMessage as unknown as WebsocketMessage);
 					return;
 				}
 				case 'presence:reaction': {
-					server.broadcast(message);
+					const m = message as unknown as PresenceReactionMessage;
+					server.broadcast({
+						...m,
+						presence_id: scopedId(session, m.presence_id),
+						user: pinUser(m.user, session),
+					} satisfies PresenceReactionMessage as unknown as WebsocketMessage);
 					return;
 				}
 				case 'presence:request': {
 					const m = message as unknown as PresenceRequestMessage;
-					const peers = [...snapshot.values()].filter(
-						(p) => p.presence_id !== m.presence_id,
-					);
+					const requester = scopedId(session, m.presence_id);
+					const peers = [...snapshot.values()].filter((p) => p.presence_id !== requester);
 					// Returned value is delivered only to the requesting connection.
 					return {
 						event: 'presence:snapshot',
@@ -131,18 +135,46 @@ export function createPresenceServer<
 		},
 
 		onDisconnect: async (session, server) => {
-			const ids = owners.get(session.ws_session_id);
-			if (ids) {
-				for (const presence_id of ids) {
-					snapshot.delete(presence_id);
-					server.broadcast({
-						event: 'presence:remove',
-						presence_id,
-					} satisfies PresenceRemoveMessage as unknown as WebsocketMessage);
-				}
-				owners.delete(session.ws_session_id);
+			// Derived from the session id, not from a map: after a hibernation wake
+			// the snapshot is empty but this connection's peers are still on
+			// every client's screen.
+			const prefix = `${session.ws_session_id}:`;
+			for (const presence_id of [...snapshot.keys()]) {
+				if (presence_id.startsWith(prefix)) snapshot.delete(presence_id);
 			}
+			server.broadcast({
+				event: 'presence:remove',
+				presence_id: prefix,
+				ws_session_id: session.ws_session_id,
+			} satisfies PresenceRemoveMessage as unknown as WebsocketMessage);
 			await options.onDisconnect?.(session, server);
 		},
+	};
+}
+
+/** A presence id as relayed: prefixed with the connection that sent it. */
+function scopedId(session: { ws_session_id: string }, presence_id: unknown): string {
+	return `${session.ws_session_id}:${typeof presence_id === 'string' ? presence_id : ''}`;
+}
+
+/**
+ * The sender's `user`, with what the session vouches for written over it. The
+ * id is always the session's; a name or avatar only when the session has one,
+ * since session metadata often carries no avatar at all.
+ */
+function pinUser(
+	user: PresenceUser,
+	session: { meta?: Record<string, unknown> },
+): PresenceUser {
+	const meta = session.meta;
+	const id = meta?.user_id;
+	if (typeof id !== 'string' || !id) return user;
+	const name = meta?.user_name;
+	const image = meta?.user_image;
+	return {
+		...user,
+		id,
+		...(typeof name === 'string' && name ? { name } : {}),
+		...(typeof image === 'string' && image ? { image } : {}),
 	};
 }

@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest';
+import {
+	EditorState,
+	Plugin,
+	type PluginView,
+	type Transaction,
+} from 'prosemirror-state';
 import { ReplaceStep } from 'prosemirror-transform';
+import type { EditorView } from 'prosemirror-view';
 import { LoroDoc } from '../loro.client.js';
 import {
 	LoroPmMapping,
+	canRedo,
+	canUndo,
 	crdtBindingFromDoc,
+	loroPlugins,
+	loroUndoKey,
 	pmDocFromLoro,
 	redo,
 	restorePmDoc,
@@ -363,7 +374,109 @@ describe('undo', () => {
 		const a = createPeer();
 		expect(undo(a.host.state, () => {})).toBe(false);
 	});
+
+	it('keeps the undo stack alive when the plugin list is reconfigured', async () => {
+		const view = new PluginViewHost(
+			EditorState.create({
+				schema: S,
+				plugins: loroPlugins({
+					crdt: crdtBindingFromDoc(new LoroDoc()),
+					merge_interval_ms: 0,
+				}),
+			}),
+		);
+		view.dispatch(view.state.tr.insertText('alpha', 1));
+		expect(canUndo(view.state)).toBe(true);
+
+		// An editor adding a plugin keeps the undo plugin instance, so its state
+		// field (and the manager in it) carries over, while every plugin view is
+		// destroyed and rebuilt around it.
+		view.updateState(
+			view.state.reconfigure({ plugins: [...view.state.plugins, new Plugin({})] }),
+		);
+		await settle();
+
+		expect(canUndo(view.state)).toBe(true);
+		expect(undo(view.state, (tr) => view.dispatch(tr))).toBe(true);
+		expect(view.state.doc.textContent).toBe('');
+		expect(canRedo(view.state)).toBe(true);
+
+		// Destroying the view for real still releases the manager.
+		const manager = loroUndoKey.getState(view.state)?.manager;
+		view.destroy();
+		await settle();
+		expect(() => manager?.canUndo()).toThrow();
+	});
+
+	it('releases the old manager when the state is replaced with a new one', async () => {
+		const doc = new LoroDoc();
+		const create = () =>
+			EditorState.create({
+				schema: S,
+				plugins: loroPlugins({ crdt: crdtBindingFromDoc(doc), merge_interval_ms: 0 }),
+			});
+		const view = new PluginViewHost(create());
+		const old_manager = loroUndoKey.getState(view.state)?.manager;
+
+		view.updateState(create());
+		await settle();
+
+		expect(() => old_manager?.canUndo()).toThrow();
+		expect(canUndo(view.state)).toBe(false);
+		view.destroy();
+		await settle();
+	});
 });
+
+/**
+ * What `EditorView` does with plugin views, minus the DOM: when the plugin list
+ * changes it destroys every plugin view and then builds the new set, with
+ * `state` already pointing at the new state while the old views are destroyed.
+ */
+class PluginViewHost {
+	state: EditorState;
+	isDestroyed = false;
+	#views: PluginView[] = [];
+
+	constructor(state: EditorState) {
+		this.state = state;
+		this.#build();
+	}
+
+	dispatch(tr: Transaction): void {
+		this.updateState(this.state.apply(tr));
+	}
+
+	updateState(state: EditorState): void {
+		const prev = this.state;
+		this.state = state;
+		if (prev.plugins !== state.plugins) {
+			this.#destroyViews();
+			this.#build();
+		}
+	}
+
+	destroy(): void {
+		this.#destroyViews();
+		this.isDestroyed = true;
+	}
+
+	#build(): void {
+		for (const plugin of this.state.plugins) {
+			const view = plugin.spec.view?.(this as unknown as EditorView);
+			if (view) this.#views.push(view);
+		}
+	}
+
+	#destroyViews(): void {
+		for (const view of this.#views.splice(0)) view.destroy?.();
+	}
+}
+
+/** Let queued microtasks run. */
+function settle() {
+	return new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 describe('restore', () => {
 	it('makes the document equal an old version by writing forward', () => {
@@ -411,7 +524,9 @@ describe('attributes', () => {
 
 	/** `setNodeMarkup` on the callout, the way a node view's field does it. */
 	function setAttrs(peer: ReturnType<typeof createPeer>, patch: Record<string, unknown>) {
-		peer.edit((tr) => tr.setNodeMarkup(0, undefined, { ...tr.doc.child(0).attrs, ...patch }));
+		peer.edit((tr) =>
+			tr.setNodeMarkup(0, undefined, { ...tr.doc.child(0).attrs, ...patch }),
+		);
 	}
 
 	it('an attr-only edit is one operation, and reaches the other peer', () => {

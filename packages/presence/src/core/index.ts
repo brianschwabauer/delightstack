@@ -4,6 +4,8 @@ export {
 	mergeUpdate,
 	applySnapshot,
 	removePeer,
+	removeSession,
+	isOwnPresenceId,
 	pruneStale,
 	moreActive,
 	dedupeUsers,

@@ -26,6 +26,7 @@ export {
 	DEFAULT_SEND_DEBOUNCE_MS,
 	DEFAULT_SNAPSHOT_EVERY,
 	type CrdtClientConfig,
+	type CrdtClientError,
 	type CrdtHandle,
 	type CrdtResetInfo,
 	type CrdtSyncState,

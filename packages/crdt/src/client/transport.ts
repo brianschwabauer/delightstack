@@ -70,8 +70,16 @@ export type CrdtInboundMessage =
 			frontier?: string;
 			duplicate?: boolean;
 	  }
-	/** The server refused something. Puts the client into `error`. */
-	| { type: 'error'; node_id?: string; code: string; message: string };
+	/**
+	 * The server refused something. Puts the client into `error` until a
+	 * document next reaches a healthy synced state.
+	 *
+	 * `op_id` marks a permanent refusal of that one `update` (a 4xx, such as
+	 * `update_too_large`): the client drops it from its outbox instead of
+	 * resending it on every reconnect. Leave it off for a failure worth
+	 * retrying.
+	 */
+	| { type: 'error'; node_id?: string; op_id?: string; code: string; message: string };
 
 /**
  * What {@link CrdtClient} needs from a connection.

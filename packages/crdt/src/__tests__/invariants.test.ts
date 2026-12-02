@@ -22,6 +22,7 @@ vi.mock('cloudflare:workers', () => ({
 }));
 
 import { LoroDoc } from '../loro.server.js';
+import { CrdtDocumentServer, MAX_INLINE_BLOB_BYTES } from '../server/document.server.js';
 import { applyRandomEdit, makeRandom, projectMarkdown } from './peer.js';
 import { Client, createServer, MemoryBucket, type Fixture } from './server_fixture.js';
 
@@ -258,6 +259,98 @@ describe('invariant 5 — a duplicate op_id is a no-op', () => {
 		client.peer.appendBlock('once');
 		const blob = client.peer.capture() as Uint8Array;
 		expect(() => server.applyUpdate('', 'user:a', blob)).toThrowError(/op_id/);
+		close();
+	});
+});
+
+describe('the live document never holds an op the log does not', () => {
+	/** Text that does not compress, so the blob is as large as the string. */
+	function noise(length: number, seed = 7): string {
+		const random = makeRandom(seed);
+		let out = '';
+		for (let index = 0; index < length; index++) {
+			out += String.fromCharCode(0x4e00 + random.int(20_000));
+		}
+		return out;
+	}
+
+	it('refuses an update too large for a row before importing it', () => {
+		const { server, close } = createServer();
+		const author = new LoroDoc();
+		author.getText('content').insert(0, noise(700_000));
+		author.commit();
+		const blob = author.export({ mode: 'update' });
+		expect(blob.byteLength).toBeGreaterThan(MAX_INLINE_BLOB_BYTES);
+		const before = server.frontier;
+
+		let caught: unknown;
+		try {
+			server.applyUpdate('op-big', 'user:a', blob);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toMatchObject({ status: 413, code: 'update_too_large' });
+		expect(String((caught as { detail?: string }).detail)).toContain('op-big');
+		expect(server.frontier).toBe(before);
+		expect(server.listUpdates()).toHaveLength(0);
+		close();
+	});
+
+	it('rebuilds the document from storage when the log write fails', () => {
+		const { server, state, close } = createServer();
+		const client = new Client('a', '101');
+		client.peer.appendBlock('kept');
+		client.push(server);
+		const stored_frontier = server.frontier;
+
+		client.peer.appendBlock('lost');
+		const blob = client.peer.capture() as Uint8Array;
+		const storage = state.ctx.storage as unknown as {
+			sql: { exec: (query: string, ...bindings: unknown[]) => unknown };
+		};
+		const exec = storage.sql.exec;
+		storage.sql.exec = (query, ...bindings) => {
+			if (query.includes('INSERT INTO crdt_update')) throw new Error('SQLITE_TOOBIG');
+			return exec(query, ...bindings);
+		};
+		expect(() => server.applyUpdate('op-lost', 'user:a', blob)).toThrowError(
+			expect.objectContaining({ code: 'update_not_persisted' }),
+		);
+		storage.sql.exec = exec;
+
+		// Memory went back to what the log holds, which is what a restart sees.
+		expect(server.frontier).toBe(stored_frontier);
+		const restarted = new CrdtDocumentServer(state.ctx, {}, {});
+		expect(restarted.frontier).toBe(stored_frontier);
+
+		// And the same update is accepted once storage works again.
+		expect(server.applyUpdate('op-lost', 'user:a', blob).applied).toBe(true);
+		expect(server.frontier).not.toBe(stored_frontier);
+		close();
+	});
+
+	it('skips compaction when the boundary snapshot is too large for a row', async () => {
+		const { server, close } = createServer({ compact_threshold_bytes: 0 });
+		const author = new LoroDoc();
+		for (let index = 0; index < 4; index++) {
+			const from = author.oplogVersion();
+			author.getText('content').insert(0, noise(180_000, index));
+			author.commit();
+			server.applyUpdate(
+				`op-${index}`,
+				'user:a',
+				author.export({ mode: 'update', from }),
+			);
+		}
+		const updates_before = server.listUpdates().length;
+		const stats_before = server.storageStats();
+
+		const result = await server.compact({ force: true });
+
+		expect(result).toMatchObject({ skipped: true, skipped_reason: 'snapshot_too_large' });
+		expect(server.listUpdates()).toHaveLength(updates_before);
+		expect(server.listSnapshots()).toHaveLength(0);
+		expect(server.storageStats()).toEqual(stats_before);
 		close();
 	});
 });

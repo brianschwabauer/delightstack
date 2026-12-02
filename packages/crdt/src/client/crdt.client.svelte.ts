@@ -81,6 +81,19 @@ export const DEFAULT_SNAPSHOT_EVERY = 50;
 /** The unified sync indicator described in `03-sync-and-offline.md`. */
 export type CrdtSyncState = 'synced' | 'syncing' | 'offline' | 'error';
 
+/** Why {@link CrdtClient.sync_state} is `error`. */
+export interface CrdtClientError {
+	/**
+	 * The server's code for a refusal; `reset_required` for a reset;
+	 * `storage_write_failed` when local storage stopped saving a document.
+	 */
+	code: string;
+	message: string;
+	node_id?: string;
+	/** The update the server refused. It has been dropped from the outbox. */
+	op_id?: string;
+}
+
 /** What the caller must be told when a device is too far behind to merge. */
 export interface CrdtResetInfo {
 	node_id: string;
@@ -188,6 +201,8 @@ class Handle implements CrdtHandle {
 	#ready_promise: Promise<void>;
 	#ready_resolve!: () => void;
 	#closed = false;
+	#storage_error: DelightError | null = null;
+	#unsubscribe_storage: (() => void) | null = null;
 
 	constructor(client: CrdtClient, node_id: string, store: CrdtDocStore) {
 		this.#client = client;
@@ -230,6 +245,15 @@ class Handle implements CrdtHandle {
 	 * operations needs no gate at all.
 	 */
 	async hydrate(timeout_ms: number): Promise<void> {
+		this.#unsubscribe_storage =
+			this.#store.onWriteError?.((error) => {
+				this.#storage_error = error;
+				this.#client.reportError({
+					code: error.code ?? 'storage_write_failed',
+					message: error.message,
+					node_id: this.node_id,
+				});
+			}) ?? null;
 		const loaded = await this.#store.load();
 		if (loaded.snapshot) this.doc.import(loaded.snapshot);
 		for (const record of loaded.pending) {
@@ -354,6 +378,7 @@ class Handle implements CrdtHandle {
 		// Anything the server has not acked goes back out now. Ops that were
 		// already sent keep their `op_id` so the server's dedupe still applies.
 		this.resend();
+		this.#noteIfHealthy();
 	}
 
 	applyRemote(blob: Uint8Array): void {
@@ -372,6 +397,39 @@ class Handle implements CrdtHandle {
 		const [entry] = this.#outbox.splice(index, 1);
 		for (const record_op_id of entry.record_op_ids) this.#store.appendAck(record_op_id);
 		this.#syncCounters();
+		this.#noteIfHealthy();
+	}
+
+	/**
+	 * The server refused `op_id` for good. Drop it from the outbox, and
+	 * tombstone its log records like an ack, so neither a reconnect nor a
+	 * reload sends it again. Its operations stay in the local document.
+	 */
+	rejectOp(op_id: string): boolean {
+		const index = this.#outbox.findIndex((entry) => entry.op_id === op_id);
+		if (index === -1) return false;
+		const [entry] = this.#outbox.splice(index, 1);
+		for (const record_op_id of entry.record_op_ids) this.#store.appendAck(record_op_id);
+		this.#syncCounters();
+		return true;
+	}
+
+	/** Something about this document keeps the client in `error` until it is purged or reopened. */
+	get blocking_error(): boolean {
+		return this.#reset_required || this.#storage_error !== null;
+	}
+
+	#noteIfHealthy(): void {
+		if (this.#handshaked && this.#outbox.length === 0 && !this.blocking_error) {
+			this.#client.clearResolvedError();
+		}
+	}
+
+	/** Close the store without a final snapshot — the purge path. */
+	async releaseStore(): Promise<void> {
+		this.#unsubscribe_storage?.();
+		this.#unsubscribe_storage = null;
+		await this.#store.close();
 	}
 
 	/** Resend everything unacked, in order. Called on every reconnect. */
@@ -404,7 +462,8 @@ class Handle implements CrdtHandle {
 			clearTimeout(this.#send_timer);
 			this.#send_timer = null;
 		}
-		if (!this.#client.transport.connected || this.#reset_required || !this.#handshaked) return;
+		if (!this.#client.transport.connected || this.#reset_required || !this.#handshaked)
+			return;
 		const first_unsent = this.#outbox.findIndex((entry) => !entry.sent);
 		if (first_unsent === -1) return;
 		const unsent = this.#outbox.slice(first_unsent);
@@ -480,6 +539,8 @@ class Handle implements CrdtHandle {
 		if (this.#bootstrap_timer) clearTimeout(this.#bootstrap_timer);
 		this.persistSnapshot();
 		await this.#store.flush();
+		this.#unsubscribe_storage?.();
+		this.#unsubscribe_storage = null;
 		await this.#store.close();
 	}
 
@@ -544,9 +605,9 @@ export class CrdtClient {
 
 	#connected = $state(false);
 	#pending_count = $state(0);
-	#has_error = $state(false);
+	#last_error = $state<CrdtClientError | null>(null);
 	#sync_state = $derived<CrdtSyncState>(
-		this.#has_error
+		this.#last_error
 			? 'error'
 			: !this.#connected
 				? 'offline'
@@ -574,7 +635,8 @@ export class CrdtClient {
 			this.transport.onConnectionChange((connected) => {
 				this.#connected = connected;
 				if (!connected) {
-					for (const resident of this.#residents.values()) resident.handle.markDisconnected();
+					for (const resident of this.#residents.values())
+						resident.handle.markDisconnected();
 					return;
 				}
 				// Re-subscribing is the whole of the catch-up protocol: the server
@@ -588,6 +650,15 @@ export class CrdtClient {
 	/** Reactive. The unified indicator from `03-sync-and-offline.md`. */
 	get sync_state(): CrdtSyncState {
 		return this.#sync_state;
+	}
+
+	/**
+	 * Reactive. Why {@link sync_state} is `error`, or `null`. A server refusal
+	 * clears the next time a document is synced with nothing pending; a reset
+	 * or a storage failure stays until that document is purged or reopened.
+	 */
+	get last_error(): CrdtClientError | null {
+		return this.#last_error;
 	}
 
 	/** Reactive. Local commits across all open documents that are unacked. */
@@ -677,10 +748,11 @@ export class CrdtClient {
 		if (resident) {
 			if (resident.evict_timer) clearTimeout(resident.evict_timer);
 			this.#residents.delete(node_id);
-			await resident.handle.store.close();
+			await resident.handle.releaseStore();
 		}
 		await this.storage.remove(node_id);
 		this.recount();
+		this.clearResolvedError();
 	}
 
 	/** Every currently resident document. */
@@ -752,8 +824,28 @@ export class CrdtClient {
 	}
 
 	reportReset(info: CrdtResetInfo): void {
-		this.#has_error = true;
+		this.reportError({
+			code: 'reset_required',
+			message: 'This device is too far behind to sync this document.',
+			node_id: info.node_id,
+		});
 		this.#on_reset?.(info);
+	}
+
+	reportError(error: CrdtClientError): void {
+		this.#last_error = error;
+	}
+
+	/**
+	 * Leave `error` unless a resident document still holds it there (a reset
+	 * waiting for a purge, or local storage that stopped saving).
+	 */
+	clearResolvedError(): void {
+		if (!this.#last_error) return;
+		for (const resident of this.#residents.values()) {
+			if (resident.handle.blocking_error) return;
+		}
+		this.#last_error = null;
 	}
 
 	async #openFresh(node_id: string): Promise<CrdtHandle> {
@@ -762,6 +854,7 @@ export class CrdtClient {
 		this.#residents.set(node_id, { handle, refs: 1, evict_timer: null });
 		await handle.hydrate(this.#bootstrap_timeout_ms);
 		this.recount();
+		this.clearResolvedError();
 		handle.requestSync();
 		void this.enforceQuota();
 		return handle;
@@ -769,7 +862,22 @@ export class CrdtClient {
 
 	#receive(message: CrdtInboundMessage): void {
 		if (message.type === 'error') {
-			this.#has_error = true;
+			// An `op_id` is a permanent refusal of that update. Without dropping
+			// it, every reconnect would resend it and be refused again, forever.
+			if (message.op_id) {
+				const candidates = message.node_id
+					? [this.#residents.get(message.node_id)]
+					: [...this.#residents.values()];
+				for (const candidate of candidates) {
+					if (candidate?.handle.rejectOp(message.op_id)) break;
+				}
+			}
+			this.reportError({
+				code: message.code,
+				message: message.message,
+				...(message.node_id ? { node_id: message.node_id } : {}),
+				...(message.op_id ? { op_id: message.op_id } : {}),
+			});
 			return;
 		}
 		const resident = this.#residents.get(message.node_id);
