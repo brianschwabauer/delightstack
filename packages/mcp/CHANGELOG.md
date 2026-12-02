@@ -1,5 +1,12 @@
 # @delightstack/mcp
 
+## 0.2.6
+
+### Patch Changes
+
+- Updated dependencies [6bfd061]
+  - @delightstack/utilities@1.4.1
+
 ## 0.2.5
 
 ### Patch Changes

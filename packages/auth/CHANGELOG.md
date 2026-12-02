@@ -1,5 +1,12 @@
 # @delightstack/auth
 
+## 1.7.3
+
+### Patch Changes
+
+- Updated dependencies [6bfd061]
+  - @delightstack/utilities@1.4.1
+
 ## 1.7.2
 
 ### Patch Changes

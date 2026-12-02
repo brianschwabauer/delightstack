@@ -1,5 +1,14 @@
 # @delightstack/editor
 
+## 2.2.1
+
+### Patch Changes
+
+- Updated dependencies [6bfd061]
+- Updated dependencies [6bfd061]
+  - @delightstack/components@2.5.1
+  - @delightstack/utilities@1.4.1
+
 ## 2.2.0
 
 ### Minor Changes

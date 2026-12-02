@@ -1,5 +1,13 @@
 # @delightstack/components
 
+## 2.5.1
+
+### Patch Changes
+
+- 6bfd061: Popover, Modal, CommandPalette, BottomSheet and Gallery load the focus-trap code while the page is idle after they mount instead of at startup, so the first open still traps focus straight away.
+- Updated dependencies [6bfd061]
+  - @delightstack/utilities@1.4.1
+
 ## 2.5.0
 
 ### Minor Changes

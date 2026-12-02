@@ -1,5 +1,11 @@
 # @delightstack/utilities
 
+## 1.4.1
+
+### Patch Changes
+
+- 6bfd061: focusTrap: the focus-trap code now loads on first use, so it is out of apps' startup bundles. New `preloadFocusTrap()` warms it ahead of time, and `oninit` fires once the trap is created, which on a cold first attach is after the load.
+
 ## 1.4.0
 
 ### Minor Changes
