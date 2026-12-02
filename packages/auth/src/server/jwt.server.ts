@@ -46,11 +46,7 @@ export async function generateJwt<Type = SessionToken['typ']>(
 	const key = await getSecretKey(secret);
 
 	// Encode the header & payload in JWT format to create the JWT signature
-	const encoded = [header, payload]
-		.map((val) => JSON.stringify(val))
-		.map((val) => btoa(val))
-		.map((val) => val.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+/g, ''))
-		.join('.');
+	const encoded = [header, payload].map((val) => base64urlEncodeJson(val)).join('.');
 
 	// Converted the header/payload into a buffer
 	const binstr = encodeURIComponent(encoded).replace(/%([0-9A-F]{2})/g, (match, p1) => {
@@ -89,8 +85,8 @@ export async function decodeJwt<Type = SessionToken['typ']>(
 		signature: string;
 	try {
 		parts = jwt.split('.');
-		header = JSON.parse(atob(parts[0].replace(/_/g, '/').replace(/-/g, '+')));
-		payload = JSON.parse(atob(parts[1].replace(/_/g, '/').replace(/-/g, '+')));
+		header = base64urlDecodeJson(parts[0]);
+		payload = base64urlDecodeJson(parts[1]);
 		signature = atob(parts[2].replace(/_/g, '/').replace(/-/g, '+'));
 	} catch {
 		throw new DelightError({ message: 'Invalid auth token format', status: 400 });
@@ -174,8 +170,8 @@ export function extractJwtRefreshToken(jwt: string) {
 	let jti: string | undefined;
 	try {
 		const parts = jwt.split('.');
-		const payload = JSON.parse(atob(parts[1].replace(/_/g, '/').replace(/-/g, '+')));
-		jti = payload?.jti;
+		const payload = base64urlDecodeJson(parts[1]);
+		jti = payload?.jti as string | undefined;
 	} catch {
 		throw new DelightError({ message: 'Invalid auth token format', status: 400 });
 	}
@@ -204,4 +200,31 @@ export async function getSecretKey(secret: string) {
 	} catch {
 		throw new DelightError({ message: 'Error importing private key', status: 500 });
 	}
+}
+
+/**
+ * JSON → UTF-8 → base64url. `btoa` alone only takes Latin-1, so a name like
+ * "Łucja" or an emoji in the claims would throw.
+ */
+function base64urlEncodeJson(value: unknown) {
+	const bytes = new TextEncoder().encode(JSON.stringify(value));
+	let binary = '';
+	for (const byte of bytes) binary += String.fromCharCode(byte);
+	return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+/g, '');
+}
+
+/**
+ * base64url → bytes → JSON. Decodes as UTF-8, falling back to Latin-1 for
+ * tokens minted before claims were UTF-8 encoded (those used raw `btoa`).
+ */
+function base64urlDecodeJson(segment: string): Record<string, unknown> {
+	const binary = atob(segment.replace(/_/g, '/').replace(/-/g, '+'));
+	const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+	let text: string;
+	try {
+		text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+	} catch {
+		text = binary;
+	}
+	return JSON.parse(text) as Record<string, unknown>;
 }

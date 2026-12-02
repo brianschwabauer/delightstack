@@ -153,6 +153,26 @@ describe('decodeJwt', () => {
 		expect(decoded.email).toBe('test@example.com');
 	});
 
+	it('round-trips names outside Latin-1 (accents, CJK, emoji)', async () => {
+		const now = Math.floor(Date.now() / 1000);
+		const name = 'Łucja Nguyễn 王芳 🌳';
+		const { jwt } = await generateJwt(SECRET, {
+			typ: 'auth',
+			iss: 'test',
+			uid: 'user_1',
+			sub: 'ua_1',
+			name,
+			email: 'test@example.com',
+			verified: true,
+			org: {},
+			iat: now,
+			exp: now + 3600,
+		});
+		const decoded = await decodeJwt<'auth'>(SECRET, jwt);
+		expect(decoded.name).toBe(name);
+		expect(extractJwtRefreshToken(jwt)).toBe(decoded.jti);
+	});
+
 	it('throws on empty jwt', async () => {
 		await expect(decodeJwt(SECRET, '')).rejects.toThrow('JWT not provided');
 	});
