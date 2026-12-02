@@ -23,12 +23,15 @@ function createMockBucket(objects: Record<string, any> = {}) {
 		get: vi.fn(
 			async (
 				key: string,
-				options?: { onlyIf?: { get(name: string): string | null } },
+				options?: { onlyIf?: { etagDoesNotMatch?: string } },
 			) => {
 				const object = objects[key];
 				if (!object) return null;
-				const if_none_match = options?.onlyIf?.get('If-None-Match');
-				if (if_none_match && if_none_match === object.httpEtag) {
+				const etag_does_not_match = options?.onlyIf?.etagDoesNotMatch;
+				if (
+					etag_does_not_match !== undefined &&
+					`"${etag_does_not_match}"` === object.httpEtag
+				) {
 					const { body: _body, ...without_body } = object;
 					return without_body;
 				}
@@ -203,7 +206,7 @@ describe('createImageHandle', () => {
 
 			await handle({ event, resolve });
 
-			expect(bucket.get).toHaveBeenCalledWith('images/abc/default', expect.anything());
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/default');
 		});
 
 		it('uses custom default variant', async () => {
@@ -215,7 +218,7 @@ describe('createImageHandle', () => {
 
 			await handle({ event, resolve });
 
-			expect(bucket.get).toHaveBeenCalledWith('images/abc/large', expect.anything());
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/large');
 		});
 	});
 
@@ -286,9 +289,70 @@ describe('createImageHandle', () => {
 			// One conditional R2 read, not a HEAD followed by a GET
 			expect(bucket.get).toHaveBeenCalledTimes(1);
 			expect(bucket.get).toHaveBeenCalledWith('images/abc/default', {
-				onlyIf: event.request.headers,
+				onlyIf: { etagDoesNotMatch: 'abc123' },
 			});
 			expect(bucket.head).not.toHaveBeenCalled();
+		});
+
+		it('passes R2 a plain conditional, never the request Headers', async () => {
+			// A Headers instance cannot cross the platform proxy that serves R2
+			// in `vite dev` and prerendering ("Cannot stringify arbitrary non-POJOs").
+			bucket = createMockBucket({ 'images/abc/default': createMockR2Object() });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, {
+				'if-none-match': 'W/"abc123"',
+				'if-modified-since': 'Wed, 21 Oct 2015 07:28:00 GMT',
+			});
+
+			await handle({ event, resolve });
+
+			const only_if = bucket.get.mock.calls[0][1].onlyIf;
+			expect(Object.getPrototypeOf(only_if)).toBe(Object.prototype);
+			// If-None-Match wins over If-Modified-Since
+			expect(only_if).toEqual({ etagDoesNotMatch: 'abc123' });
+		});
+
+		it('reads without a condition when the request has none', async () => {
+			bucket = createMockBucket({ 'images/abc/default': createMockR2Object() });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, {});
+
+			const res = await handle({ event, resolve });
+
+			expect(res.status).toBe(200);
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/default');
+		});
+
+		it('turns date preconditions into whole-second upload bounds', async () => {
+			bucket = createMockBucket({ 'images/abc/default': createMockR2Object() });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, {
+				'if-modified-since': 'Wed, 21 Oct 2015 07:28:00 GMT',
+				'if-unmodified-since': 'Thu, 22 Oct 2015 07:28:00 GMT',
+			});
+
+			await handle({ event, resolve });
+
+			expect(bucket.get.mock.calls[0][1].onlyIf).toEqual({
+				uploadedAfter: new Date('2015-10-21T07:28:00Z'),
+				uploadedBefore: new Date('2015-10-22T07:28:00Z'),
+				secondsGranularity: true,
+			});
+		});
+
+		it('skips an etag list or a wildcard instead of guessing', async () => {
+			bucket = createMockBucket({ 'images/abc/default': createMockR2Object() });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, { 'if-none-match': '"a", "b"', 'if-match': '*' });
+
+			const res = await handle({ event, resolve });
+
+			expect(res.status).toBe(200);
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/default');
 		});
 
 		it('returns 412 when an If-Match precondition fails', async () => {
@@ -380,7 +444,7 @@ describe('createImageHandle', () => {
 
 			await handle({ event, resolve });
 
-			expect(bucket.get).toHaveBeenCalledWith('images/abc/thumb', expect.anything());
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/thumb');
 		});
 
 		it('never reads the raw-upload prefix', async () => {
@@ -407,10 +471,7 @@ describe('createImageHandle', () => {
 
 			await handle({ event, resolve });
 
-			expect(bucket.get).toHaveBeenCalledWith(
-				'media/photos/abc/thumb',
-				expect.anything(),
-			);
+			expect(bucket.get).toHaveBeenCalledWith('media/photos/abc/thumb');
 		});
 	});
 

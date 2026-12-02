@@ -43,6 +43,53 @@ function contentDisposition(type: 'inline' | 'attachment', file_name: string): s
 }
 
 /**
+ * The one entity tag in an `If-Match` / `If-None-Match` value, unquoted (R2
+ * compares against the bare etag). A list or `*` gives `undefined`: R2 takes
+ * a single etag, and skipping the condition only costs a full response.
+ */
+function singleEtag(value: string | null): string | undefined {
+	if (!value) return undefined;
+	const match = /^\s*(?:W\/)?"([^"]*)"\s*$/.exec(value);
+	return match ? match[1] : undefined;
+}
+
+/** An HTTP date header as a `Date`, or `undefined` when absent or invalid. */
+function httpDate(value: string | null): Date | undefined {
+	if (!value) return undefined;
+	const time = Date.parse(value);
+	return Number.isNaN(time) ? undefined : new Date(time);
+}
+
+/**
+ * The request's conditional headers as an `R2Conditional`. When both are
+ * sent, the etag header wins over its date counterpart (RFC 9110 §13.2.2).
+ * `undefined` when there is nothing to evaluate.
+ */
+function conditionalFrom(headers: {
+	get(name: string): string | null;
+}): R2Conditional | undefined {
+	const condition: R2Conditional = {};
+	const if_match = headers.get('If-Match');
+	const if_none_match = headers.get('If-None-Match');
+	const etag_matches = singleEtag(if_match);
+	const etag_does_not_match = singleEtag(if_none_match);
+	if (etag_matches !== undefined) condition.etagMatches = etag_matches;
+	if (etag_does_not_match !== undefined) condition.etagDoesNotMatch = etag_does_not_match;
+	const uploaded_before = if_match
+		? undefined
+		: httpDate(headers.get('If-Unmodified-Since'));
+	const uploaded_after = if_none_match
+		? undefined
+		: httpDate(headers.get('If-Modified-Since'));
+	if (uploaded_before) condition.uploadedBefore = uploaded_before;
+	if (uploaded_after) condition.uploadedAfter = uploaded_after;
+	if (Object.keys(condition).length === 0) return undefined;
+	// HTTP dates carry whole seconds; R2 stores milliseconds.
+	if (uploaded_before || uploaded_after) condition.secondsGranularity = true;
+	return condition;
+}
+
+/**
  * Create a SvelteKit Handle function for serving images from R2.
  *
  * Intercepts requests to the CDN prefix path, reads R2 objects,
@@ -112,8 +159,11 @@ export function createImageHandle(options: CreateImageHandleOptions) {
 
 		// One conditional read: R2 evaluates If-None-Match / If-Modified-Since
 		// (and If-Match / If-Unmodified-Since) and returns the object without
-		// a body when the precondition fails.
-		let object = await bucket.get(key, { onlyIf: event.request.headers });
+		// a body when the precondition fails. The condition is a plain object,
+		// not the request's Headers: a Headers instance cannot cross the
+		// platform proxy that serves R2 in `vite dev` and prerendering.
+		const only_if = conditionalFrom(event.request.headers);
+		let object = await (only_if ? bucket.get(key, { onlyIf: only_if }) : bucket.get(key));
 
 		if (!object) {
 			return notFound();

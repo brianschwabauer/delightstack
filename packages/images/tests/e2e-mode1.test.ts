@@ -33,11 +33,11 @@ function createMockBucket() {
 			});
 			return { key, size: sizeOf(data) };
 		},
-		async get(key: string, options?: { onlyIf?: { get(name: string): string | null } }) {
+		async get(key: string, options?: { onlyIf?: { etagDoesNotMatch?: string } }) {
 			const obj = store.get(key);
 			if (!obj) return null;
-			const if_none_match = options?.onlyIf?.get('If-None-Match');
-			if (if_none_match && if_none_match === `"${key}-etag"`) {
+			// R2 compares the bare etag; the response carries it quoted
+			if (options?.onlyIf?.etagDoesNotMatch === `${key}-etag`) {
 				return {
 					httpEtag: `"${key}-etag"`,
 					httpMetadata: obj.httpMetadata ?? {},
