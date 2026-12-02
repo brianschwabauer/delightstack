@@ -1,5 +1,5 @@
 /**
- * The selection model behind multi-select in `Tree`, `List` and `Table`.
+ * The selection model behind multi-select in `Tree` and `Corkboard`.
  *
  * Every list-shaped component wants the same four gestures — click to replace,
  * `mod`-click to toggle, `shift`-click for a range, `shift+↑/↓` to extend — and
@@ -7,13 +7,13 @@
  * measured from "the last id in the array"; it is measured from the item the
  * user last committed to, which stays put while shift-clicks re-range around
  * it. Getting that right is the whole reason this is a shared model rather than
- * ten lines copied into three components.
+ * ten lines copied into each component.
  *
  * It is deliberately **pure**: no runes, no DOM, no component. A caller passes
  * the state it holds, the ids currently on screen in the order they are on
  * screen, and the gesture; it gets a new state back. That makes the rules
  * testable without mounting anything, and it is what lets `Tree` keep its
- * selection in a `$bindable` array while `Table` keeps its own somewhere else.
+ * selection in a `$bindable` array while `Corkboard` keeps its own somewhere else.
  *
  * ```ts
  * let state = $state(EMPTY_SELECTION);

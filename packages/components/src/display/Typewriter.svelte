@@ -259,9 +259,11 @@
 	class:cursor-blink={cursor_blink && !is_typing && cursor !== false}
 	class:has-cursor={cursor !== false}
 	class:is-typing={is_typing}
-	{id}
-	aria-label={full_label}>
-	<span aria-hidden="true">{displayed}</span>
+	{id}>
+	<!-- The full text, read once; the letters being typed are hidden from
+	     assistive tech so it doesn't hear every keystroke -->
+	<span class="visually-hidden">{full_label}</span>
+	<span class="text" aria-hidden="true">{displayed}</span>
 </span>
 
 <style>
@@ -269,12 +271,12 @@
 		display: inline;
 		position: relative;
 
-		&.has-cursor > span {
+		&.has-cursor > .text {
 			position: relative;
 		}
 
 		/* Line cursor — thin vertical bar */
-		&.cursor-line > span::after {
+		&.cursor-line > .text::after {
 			content: '';
 			display: inline-block;
 			vertical-align: text-bottom;
@@ -285,7 +287,7 @@
 		}
 
 		/* Block cursor — filled rectangle */
-		&.cursor-block > span::after {
+		&.cursor-block > .text::after {
 			content: '';
 			display: inline-block;
 			vertical-align: text-bottom;
@@ -296,7 +298,7 @@
 		}
 
 		/* Underscore cursor — horizontal line at bottom */
-		&.cursor-underscore > span::after {
+		&.cursor-underscore > .text::after {
 			content: '';
 			display: inline-block;
 			vertical-align: baseline;
@@ -307,15 +309,24 @@
 		}
 
 		/* Blink animation — step-end for crisp on/off */
-		&.cursor-blink > span::after {
+		&.cursor-blink > .text::after {
 			animation: typewriter-blink 1s step-end infinite;
 		}
 
 		/* Stop blinking while typing */
-		&.is-typing > span::after {
+		&.is-typing > .text::after {
 			animation: none;
 			opacity: 1;
 		}
+	}
+
+	.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 
 	@keyframes typewriter-blink {
@@ -330,7 +341,7 @@
 
 	/* Reduced motion: no blinking */
 	@media (prefers-reduced-motion: reduce) {
-		.typewriter.cursor-blink > span::after {
+		.typewriter.cursor-blink > .text::after {
 			animation: none;
 			opacity: 1;
 		}

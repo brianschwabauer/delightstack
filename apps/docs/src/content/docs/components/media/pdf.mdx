@@ -26,7 +26,18 @@ PDF requires `pdfjs-dist` as a peer dependency (loaded lazily at runtime):
 pnpm add pdfjs-dist
 ```
 
-The PDF worker is loaded automatically from unpkg at runtime.
+The PDF worker is loaded from unpkg at runtime by default. A Content-Security-Policy
+that only allows your own origin blocks that request, so serve the worker yourself
+and pass its URL as `worker_src`:
+
+```svelte
+<script>
+  import PDF from '@delightstack/components/pdf';
+  import worker_src from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+</script>
+
+<PDF src="/report.pdf" {worker_src} />
+```
 
 ## Basic Usage
 
@@ -154,6 +165,7 @@ ${'  '}onload={(d) => total_pages = d.total_pages} />
 | `single_page` | `boolean` | `false` | Render only the current `page`, disable internal scroll, and fit the page to the container. Designed for embedding inside Gallery/Carousel or any external page navigator. |
 | `skeleton` | `boolean` | `true` | Built-in loading state: shows a skeleton while the document loads (including before `src` is available) and dismisses itself when ready. Set `false` to disable |
 | `text_layer` | `boolean` | `true` | Render the selectable/searchable text layer over each page. Disable it (the Carousel does this automatically) to skip text extraction and per-glyph layout for faster rendering when selection isn't needed. Search still works. |
+| `worker_src` | `string` | unpkg URL | URL of the pdf.js worker script. Set it to a self-hosted copy when a Content-Security-Policy blocks unpkg |
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
 | `element` | `HTMLElement` | `undefined` | Bindable reference to the root element (`$bindable`) |

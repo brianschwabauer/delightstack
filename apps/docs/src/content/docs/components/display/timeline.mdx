@@ -166,7 +166,7 @@ ${'  '}</TimelineItem>
 | `pending` | `boolean` | `false` | Show a pending/loading indicator at the end |
 | `dense` | `boolean` | `false` | Compact event spacing |
 | `comfortable` | `boolean` | `false` | Relaxed event spacing |
-| `animate` | `boolean` | `true` | Play the entrance reveal + active pulse. Set `false` for a fully static timeline. (The reveal is also skipped automatically when content replaces a skeleton.) |
+| `animate` | `boolean` | `true` | Play the entrance reveal and the pending indicator's breathing. Set `false` for a fully static timeline. (The reveal plays only for items mounted on the client, such as an `onloadmore` batch or a timeline on a client-side page. Items in the server HTML and content that replaces a skeleton appear without it, so nothing hides during hydration and items are visible without JavaScript.) |
 | `skeleton` | `boolean` | `false` | Show loading skeleton |
 | `skeleton_count` | `number` | `3` | Number of skeleton items |
 | `id` | `string` | auto | Element ID |
@@ -177,7 +177,7 @@ ${'  '}</TimelineItem>
 
 | Event | Detail | Description |
 |-------|--------|-------------|
-| `onloadmore` | `() => void \| Promise<void>` | Called when scrolling near the end for on-demand loading |
+| `onloadmore` | `() => void \| Promise<void>` | Called when scrolling near the end for on-demand loading. If it throws or rejects, loading stops and an inline error with a Retry button takes its place |
 
 ## TimelineItem Props
 
@@ -213,7 +213,7 @@ interface TimelineContext {
 
 - Timeline renders as an ordered list (`<ol>`) with `role="list"` for semantic structure
 - Dates use `<time>` elements with `datetime` attributes
-- Status is communicated visually through marker styling (a checked node for complete, a glowing/pulsing node for active, a hollow ring for pending)
+- Status is communicated visually through marker styling (a checked node for complete, a node with a still ring for active, a hollow ring for pending)
 - Scroll-reveal animations respect `prefers-reduced-motion` -- items appear without animation when reduced motion is preferred
 - The load-more sentinel and skeleton items use `aria-hidden="true"`
 - Horizontal mode supports native touch/swipe scrolling with CSS snap points

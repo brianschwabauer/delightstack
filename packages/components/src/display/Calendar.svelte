@@ -27,6 +27,7 @@
 <script lang="ts">
 	import { ripple } from '@delightstack/utilities';
 	import { scrollbar } from '../actions/scrollbar.js';
+	import { addMonthsClamped } from './calendar-dates.js';
 	const propId = $props.id();
 
 	let {
@@ -262,6 +263,14 @@
 		const last_row = days.slice(35);
 		const has_current_month = last_row.some((d) => d.is_current_month);
 		return has_current_month ? days : days.slice(0, 35);
+	});
+
+	/** visible_days split into rows of seven, one ARIA row per week */
+	const visible_weeks = $derived.by(() => {
+		const weeks: CalendarDay[][] = [];
+		for (let i = 0; i < visible_days.length; i += 7)
+			weeks.push(visible_days.slice(i, i + 7));
+		return weeks;
 	});
 
 	/* ------------------------------------------------------------------ */
@@ -524,35 +533,11 @@
 				break;
 			case 'PageUp':
 				e.preventDefault();
-				if (e.shiftKey) {
-					next = new Date(
-						current.getFullYear() - 1,
-						current.getMonth(),
-						current.getDate(),
-					);
-				} else {
-					next = new Date(
-						current.getFullYear(),
-						current.getMonth() - 1,
-						current.getDate(),
-					);
-				}
+				next = addMonthsClamped(current, e.shiftKey ? -12 : -1);
 				break;
 			case 'PageDown':
 				e.preventDefault();
-				if (e.shiftKey) {
-					next = new Date(
-						current.getFullYear() + 1,
-						current.getMonth(),
-						current.getDate(),
-					);
-				} else {
-					next = new Date(
-						current.getFullYear(),
-						current.getMonth() + 1,
-						current.getDate(),
-					);
-				}
+				next = addMonthsClamped(current, e.shiftKey ? 12 : 1);
 				break;
 			case 'Home':
 				e.preventDefault();
@@ -667,91 +652,104 @@
 			</button>
 		</div>
 
-		<!-- Weekday headers -->
-		<div class="weekdays" role="row">
-			{#each weekday_headers as header}
-				<div class="weekday" role="columnheader" aria-label={header.long}>
-					{header.short}
-					{#if skeleton}
-						<span class="skeleton-fill skeleton-weekday"></span>
-					{/if}
-				</div>
-			{/each}
-		</div>
-
-		<!-- Day grid -->
+		<!-- The grid owns its header row and one row per week; the wrapper has no
+			 box of its own in the layout (block flow, same as before). -->
 		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 		<!-- svelte-ignore a11y_interactive_supports_focus -->
 		<div
-			class="grid"
+			class="grid-wrap"
 			role="grid"
 			tabindex={skeleton ? -1 : 0}
 			aria-label="Calendar dates"
 			onkeydown={skeleton ? undefined : handleGridKeyDown}
 			onmouseleave={skeleton ? undefined : handleGridMouseLeave}>
-			{#each visible_days as day, i (day.key)}
-				{@const has_dots = day.markers.length > 0 || day.day_events.length > 0}
-				{@const dot_items = [
-					...day.markers
-						.slice(0, 3)
-						.map((m) => m.color || 'var(--color-action, #3b82f6)'),
-					...day.day_events
-						.slice(0, Math.max(0, 3 - day.markers.length))
-						.map((e) => e.color || 'var(--color-action, #3b82f6)'),
-				].slice(0, 3)}
-				{@const marker_labels = day.markers
-					.filter((m) => m.label)
-					.map((m) => m.label)
-					.join(', ')}
-				{@const event_labels = day.day_events.map((e) => e.title).join(', ')}
-				{@const aria_desc_parts = [marker_labels, event_labels]
-					.filter(Boolean)
-					.join('; ')}
-				<button
-					type="button"
-					class="day"
-					class:other-month={!day.is_current_month}
-					class:today={!skeleton && day.is_today}
-					class:selected={!skeleton && day.is_selected}
-					class:range-start={!skeleton && day.is_range_start}
-					class:range-end={!skeleton && day.is_range_end}
-					class:in-range={!skeleton && day.is_in_range}
-					class:range-hover={!skeleton && day.is_range_hover}
-					class:disabled={!skeleton && day.is_disabled}
-					role="gridcell"
-					aria-selected={!skeleton && day.is_selected}
-					aria-disabled={skeleton || day.is_disabled}
-					aria-label={`${day.date.getDate()}${day.is_today ? ', today' : ''}${aria_desc_parts ? `, ${aria_desc_parts}` : ''}`}
-					tabindex={skeleton
-						? -1
-						: focused_date
-							? sameDay(day.date, focused_date)
-								? 0
-								: -1
-							: day.is_today && day.is_current_month
-								? 0
-								: -1}
-					data-date={day.key}
-					disabled={skeleton || day.is_disabled}
-					onclick={skeleton ? undefined : () => selectDate(day.date)}
-					onfocus={skeleton ? undefined : () => handleDayFocus(day.date)}
-					onmouseenter={skeleton ? undefined : () => handleDayHover(day.date)}
-					{@attach ripple({ enabled: !skeleton && !day.is_disabled, zIndex: 1 })}>
-					<!-- Number stays in the DOM (transparent under the disc when
-						 skeleton) so cell metrics are identical across the swap. -->
-					<span class="number">{day.day_number}</span>
-					{#if skeleton}
-						<span class="skeleton-fill skeleton-day" style:--shimmer-delay="{i * 25}ms">
-						</span>
-					{:else if has_dots}
-						<div class="dots">
-							{#each dot_items as color}
-								<span class="dot" style:background={color}></span>
-							{/each}
-						</div>
-					{/if}
-				</button>
-			{/each}
+			<!-- Weekday headers -->
+			<div class="weekdays" role="row">
+				{#each weekday_headers as header}
+					<div class="weekday" role="columnheader" aria-label={header.long}>
+						{header.short}
+						{#if skeleton}
+							<span class="skeleton-fill skeleton-weekday"></span>
+						{/if}
+					</div>
+				{/each}
+			</div>
+
+			<!-- Day grid -->
+			<div class="grid" role="rowgroup">
+				{#each visible_weeks as week, w (week[0].key)}
+					<div class="week" role="row">
+						{#each week as day, d (day.key)}
+							{@const i = w * 7 + d}
+							{@const has_dots = day.markers.length > 0 || day.day_events.length > 0}
+							{@const dot_items = [
+								...day.markers
+									.slice(0, 3)
+									.map((m) => m.color || 'var(--color-action, #3b82f6)'),
+								...day.day_events
+									.slice(0, Math.max(0, 3 - day.markers.length))
+									.map((e) => e.color || 'var(--color-action, #3b82f6)'),
+							].slice(0, 3)}
+							{@const marker_labels = day.markers
+								.filter((m) => m.label)
+								.map((m) => m.label)
+								.join(', ')}
+							{@const event_labels = day.day_events.map((e) => e.title).join(', ')}
+							{@const aria_desc_parts = [marker_labels, event_labels]
+								.filter(Boolean)
+								.join('; ')}
+							<button
+								type="button"
+								class="day"
+								class:other-month={!day.is_current_month}
+								class:today={!skeleton && day.is_today}
+								class:selected={!skeleton && day.is_selected}
+								class:range-start={!skeleton && day.is_range_start}
+								class:range-end={!skeleton && day.is_range_end}
+								class:in-range={!skeleton && day.is_in_range}
+								class:range-hover={!skeleton && day.is_range_hover}
+								class:disabled={!skeleton && day.is_disabled}
+								role="gridcell"
+								aria-selected={!skeleton && day.is_selected}
+								aria-disabled={skeleton || day.is_disabled}
+								aria-label={`${day.date.getDate()}${day.is_today ? ', today' : ''}${aria_desc_parts ? `, ${aria_desc_parts}` : ''}`}
+								tabindex={skeleton
+									? -1
+									: focused_date
+										? sameDay(day.date, focused_date)
+											? 0
+											: -1
+										: day.is_today && day.is_current_month
+											? 0
+											: -1}
+								data-date={day.key}
+								disabled={skeleton}
+								onclick={skeleton ? undefined : () => selectDate(day.date)}
+								onfocus={skeleton ? undefined : () => handleDayFocus(day.date)}
+								onmouseenter={skeleton || day.is_disabled
+									? undefined
+									: () => handleDayHover(day.date)}
+								{@attach ripple({ enabled: !skeleton && !day.is_disabled, zIndex: 1 })}>
+								<!-- Number stays in the DOM (transparent under the disc when
+									 skeleton) so cell metrics are identical across the swap. -->
+								<span class="number">{day.day_number}</span>
+								{#if skeleton}
+									<span
+										class="skeleton-fill skeleton-day"
+										style:--shimmer-delay="{i * 25}ms">
+									</span>
+								{:else if has_dots}
+									<div class="dots">
+										{#each dot_items as color}
+											<span class="dot" style:background={color}></span>
+										{/each}
+									</div>
+								{/if}
+							</button>
+						{/each}
+					</div>
+				{/each}
+			</div>
 		</div>
 	</div>
 
@@ -903,7 +901,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #3b82f6);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
 			outline-offset: -2px;
 		}
 
@@ -966,6 +964,11 @@
 	}
 
 	/* ========== Day Grid ========== */
+	/* Week rows exist for the ARIA tree only; the days stay direct grid items */
+	.week {
+		display: contents;
+	}
+
 	.grid {
 		display: grid;
 		grid-template-columns: repeat(7, minmax(var(--_cell), 1fr));
@@ -1024,7 +1027,7 @@
 		}
 
 		&:focus-visible {
-			box-shadow: inset 0 0 0 2px var(--color-action, #3b82f6);
+			box-shadow: inset 0 0 0 2px var(--focus-ring-color, var(--color-action, #3b82f6));
 			z-index: 1;
 		}
 
@@ -1236,7 +1239,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #3b82f6);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
 			outline-offset: -2px;
 		}
 

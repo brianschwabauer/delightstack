@@ -267,7 +267,7 @@
 		&:focus-visible {
 			box-shadow:
 				0 0 0 2px var(--color-bg, #fff),
-				0 0 0 4px var(--color-accent, currentColor);
+				0 0 0 4px var(--focus-ring-color, var(--color-action, currentColor));
 			border-radius: var(--radius-full, 9999px);
 		}
 	}
@@ -310,7 +310,7 @@
 			&:focus-visible {
 				box-shadow:
 					0 0 0 2px var(--ring-color),
-					0 0 0 4px var(--color-accent, currentColor);
+					0 0 0 4px var(--focus-ring-color, var(--color-action, currentColor));
 			}
 		}
 	}

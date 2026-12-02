@@ -17,6 +17,11 @@ function tokenizePlain(line: string): Token[] {
 	return line ? [{ type: 'plain', content: line }] : [{ type: 'plain', content: '' }];
 }
 
+/**
+ * Splits a line at the earliest match of any pattern. When two patterns match
+ * at the same index the one listed first wins, so keyword patterns must come
+ * before the function-call pattern or `if (` would read as a call.
+ */
 function tokenizeByPatterns(line: string, patterns: [RegExp, string][]): Token[] {
 	const tokens: Token[] = [];
 	let remaining = line;
@@ -67,8 +72,8 @@ function tokenizeJS(line: string): Token[] {
 		[/"(?:[^"\\]|\\.)*"/g, 'string'],
 		[/'(?:[^'\\]|\\.)*'/g, 'string'],
 		[/\b\d+\.?\d*(?:e[+-]?\d+)?\b/gi, 'number'],
-		[/\b[A-Za-z_$][\w$]*(?=\s*\()/g, 'function'],
 		[js_keywords, 'keyword'],
+		[/\b[A-Za-z_$][\w$]*(?=\s*\()/g, 'function'],
 		[/[+\-*/%=!<>&|^~?:]+/g, 'operator'],
 	]);
 }
@@ -81,8 +86,8 @@ function tokenizeTS(line: string): Token[] {
 		[/"(?:[^"\\]|\\.)*"/g, 'string'],
 		[/'(?:[^'\\]|\\.)*'/g, 'string'],
 		[/\b\d+\.?\d*(?:e[+-]?\d+)?\b/gi, 'number'],
-		[/\b[A-Za-z_$][\w$]*(?=\s*\()/g, 'function'],
 		[ts_keywords, 'keyword'],
+		[/\b[A-Za-z_$][\w$]*(?=\s*\()/g, 'function'],
 		[/[+\-*/%=!<>&|^~?:]+/g, 'operator'],
 	]);
 }
@@ -136,8 +141,8 @@ function tokenizePython(line: string): Token[] {
 		[/'(?:[^'\\]|\\.)*'/g, 'string'],
 		[/@[\w.]+/g, 'decorator'],
 		[/\b\d+\.?\d*(?:e[+-]?\d+)?j?\b/gi, 'number'],
-		[/\b[A-Za-z_]\w*(?=\s*\()/g, 'function'],
 		[python_keywords, 'keyword'],
+		[/\b[A-Za-z_]\w*(?=\s*\()/g, 'function'],
 		[/[+\-*/%=!<>&|^~@:]+/g, 'operator'],
 	]);
 }
@@ -169,8 +174,8 @@ function tokenizeSQL(line: string): Token[] {
 		[/'(?:[^'\\]|\\.)*'/g, 'string'],
 		[/"(?:[^"\\]|\\.)*"/g, 'string'],
 		[/\b\d+\.?\d*\b/g, 'number'],
-		[/\b[A-Za-z_]\w*(?=\s*\()/g, 'function'],
 		[sql_keywords, 'keyword'],
+		[/\b[A-Za-z_]\w*(?=\s*\()/g, 'function'],
 		[/[+\-*/%=!<>&|^~]+/g, 'operator'],
 	]);
 }
@@ -189,8 +194,8 @@ function tokenizeSvelte(line: string): Token[] {
 		[/<\/?[\w-]+/g, 'tag'],
 		[/\/?>/g, 'tag'],
 		[/\b[\w-]+(?==)/g, 'attribute'],
-		[/\b[A-Za-z_$][\w$]*(?=\s*\()/g, 'function'],
 		[js_keywords, 'keyword'],
+		[/\b[A-Za-z_$][\w$]*(?=\s*\()/g, 'function'],
 		[/[+\-*/%=!<>&|^~?:]+/g, 'operator'],
 	]);
 }
@@ -248,4 +253,3 @@ export function tokenizeLine(line: string, lang: string): Token[] {
 			return tokenizePlain(line);
 	}
 }
-

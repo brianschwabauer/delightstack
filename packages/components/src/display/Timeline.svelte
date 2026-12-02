@@ -10,7 +10,7 @@
 		dense: boolean;
 		/** Whether the timeline uses comfortable (roomy) spacing */
 		comfortable: boolean;
-		/** Whether continuous motion (the active pulse) is allowed */
+		/** Whether continuous motion (the pending indicator) is allowed */
 		animate: boolean;
 		/** Whether items should play their entrance reveal as they scroll in */
 		reveal: boolean;
@@ -78,7 +78,7 @@
 		/** Relaxed spacing */
 		comfortable = false,
 
-		/** Play the entrance + pulse animations. On by default. */
+		/** Play the entrance and pending-indicator animations. On by default. */
 		animate = true,
 
 		/** Loading skeleton */
@@ -265,6 +265,19 @@
 	/*  Scroll-reveal for items                                            */
 	/* ------------------------------------------------------------------ */
 	let visible = $state(false);
+	// Decided once, when the item is created: an item that was on screen without the
+	// reveal (server HTML, or a timeline that wasn't revealing yet) must never be hidden
+	// later. `$props.id()` is the same on the server and during hydration, so an item
+	// hydrating over server HTML finds its own element already in the document; only a
+	// fresh client mount (a later batch, a client-side page) gets an id that isn't there.
+	// The server never reveals, so its HTML (and no-JS or print) shows every item.
+	const enter =
+		isItem &&
+		typeof document !== 'undefined' &&
+		!document.querySelector(
+			`[data-ssr-id="${globalThis.CSS?.escape?.(propId) ?? propId}"]`,
+		) &&
+		untrack(() => do_reveal);
 
 	/* ------------------------------------------------------------------ */
 	/*  Date formatting                                                    */
@@ -300,16 +313,26 @@
 	/* ------------------------------------------------------------------ */
 	let load_in_flight = false;
 	let load_generation = $state(0);
+	// A failed load disarms the sentinel until the retry, so a broken endpoint
+	// isn't called again every time the sentinel scrolls into view
+	let load_failed = $state(false);
 
 	async function handleLoadMore() {
 		if (load_in_flight || !onloadmore) return;
 		load_in_flight = true;
 		try {
 			await onloadmore();
+			load_generation += 1;
+		} catch {
+			load_failed = true;
 		} finally {
 			load_in_flight = false;
-			load_generation += 1;
 		}
+	}
+
+	function retryLoadMore() {
+		load_failed = false;
+		handleLoadMore();
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -350,6 +373,14 @@
 	});
 </script>
 
+{#snippet loadError()}
+	<!-- The role sits inside the li: on the li itself it would stop being a list item -->
+	<li class="load-error">
+		<span role="alert">Couldn't load more</span>
+		<Button dense onclick={retryLoadMore}>Retry</Button>
+	</li>
+{/snippet}
+
 {#if isItem}
 	<!-- TimelineItem -->
 	<li
@@ -361,7 +392,7 @@
 		class:odd={is_alternate && is_even}
 		class:dense={is_dense}
 		class:comfortable={is_comfortable}
-		class:reveal={do_reveal}
+		class:reveal={enter && do_reveal}
 		class:motion={do_motion}
 		class:interactive
 		class:visible
@@ -369,6 +400,7 @@
 		class:active={status === 'active'}
 		class:pending={status === 'pending'}
 		{id}
+		data-ssr-id={propId}
 		style:--marker-color={color || undefined}
 		{@attach intersectionObserver({ onintersectonce: () => (visible = true) })}>
 		<!-- The marker + content together form one clickable surface (`.lead`),
@@ -537,13 +569,17 @@
 				</li>
 			{/if}
 			{#if onloadmore}
-				{#key load_generation}
-					<li
-						class="sentinel"
-						aria-hidden="true"
-						{@attach intersectionObserver({ onintersectonce: () => handleLoadMore() })}>
-					</li>
-				{/key}
+				{#if load_failed}
+					{@render loadError()}
+				{:else}
+					{#key load_generation}
+						<li
+							class="sentinel"
+							aria-hidden="true"
+							{@attach intersectionObserver({ onintersectonce: () => handleLoadMore() })}>
+						</li>
+					{/key}
+				{/if}
 			{/if}
 		</ol>
 		{#if can_scroll_next}
@@ -586,13 +622,17 @@
 			</li>
 		{/if}
 		{#if onloadmore}
-			{#key load_generation}
-				<li
-					class="sentinel"
-					aria-hidden="true"
-					{@attach intersectionObserver({ onintersectonce: () => handleLoadMore() })}>
-				</li>
-			{/key}
+			{#if load_failed}
+				{@render loadError()}
+			{:else}
+				{#key load_generation}
+					<li
+						class="sentinel"
+						aria-hidden="true"
+						{@attach intersectionObserver({ onintersectonce: () => handleLoadMore() })}>
+					</li>
+				{/key}
+			{/if}
 		{/if}
 	</ol>
 {/if}
@@ -637,7 +677,7 @@
 			-webkit-overflow-scrolling: touch;
 			gap: 0;
 			/* overflow-x clips the y-axis too, so leave room for the active node's
-			   glow + pulse ring (which reach beyond the marker). */
+			   ring (which reaches beyond the marker). */
 			padding-block: 1.4rem;
 			scrollbar-width: none;
 		}
@@ -775,8 +815,8 @@
 
 	/* ========== Entrance reveal (only with the `reveal` class) ==========
 	   Each node springs in while its rail draws toward the next one. Gated on
-	   `.reveal` so a timeline with `animate={false}` — or one revealed after a
-	   skeleton — simply appears, fully formed. */
+	   `.reveal` so a timeline with `animate={false}`, one revealed after a
+	   skeleton, or items that arrived in server HTML simply appear, fully formed. */
 	.item.reveal {
 		opacity: 0;
 		transform: translateY(14px);
@@ -903,25 +943,10 @@
 		stroke-dasharray: 24;
 		stroke-dashoffset: var(--check-draw, 0);
 	}
-	/* Hold the active ping while the step is working — the spinner is the focus. */
-	.item.active.motion .node.busy::before {
-		animation: none;
-	}
-
-	/* Active — the "you are here" node: a steady glow plus an expanding ping. */
+	/* Active — the "you are here" node: a crisp, still ring. No glow and no
+	   looping ping; a marker that never stops moving pulls the eye forever. */
 	.item.active .node {
-		box-shadow:
-			0 0 0 4px rgb(from var(--accent) r g b / 0.18),
-			0 0 14px 1px rgb(from var(--accent) r g b / 0.45);
-	}
-	.item.active.motion .node::before {
-		content: '';
-		position: absolute;
-		inset: 0;
-		border-radius: inherit;
-		background: var(--accent);
-		z-index: -1;
-		animation: timeline-ping 2.4s var(--ease-out, ease-out) infinite;
+		box-shadow: 0 0 0 4px rgb(from var(--accent) r g b / 0.3);
 	}
 
 	/* Pending — a clean hollow ring with a faint fill. */
@@ -1021,7 +1046,7 @@
 		scale: 0.985;
 	}
 	.lead.interactive:focus-visible {
-		outline: 2px solid var(--color-action, #2563eb);
+		outline: 2px solid var(--focus-ring-color, var(--color-action, #2563eb));
 		outline-offset: 3px;
 		border-radius: var(--radius-md, 5px);
 		@supports (corner-shape: squircle) {
@@ -1037,13 +1062,21 @@
 		transition: scale 320ms var(--ease-spring, cubic-bezier(0.34, 1.56, 0.64, 1));
 	}
 	.item.active .lead.interactive:hover .node {
-		box-shadow:
-			0 0 0 6px rgb(from var(--accent) r g b / 0.22),
-			0 0 16px 1px rgb(from var(--accent) r g b / 0.5);
+		box-shadow: 0 0 0 6px rgb(from var(--accent) r g b / 0.34);
 	}
 	.lead.interactive:hover .title {
 		color: var(--color-text-active, var(--color-text, #1a1a1a));
 		transition: none;
+	}
+
+	/* Shown in place of the load-more sentinel after onloadmore rejects */
+	.load-error {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+		padding-block: 0.5rem;
+		font-size: var(--text-sm, 0.875rem);
+		color: var(--color-text-muted, #6b7280);
 	}
 
 	/* ========== Content ========== */
@@ -1227,18 +1260,6 @@
 	}
 
 	/* ========== Animations ========== */
-	@keyframes timeline-ping {
-		0% {
-			transform: scale(1);
-			opacity: 0.55;
-		}
-		70%,
-		100% {
-			transform: scale(2.6);
-			opacity: 0;
-		}
-	}
-
 	@keyframes timeline-breathe {
 		0%,
 		100% {
@@ -1272,7 +1293,6 @@
 			transition: none !important;
 		}
 
-		.item.active .node::before,
 		.pending-node {
 			animation: none !important;
 		}

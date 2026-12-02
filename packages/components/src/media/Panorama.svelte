@@ -7,6 +7,9 @@
 		/** Arbitrary user data attached to the hotspot (passed back in click callbacks) */
 		data?: Record<string, unknown>;
 	}
+
+	/** Result of the one-time WebGL probe, shared by every Panorama on the page */
+	let webgl_support: boolean | undefined;
 </script>
 
 <script lang="ts">
@@ -60,6 +63,7 @@
 	}
 
 	interface ThreeRenderer {
+		forceContextLoss(): void;
 		setSize(width: number, height: number): void;
 		setPixelRatio(ratio: number): void;
 		getSize(target: ThreeVector2): ThreeVector2;
@@ -214,6 +218,11 @@
 	let current_fov = $state(untrack(() => fov));
 	let is_fullscreen = $state(false);
 
+	// Hotspots that already played their intro pulse. Deliberately not
+	// reactive: it is read when a hotspot button mounts (they unmount while
+	// off-screen), and the pulse has finished by the time it changes.
+	const revealed_hotspots = new WeakSet<Hotspot>();
+
 	// Hotspot screen positions: [x, y, visible]
 	let hotspot_positions = $state<{ x: number; y: number; visible: boolean }[]>([]);
 
@@ -252,14 +261,19 @@
 	/* ── WebGL check ──────────────────────────────────────────── */
 
 	function checkWebGL(): boolean {
+		// Probe once per page: every probe holds a real GL context until it is
+		// collected, and browsers cap how many can be alive at once.
+		if (webgl_support !== undefined) return webgl_support;
 		try {
 			const test_canvas = document.createElement('canvas');
-			const ctx =
-				test_canvas.getContext('webgl') || test_canvas.getContext('experimental-webgl');
-			return !!ctx;
+			const ctx = (test_canvas.getContext('webgl') ||
+				test_canvas.getContext('experimental-webgl')) as WebGLRenderingContext | null;
+			ctx?.getExtension('WEBGL_lose_context')?.loseContext();
+			webgl_support = !!ctx;
 		} catch {
-			return false;
+			webgl_support = false;
 		}
+		return webgl_support;
 	}
 
 	/* ── Reduced motion ───────────────────────────────────────── */
@@ -283,6 +297,7 @@
 		const target_z = 500 * Math.sin(phi) * Math.sin(theta);
 
 		camera.lookAt(target_x, target_y, target_z);
+		requestRender();
 	}
 
 	function emitViewChange() {
@@ -304,6 +319,7 @@
 		clearTimeout(auto_rotate_resume_timer);
 		auto_rotate_resume_timer = setTimeout(() => {
 			auto_rotate_paused = false;
+			requestRender();
 		}, AUTO_RESUME_DELAY);
 	}
 
@@ -378,6 +394,7 @@
 		if (camera) {
 			camera.fov = current_fov;
 			camera.updateProjectionMatrix();
+			requestRender();
 		}
 		pauseAutoRotate();
 		emitViewChange();
@@ -412,6 +429,7 @@
 			if (camera) {
 				camera.fov = current_fov;
 				camera.updateProjectionMatrix();
+				requestRender();
 			}
 			emitViewChange();
 		}
@@ -472,6 +490,7 @@
 			case ' ':
 				e.preventDefault();
 				auto_rotate_paused = !auto_rotate_paused;
+				requestRender();
 				break;
 		}
 	}
@@ -506,6 +525,7 @@
 			if (camera) {
 				camera.fov = current_fov;
 				camera.updateProjectionMatrix();
+				requestRender();
 			}
 			emitViewChange();
 			if (t < 1) {
@@ -538,6 +558,7 @@
 		if (camera) {
 			camera.fov = current_fov;
 			camera.updateProjectionMatrix();
+			requestRender();
 		}
 		updateCameraRotation();
 		emitViewChange();
@@ -646,14 +667,23 @@
 		window.addEventListener('deviceorientation', handleDeviceOrientation);
 	}
 
-	/* ── Render loop ──────────────────────────────────────────── */
+	/* ── Rendering ────────────────────────────────────────────── */
 
-	function renderLoop() {
-		animation_frame_id = requestAnimationFrame(renderLoop);
+	/**
+	 * Draws on demand: one frame per change (view, fov, size, texture), so a
+	 * still panorama costs nothing. Auto-rotate keeps it going by changing the
+	 * view every frame.
+	 */
+	function requestRender() {
+		if (animation_frame_id || !renderer) return;
+		animation_frame_id = requestAnimationFrame(renderFrame);
+	}
 
+	function renderFrame() {
+		animation_frame_id = 0;
 		if (!is_visible || !renderer || !scene || !camera) return;
 
-		// Auto-rotate
+		// Auto-rotate (updateCameraRotation schedules the next frame)
 		if (auto_rotate && !auto_rotate_paused && !is_dragging && !prefers_reduced_motion) {
 			current_yaw += 0.02 * auto_rotate_speed;
 			updateCameraRotation();
@@ -685,6 +715,7 @@
 		renderer.setPixelRatio(dpr);
 		camera.aspect = width / height;
 		camera.updateProjectionMatrix();
+		requestRender();
 	}
 
 	/* ── Fullscreen change ────────────────────────────────────── */
@@ -697,7 +728,7 @@
 
 	/* ── Initialize Three.js ──────────────────────────────────── */
 
-	async function initialize() {
+	async function initialize(session: { cancelled: boolean }) {
 		if (!canvas_el) return;
 
 		loading = true;
@@ -705,8 +736,12 @@
 
 		try {
 			// @ts-ignore — three is an optional peer dependency
-			three = await import('three');
+			const three_import: ThreeModule = await import('three');
+			// Unmounted (or the canvas changed) while three was loading
+			if (session.cancelled) return;
+			three = three_import;
 		} catch (err) {
+			if (session.cancelled) return;
 			error_state = true;
 			loading = false;
 			onerror?.({
@@ -748,7 +783,7 @@
 		// Load texture
 		const loader = new three_module.TextureLoader();
 		try {
-			texture = await new Promise<ThreeTexture>((resolve, reject) => {
+			const loaded_texture = await new Promise<ThreeTexture>((resolve, reject) => {
 				loader.load(
 					src,
 					(tex) => resolve(tex),
@@ -756,7 +791,14 @@
 					(err) => reject(err),
 				);
 			});
+			// Teardown already disposed this run's renderer; drop the texture too
+			if (session.cancelled) {
+				loaded_texture.dispose();
+				return;
+			}
+			texture = loaded_texture;
 		} catch (err) {
+			if (session.cancelled) return;
 			error_state = true;
 			loading = false;
 			onerror?.({
@@ -778,16 +820,14 @@
 		sphere_mesh = new three_module.Mesh(geometry, material);
 		scene.add(sphere_mesh);
 
-		// Set initial view
+		// Set initial view (this also draws the first frame)
 		updateCameraRotation();
-
-		// Start render loop
-		renderLoop();
 
 		// Set up visibility observer
 		intersection_observer = new IntersectionObserver(
 			(entries) => {
 				is_visible = entries[0]?.isIntersecting ?? true;
+				if (is_visible) requestRender();
 			},
 			{ threshold: 0.1 },
 		);
@@ -822,6 +862,7 @@
 		const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
 		const handler = () => {
 			prefers_reduced_motion = mql.matches;
+			requestRender();
 		};
 		mql.addEventListener('change', handler);
 
@@ -841,16 +882,21 @@
 		if (!canvas_el) return;
 
 		let resize_cleanup: (() => void) | undefined;
+		const session = { cancelled: false };
 
 		untrack(() => {
-			initialize().then((cleanup) => {
-				resize_cleanup = cleanup;
+			initialize(session).then((cleanup) => {
+				if (session.cancelled) cleanup?.();
+				else resize_cleanup = cleanup;
 			});
 		});
 
 		return () => {
-			// Cleanup
+			// Cleanup — an initialize() still awaiting three or the texture sees
+			// this flag when it resumes and stops before building anything
+			session.cancelled = true;
 			cancelAnimationFrame(animation_frame_id);
+			animation_frame_id = 0;
 			clearTimeout(auto_rotate_resume_timer);
 
 			if (gyro_enabled) {
@@ -861,7 +907,9 @@
 			intersection_observer?.disconnect();
 			resize_cleanup?.();
 
-			// Dispose Three.js resources
+			// Dispose Three.js resources. forceContextLoss() frees the GL context
+			// now instead of whenever the canvas is collected.
+			renderer?.forceContextLoss();
 			renderer?.dispose();
 			geometry?.dispose();
 			material?.dispose();
@@ -900,6 +948,7 @@
 					texture = new_texture;
 					material!.map = new_texture;
 					material!.needsUpdate = true;
+					requestRender();
 					loading = false;
 					onload?.();
 				},
@@ -918,6 +967,17 @@
 		});
 	});
 
+	// Auto-rotate settings and hotspot positions only show up in a new frame
+	$effect(() => {
+		void auto_rotate;
+		void auto_rotate_speed;
+		for (const hotspot of hotspots) {
+			void hotspot.position.pitch;
+			void hotspot.position.yaw;
+		}
+		untrack(() => requestRender());
+	});
+
 	// React to fov prop changes
 	$effect(() => {
 		void fov;
@@ -925,6 +985,7 @@
 		current_fov = fov;
 		camera.fov = current_fov;
 		camera.updateProjectionMatrix();
+		requestRender();
 	});
 </script>
 
@@ -1019,6 +1080,8 @@
 			{#if pos?.visible}
 				<button
 					class="hotspot"
+					class:intro={!revealed_hotspots.has(hotspot)}
+					onanimationend={() => revealed_hotspots.add(hotspot)}
 					style:left="{pos.x}px"
 					style:top="{pos.y}px"
 					type="button"
@@ -1136,7 +1199,7 @@
 		outline: none;
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #3b82f6);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
 			outline-offset: 2px;
 		}
 
@@ -1319,7 +1382,7 @@
 		gap: 4px;
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #3b82f6);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
 			outline-offset: 4px;
 			border-radius: var(--radius-full, 9999px);
 		}
@@ -1333,8 +1396,13 @@
 			display: flex;
 			align-items: center;
 			justify-content: center;
-			animation: pulse 2s infinite;
 			transition: transform 0.15s ease;
+		}
+
+		/* One pulse the first time a hotspot shows, so it can be found on a
+		   busy photo; a marker that kept pulsing would never let the eye rest. */
+		&.intro .marker {
+			animation: pulse 2s 1;
 		}
 
 		&:hover .marker {
@@ -1386,7 +1454,7 @@
 			opacity: 0.5;
 		}
 
-		.hotspot .marker {
+		.hotspot.intro .marker {
 			animation: none;
 		}
 	}

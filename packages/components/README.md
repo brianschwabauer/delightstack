@@ -105,6 +105,9 @@ component, and import these two from their dedicated subpaths:
 In Vite dev, add the ones you use to `optimizeDeps.include` so they are not stubbed as absent
 optional dependencies.
 
+`PDF` loads the pdf.js worker from unpkg unless you pass `worker_src`; behind a
+Content-Security-Policy that blocks unpkg, self-host the worker and pass its URL.
+
 ## TypeScript
 
 Types are included — no `@types/*` packages needed. Data-structure types ship from the main

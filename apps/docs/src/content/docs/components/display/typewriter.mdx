@@ -137,7 +137,7 @@ The component simulates human-like typing with several features:
 
 ## Accessibility
 
-- The component renders an `aria-label` on the outer `<span>` containing the full text (or all texts joined for arrays)
+- The full text (or all texts joined for arrays) is rendered once in visually hidden text, which screen readers read
 - The visual typing animation is wrapped in `aria-hidden="true"` so screen readers see the complete text immediately
 - When `prefers-reduced-motion` is active, the full text is displayed immediately with no character-by-character animation
 - The cursor blink animation is also disabled under reduced motion preferences

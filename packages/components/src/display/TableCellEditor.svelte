@@ -113,6 +113,10 @@
 
 	// ---- Local state ----
 	let draft = $state<string | boolean>(startsBoolean ? initialBool : initialText);
+	// A custom editor's draft keeps whatever type it was given (`setValue(42)`
+	// commits the number 42, not "42"); the built-in editors work on text.
+	const initialValue = untrack(() => value);
+	let customDraft = $state<unknown>(initialValue);
 	let localError = $state<string | null>(null);
 	let committed = false; // synchronous guard against double-commit on exit/destroy
 	let inputEl = $state<HTMLInputElement | undefined>(undefined);
@@ -123,6 +127,7 @@
 	let ac_open = $state(false);
 	let ac_highlighted = $state(-1);
 	let ac_loading = $state(false);
+	let ac_failed = $state(false);
 	let ac_filtered = $state<CellOption[]>([]);
 	let ac_above = $state(false);
 	let ac_debounce: ReturnType<typeof setTimeout> | undefined;
@@ -211,9 +216,14 @@
 		ac_open = false;
 		ac_highlighted = -1;
 	}
+	// Each request takes a number; only the newest one may write results, so a
+	// slow early response can't replace the answer to what was typed last.
+	let ac_request = 0;
 	async function filterAutocomplete(query: string) {
 		if (!column.onautocomplete) return;
+		const request = ++ac_request;
 		ac_loading = true;
+		ac_failed = false;
 		try {
 			const r = await column.onautocomplete({
 				query,
@@ -222,9 +232,14 @@
 				index,
 				column,
 			});
+			if (request !== ac_request) return;
 			ac_filtered = normalizeOptions(r);
+		} catch {
+			if (request !== ac_request) return;
+			ac_filtered = [];
+			ac_failed = true;
 		} finally {
-			ac_loading = false;
+			if (request === ac_request) ac_loading = false;
 		}
 	}
 	function moveHighlight(delta: number) {
@@ -280,6 +295,7 @@
 	// ---- Commit ----
 	async function tryCommit(): Promise<boolean> {
 		if (committed || isBoolean) return true;
+		if (customEditor) return commitCustom();
 		const text = String(draft);
 		if (isSelect && !optionFor(text)) {
 			// Constrained: an unmatched value reverts rather than commits.
@@ -296,6 +312,24 @@
 			selectedOption && (selectedOption.label ?? selectedOption.value) === text
 				? selectedOption.value
 				: parseValue(text);
+		const err = await runValidate(parsed);
+		if (err) {
+			committed = false;
+			localError = err;
+			return false;
+		}
+		oncommit?.({ value: parsed });
+		return true;
+	}
+
+	/** Commit for a custom editor: the draft goes to validate/onedit unchanged */
+	async function commitCustom(): Promise<boolean> {
+		if (Object.is(customDraft, initialValue)) {
+			committed = true;
+			return true;
+		}
+		committed = true; // synchronous guard
+		const parsed = customDraft;
 		const err = await runValidate(parsed);
 		if (err) {
 			committed = false;
@@ -352,6 +386,7 @@
 			return;
 		}
 		draft = isBoolean ? initialBool : initialText;
+		customDraft = initialValue;
 		localError = null;
 		selectedOption = null;
 	}
@@ -548,12 +583,13 @@
 	});
 
 	const editorCtx = $derived<CellEditorContext<T>>({
-		value,
+		value: customDraft,
 		row,
 		index,
 		column,
 		setValue: (v: unknown) => {
-			draft = (isBoolean ? !!v : String(v ?? '')) as typeof draft;
+			customDraft = v;
+			localError = null;
 		},
 		commit: () => void commitAndNavigate('down'),
 		cancel,
@@ -613,6 +649,12 @@
 			aria-expanded={hasAutocomplete ? ac_open : undefined}
 			aria-controls={hasAutocomplete ? `${uid}-cell-listbox` : undefined}
 			aria-autocomplete={hasAutocomplete ? 'list' : undefined}
+			aria-activedescendant={hasAutocomplete &&
+			ac_open &&
+			!ac_loading &&
+			ac_highlighted >= 0
+				? `${uid}-cell-option-${ac_highlighted}`
+				: undefined}
 			aria-invalid={!!showError}
 			{placeholder}
 			bind:this={inputEl}
@@ -641,13 +683,18 @@
 					<span class="ac-spinner" aria-hidden="true"></span>
 					Loading…
 				</div>
+			{:else if ac_failed}
+				<div class="ac-status" role="alert">Couldn't load suggestions</div>
 			{:else if ac_options.length === 0}
 				<div class="ac-status">No results</div>
 			{:else}
-				<List dense>
+				<List dense role="none">
 					{#each ac_options as opt, i (opt.value)}
 						<ListItem
 							active={ac_highlighted === i}
+							item_role="option"
+							item_id="{uid}-cell-option-{i}"
+							item_selected={ac_highlighted === i}
 							disabled={opt.disabled}
 							onclick={() => selectOption(opt, 'pointer')}>
 							<span class="ac-option">

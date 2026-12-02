@@ -159,13 +159,16 @@ ${'  '}<ListItem>Available action</ListItem>
 | `class` | `string` | `''` | Additional CSS classes |
 | `style` | `string` | `''` | Additional inline styles |
 | `children` | `Snippet` | - | Main content |
+| `item_role` | `string` | - | ARIA role for the row's own `<button>`/`<a>` (`button` lists), e.g. `'option'` inside a listbox. The `<li>` becomes `role="none"` |
+| `item_id` | `string` | - | `id` of the row's own `<button>`/`<a>`, e.g. for `aria-activedescendant` |
+| `item_selected` | `boolean` | - | `aria-selected` on the row's own `<button>`/`<a>` |
 
 ## Events
 
 | Event | Detail | Description |
 |-------|--------|-------------|
 | `onclick` | `(e: MouseEvent) => void \| Promise<void>` | Click handler; return a Promise for automatic spinner + success-checkmark feedback |
-| `onchange` | `(value: boolean) => void` | Called when selection state changes (radio/checkbox modes) |
+| `onchange` | `(value: boolean) => void` | Called with the new selection state when it changes (radio/checkbox/toggle modes) |
 
 ## Accessibility
 

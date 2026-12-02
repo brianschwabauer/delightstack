@@ -461,33 +461,6 @@
 		{#if first}
 			{@render first()}
 		{/if}
-		{#if collapsible && collapsed === 'first'}
-			<button
-				class:vertical
-				type="button"
-				aria-label="Expand first pane"
-				onclick={handleExpand}>
-				<svg viewBox="0 0 16 16" aria-hidden="true">
-					{#if vertical}
-						<path
-							d="M3 6l5 5 5-5"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="2"
-							stroke-linecap="round"
-							stroke-linejoin="round" />
-					{:else}
-						<path
-							d="M6 3l5 5-5 5"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="2"
-							stroke-linecap="round"
-							stroke-linejoin="round" />
-					{/if}
-				</svg>
-			</button>
-		{/if}
 	</div>
 
 	<!-- Divider -->
@@ -497,7 +470,7 @@
 		class="divider"
 		role="separator"
 		tabindex="0"
-		aria-orientation={vertical ? 'vertical' : 'horizontal'}
+		aria-orientation={vertical ? 'horizontal' : 'vertical'}
 		aria-valuenow={Math.round(clamped_size)}
 		aria-valuemin={min_size}
 		aria-valuemax={max_size}
@@ -509,39 +482,69 @@
 		<div class="handle"></div>
 	</div>
 
+	<!-- Expand buttons sit outside the collapsed pane, which is zero-size,
+	     clipped and aria-hidden, so they can be seen, clicked and tabbed to -->
+	{#if collapsible && collapsed === 'first'}
+		<button
+			class:vertical
+			type="button"
+			aria-label="Expand first pane"
+			onclick={handleExpand}>
+			<svg viewBox="0 0 16 16" aria-hidden="true">
+				{#if vertical}
+					<path
+						d="M3 6l5 5 5-5"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+				{:else}
+					<path
+						d="M6 3l5 5-5 5"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+				{/if}
+			</svg>
+		</button>
+	{/if}
+	{#if collapsible && collapsed === 'second'}
+		<button
+			class:vertical
+			type="button"
+			aria-label="Expand second pane"
+			onclick={handleExpand}>
+			<svg viewBox="0 0 16 16" aria-hidden="true">
+				{#if vertical}
+					<path
+						d="M3 10l5-5 5 5"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+				{:else}
+					<path
+						d="M10 3l-5 5 5 5"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+				{/if}
+			</svg>
+		</button>
+	{/if}
+
 	<!-- Second pane -->
 	<div
 		class="pane second"
 		style:flex-basis={second_basis}
 		aria-hidden={collapsed === 'second' || undefined}
 		{@attach scrollbar()}>
-		{#if collapsible && collapsed === 'second'}
-			<button
-				class:vertical
-				type="button"
-				aria-label="Expand second pane"
-				onclick={handleExpand}>
-				<svg viewBox="0 0 16 16" aria-hidden="true">
-					{#if vertical}
-						<path
-							d="M3 10l5-5 5 5"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="2"
-							stroke-linecap="round"
-							stroke-linejoin="round" />
-					{:else}
-						<path
-							d="M10 3l-5 5 5 5"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="2"
-							stroke-linecap="round"
-							stroke-linejoin="round" />
-					{/if}
-				</svg>
-			</button>
-		{/if}
 		{#if second}
 			{@render second()}
 		{/if}
@@ -550,6 +553,7 @@
 
 <style>
 	.split-pane {
+		position: relative;
 		display: flex;
 		width: 100%;
 		height: 100%;
@@ -637,7 +641,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #1976d2);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
 			outline-offset: -2px;
 		}
 
@@ -652,6 +656,18 @@
 		}
 		.dragging > & {
 			background: light-dark(var(--color-action, #1976d2), var(--color-action, #5c9ce6));
+		}
+
+		/* Invisible 24px grab area centred on the 4px line */
+		&::before {
+			content: '';
+			position: absolute;
+		}
+		.horizontal > &::before {
+			inset: 0 -10px;
+		}
+		.vertical > &::before {
+			inset: -10px 0;
 		}
 	}
 
@@ -704,7 +720,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #1976d2);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
 			outline-offset: 2px;
 		}
 
@@ -714,31 +730,29 @@
 		}
 	}
 
-	/* Expand button positioning for collapsed first pane (horizontal) */
-	.collapsed-first.horizontal .first button {
-		top: 50%;
-		right: 0;
-		transform: translateY(-50%);
-	}
-
-	/* Expand button positioning for collapsed first pane (vertical) */
-	.collapsed-first.vertical .first button {
-		left: 50%;
-		bottom: 0;
-		transform: translateX(-50%);
-	}
-
-	/* Expand button positioning for collapsed second pane (horizontal) */
-	.collapsed-second.horizontal .second button {
+	/* Expand buttons sit on the root's edge where the collapsed pane was,
+	   over the divider. Direct-child selectors keep them out of nested panes. */
+	.collapsed-first.horizontal > button {
 		top: 50%;
 		left: 0;
 		transform: translateY(-50%);
 	}
 
-	/* Expand button positioning for collapsed second pane (vertical) */
-	.collapsed-second.vertical .second button {
+	.collapsed-first.vertical > button {
 		left: 50%;
 		top: 0;
+		transform: translateX(-50%);
+	}
+
+	.collapsed-second.horizontal > button {
+		top: 50%;
+		right: 0;
+		transform: translateY(-50%);
+	}
+
+	.collapsed-second.vertical > button {
+		left: 50%;
+		bottom: 0;
 		transform: translateX(-50%);
 	}
 

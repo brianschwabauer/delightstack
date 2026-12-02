@@ -3,6 +3,7 @@
 	// Minimal self-contained implementation supporting versions 1-40,
 	// byte-mode encoding, and error correction levels L/M/Q/H.
 	// Based on the public-domain QR specification (ISO/IEC 18004).
+	import { DelightError } from '@delightstack/utilities';
 
 	type ECLevel = 'L' | 'M' | 'Q' | 'H';
 
@@ -393,7 +394,14 @@
 			const capacity = getDataCapacity(v, level);
 			if (data_bits <= capacity * 8) return v;
 		}
-		return 40; // best effort
+		// Encoding anyway at version 40 would truncate the data into a code
+		// that scans as something else (or not at all)
+		const max_bytes = Math.floor((getDataCapacity(40, level) * 8 - 4 - 16) / 8);
+		throw new DelightError({
+			message: `Too much data for a QR code: ${byte_length} bytes, the most that fits at error correction level ${level} is ${max_bytes}`,
+			status: 400,
+			code: 'qr_data_too_long',
+		});
 	}
 
 	function createMatrix(version: number): {
@@ -934,7 +942,15 @@
 	// Auto-upgrade EC level to H when logo is present (logo obscures center modules)
 	const effective_level = $derived<ECLevel>(logo ? 'H' : level);
 
-	const matrix = $derived(value ? generateQRMatrix(value, effective_level) : null);
+	const encoded = $derived.by(() => {
+		if (!value) return { matrix: null, error: '' };
+		try {
+			return { matrix: generateQRMatrix(value, effective_level), error: '' };
+		} catch (error) {
+			return { matrix: null, error: DelightError.from(error).message };
+		}
+	});
+	const matrix = $derived(encoded.matrix);
 	const module_count = $derived(matrix ? matrix.length : 0);
 	const total_modules = $derived(module_count + margin * 2);
 	const viewbox = $derived(`0 0 ${total_modules} ${total_modules}`);
@@ -1088,7 +1104,15 @@
 	}
 </script>
 
-{#if skeleton && !matrix}
+{#if encoded.error}
+	<div
+		class={['qr', 'error', class_name].filter(Boolean).join(' ')}
+		{id}
+		style:--qr-size="{size}px"
+		role="alert">
+		<p>{encoded.error}</p>
+	</div>
+{:else if skeleton && !matrix}
 	<div
 		class={['qr', 'skeleton', class_name].filter(Boolean).join(' ')}
 		{id}
@@ -1197,6 +1221,27 @@
 
 		&.skeleton {
 			pointer-events: none;
+		}
+	}
+
+	/* Same footprint as the code it replaces, so the layout doesn't jump */
+	.qr.error {
+		justify-content: center;
+		height: var(--qr-size);
+		box-sizing: border-box;
+		padding: 1rem;
+		border: 1px dashed var(--color-border, #d1d5db);
+		border-radius: var(--radius-lg, 8px);
+		@supports (corner-shape: squircle) {
+			corner-shape: squircle;
+			border-radius: calc(var(--radius-lg, 8px) * var(--squircle-ratio, 2));
+		}
+		color: var(--color-text-muted, #6b7280);
+		font-size: var(--text-sm, 0.875rem);
+		text-align: center;
+
+		p {
+			margin: 0;
 		}
 	}
 

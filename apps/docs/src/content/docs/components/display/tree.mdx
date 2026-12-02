@@ -257,7 +257,7 @@ Use `dense` for compact node spacing or `comfortable` for relaxed spacing. The d
 | `skeleton_depth` | `number` | `2` | Nesting depth of skeleton nodes |
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
-| `load_children` | `(node: TreeNode) => Promise<TreeNode[]>` | - | Lazy load children on expand |
+| `load_children` | `(node: TreeNode) => Promise<TreeNode[]>` | - | Lazy load children on expand. Loaded children work like any others (keyboard, selection, filter). If the promise rejects, the node stays collapsed and shows a Retry row |
 | `node_content` | `Snippet<[{ node: TreeNode; level: number }]>` | - | Custom node content renderer |
 
 ## Events

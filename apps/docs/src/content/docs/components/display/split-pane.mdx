@@ -172,11 +172,12 @@ The divider is focusable and supports the following keyboard controls:
 
 ## Accessibility
 
-- Divider has `role="separator"` with `aria-orientation` matching the layout direction
+- Divider has `role="separator"` with `aria-orientation` set to the divider line's own direction (`vertical` for a left/right split)
 - `aria-valuenow`, `aria-valuemin`, and `aria-valuemax` reflect the current pane size
 - `aria-label="Resize panes"` on the divider
-- Collapsed panes have `aria-hidden="true"`
+- Collapsed panes have `aria-hidden="true"`; their expand buttons sit outside them, at the root's edge, so they stay visible and focusable
 - Expand buttons have descriptive `aria-label` attributes
+- The divider's grab area is 24px wide, centred on the 4px line
 - Focus indicator visible on the divider via `focus-visible`
 - Touch support with `touch-action: none` on the divider
 - Respects `prefers-reduced-motion` for collapse transitions

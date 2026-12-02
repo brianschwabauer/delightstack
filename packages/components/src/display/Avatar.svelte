@@ -128,6 +128,23 @@
 		offline: 'Offline',
 	};
 
+	/* role="img" and role="button" both hide their children from assistive
+	   tech, so the status and badge are spoken as part of the avatar's own
+	   name ("Ada Lovelace, online, 3 notifications"). */
+	const accessible_name = $derived(
+		[
+			name || 'Avatar',
+			status ? statusLabel[status].toLowerCase() : undefined,
+			badge === true
+				? 'new notification'
+				: typeof badge === 'number'
+					? `${badge} ${badge === 1 ? 'notification' : 'notifications'}`
+					: undefined,
+		]
+			.filter(Boolean)
+			.join(', '),
+	);
+
 	function handleKeyDown(e: KeyboardEvent) {
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
@@ -168,7 +185,7 @@
 	class:skeleton={show_skeleton}
 	role={isInteractive ? 'button' : 'img'}
 	tabindex={isInteractive ? 0 : undefined}
-	aria-label={name || 'Avatar'}
+	aria-label={accessible_name}
 	style:--ring-color={ring_color || null}
 	style:--name-color={nameColor || null}
 	{onclick}
@@ -207,15 +224,12 @@
 			class="status {status}"
 			class:top={status_position === 'top'}
 			class:bottom={status_position === 'bottom'}
-			aria-label={statusLabel[status]}>
+			aria-hidden="true">
 		</span>
 	{/if}
 
 	{#if badge !== undefined && badge !== false}
-		<span
-			class="badge"
-			class:dot={badge === true}
-			aria-label={typeof badge === 'number' ? `${badge} notifications` : 'Notification'}>
+		<span class="badge" class:dot={badge === true} aria-hidden="true">
 			{#if badgeText}{badgeText}{/if}
 		</span>
 	{/if}
@@ -308,13 +322,13 @@
 			&:focus-visible {
 				box-shadow:
 					0 0 0 2px var(--color-bg, #fff),
-					0 0 0 4px var(--color-accent, currentColor);
+					0 0 0 4px var(--focus-ring-color, var(--color-action, currentColor));
 			}
 			&.ring:focus-visible {
 				box-shadow:
 					0 0 0 2px var(--ring-color, var(--color-accent, currentColor)),
 					0 0 0 4px var(--color-bg, #fff),
-					0 0 0 6px var(--color-accent, currentColor);
+					0 0 0 6px var(--focus-ring-color, var(--color-action, currentColor));
 			}
 		}
 
@@ -408,7 +422,6 @@
 
 			&.online {
 				background-color: var(--color-success, #22c55e);
-				animation: avatar-pulse 2s ease-in-out infinite;
 			}
 			&.away {
 				background-color: var(--color-warning, #eab308);
@@ -533,16 +546,6 @@
 		}
 	}
 
-	@keyframes avatar-pulse {
-		0%,
-		100% {
-			box-shadow: 0 0 0 0 rgb(from var(--color-success, #22c55e) r g b / 0.4);
-		}
-		50% {
-			box-shadow: 0 0 0 3px rgb(from var(--color-success, #22c55e) r g b / 0);
-		}
-	}
-
 	@keyframes -global-delight-skeleton-shimmer {
 		0% {
 			transform: translateX(-100%);
@@ -554,9 +557,6 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.avatar .status.online {
-			animation: none;
-		}
 		.avatar .skeleton-inner::after {
 			animation: none;
 		}

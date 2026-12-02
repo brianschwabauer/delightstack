@@ -163,7 +163,9 @@
 			{/if}
 
 			{#if change !== undefined}
-				<div class="change {trend_color}" aria-label={change_aria_label}>
+				<div class="change {trend_color}">
+					<!-- aria-label on a plain div is not read; this is -->
+					<span class="visually-hidden">{change_aria_label}</span>
 					<svg
 						class="arrow"
 						width="14"
@@ -194,7 +196,7 @@
 								stroke-linejoin="round" />
 						{/if}
 					</svg>
-					<span class="text">
+					<span class="text" aria-hidden="true">
 						{change_text}{#if change_label}{' '}{change_label}{/if}
 					</span>
 				</div>
@@ -341,6 +343,15 @@
 	}
 
 	/* ── Skeleton ───────────────────────────────────────────────── */
+
+	.visually-hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+	}
 
 	.stat.skeleton {
 		pointer-events: none;

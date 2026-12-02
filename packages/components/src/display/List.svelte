@@ -73,6 +73,13 @@
 		/** The css style string added to the component from the parent */
 		style = '',
 
+		/**
+		 * ARIA role for the `<ul>`. Pass `'none'` when the list sits inside a
+		 * listbox (with `item_role="option"` on its items) so the options belong
+		 * to that listbox rather than to a list.
+		 */
+		role = undefined as string | undefined,
+
 		/** The ID of the select element. @defaults to a random ID */
 		id = propId,
 
@@ -174,6 +181,7 @@
 			onfocuswithin: () => touched || (touched = true),
 		})}
 		{style}
+		{role}
 		bind:this={element}
 		onchange={handleChangeEvent}>
 		{#if children}{@render children()}{/if}

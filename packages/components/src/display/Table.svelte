@@ -6,6 +6,11 @@
 		label: string;
 		/** Whether clicking the header sorts the table by this column */
 		sortable?: boolean;
+		/** Custom ascending comparison for this column's client-side sort (the
+		 * descending sort reverses it). Without it, dates sort by time, booleans
+		 * false first, numbers numerically, text with numeric collation, and
+		 * empty values last. */
+		sort?: (a: T, b: T) => number;
 		/** CSS width of the column (e.g. `'200px'`, `'2fr'`) */
 		width?: string;
 		/** CSS minimum width of the column */
@@ -183,6 +188,7 @@
 	import { tick, flushSync } from 'svelte';
 	import { ripple } from '@delightstack/utilities';
 	import { scrollbar } from '../actions/scrollbar.js';
+	import { sortRows } from './table-sort.js';
 	import { slide } from 'svelte/transition';
 	import { quintOut } from 'svelte/easing';
 	import Progress from '../feedback/Progress.svelte';
@@ -294,8 +300,14 @@
 		expanded_row = undefined as Snippet<[T]> | undefined,
 
 		/** Sort changed */
+		/** Sort changed. Clearing the sort (the third click on a header) sends
+		 * `{ column: undefined, direction: undefined }`. */
 		onsort = undefined as
-			| ((payload: { column: string; direction: 'asc' | 'desc' }) => void)
+			| ((
+					payload:
+						| { column: string; direction: 'asc' | 'desc' }
+						| { column: undefined; direction: undefined },
+			  ) => void)
 			| undefined,
 
 		/** Selection changed */
@@ -646,21 +658,8 @@
 	const sortedData = $derived.by(() => {
 		if (!sort_by || onsort) return data;
 		const key = sort_by;
-		const dir = sort_direction === 'asc' ? 1 : -1;
-		return [...data].sort((a, b) => {
-			const aVal = a[key];
-			const bVal = b[key];
-			if (aVal == null && bVal == null) return 0;
-			if (aVal == null) return 1;
-			if (bVal == null) return -1;
-			if (typeof aVal === 'string' && typeof bVal === 'string') {
-				return aVal.localeCompare(bVal) * dir;
-			}
-			if (typeof aVal === 'number' && typeof bVal === 'number') {
-				return (aVal - bVal) * dir;
-			}
-			return String(aVal).localeCompare(String(bVal)) * dir;
-		});
+		const column_sort = columns.find((c) => c.key === key)?.sort;
+		return sortRows(data, key, sort_direction, column_sort);
 	});
 
 	// ---- Pagination ----
@@ -1035,7 +1034,8 @@
 		}
 
 		if (onsort) {
-			onsort({ column: newSortBy ?? columnKey, direction: newDirection });
+			if (newSortBy) onsort({ column: newSortBy, direction: newDirection });
+			else onsort({ column: undefined, direction: undefined });
 		} else {
 			sort_by = newSortBy;
 			sort_direction = newDirection;
@@ -1757,6 +1757,17 @@
 	}
 	function tableKeydown(e: KeyboardEvent) {
 		if (!editable || !(e.ctrlKey || e.metaKey)) return;
+		// Undo inside an open editor (or any text field in a cell) undoes the typing,
+		// not the last committed cell edit
+		const target = e.target as HTMLElement | null;
+		if (
+			target &&
+			(target.isContentEditable ||
+				target.tagName === 'INPUT' ||
+				target.tagName === 'TEXTAREA' ||
+				target.tagName === 'SELECT')
+		)
+			return;
 		const k = e.key.toLowerCase();
 		if (k === 'z' && !e.shiftKey) {
 			e.preventDefault();
@@ -1887,8 +1898,14 @@
 	// list can't interrupt the animation.
 	// ======================================================================
 
+	// No reordering while sorted: the drop would be undone by the sort re-applying
 	const reorderActive = $derived(
-		reorderable && !group_by && !skeleton && !paginationActive && data.length > 0,
+		reorderable &&
+			!group_by &&
+			!skeleton &&
+			!paginationActive &&
+			!sort_by &&
+			data.length > 0,
 	);
 
 	// Tear down any in-flight drag if the table unmounts mid-gesture, so the
@@ -3020,8 +3037,9 @@
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<td
 				class="grip-cell"
+				class:inactive={!reorderActive}
 				role="gridcell"
-				aria-label="Drag to reorder row {dataIndex + 1}"
+				aria-label={reorderActive ? `Drag to reorder row ${dataIndex + 1}` : undefined}
 				onpointerdown={(e) => onRowPointerDown(e, dataIndex, visualIndex)}>
 				<svg
 					class="grip-dots"
@@ -3350,7 +3368,8 @@
 				corner-shape: squircle;
 				border-radius: calc(var(--radius-lg, 10px) * var(--squircle-ratio, 2));
 			}
-			box-shadow: 0 4px 12px rgb(0 0 0 / 0.1);
+			/* Light mode only; the border above separates it in dark mode */
+			box-shadow: 0 4px 12px light-dark(rgb(0 0 0 / 0.1), transparent);
 			z-index: 10;
 			overflow: hidden;
 		}
@@ -3573,7 +3592,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #1976d2);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
 			outline-offset: -2px;
 		}
 	}
@@ -3742,7 +3761,7 @@
 	}
 
 	.resize-handle:focus-visible .resize-line {
-		box-shadow: 0 0 0 2px var(--color-action, #1976d2);
+		box-shadow: 0 0 0 2px var(--focus-ring-color, var(--color-action, #1976d2));
 	}
 
 	/* Hover preview: the whole column boundary previews as a translucent 2px accent
@@ -4135,6 +4154,13 @@
 		fill: currentColor;
 		display: block;
 	}
+	/* Sorted: the column keeps its width, the grip goes away */
+	.grip-cell.inactive {
+		cursor: default;
+		.grip-dots {
+			visibility: hidden;
+		}
+	}
 
 	@media (prefers-reduced-motion: reduce) {
 		.cell-status.saved {
@@ -4196,7 +4222,7 @@
 		&:focus-visible {
 			box-shadow:
 				0 0 0 2px light-dark(var(--color-bg, #fff), var(--color-bg, #1a1a1a)),
-				0 0 0 4px var(--color-action, #1976d2);
+				0 0 0 4px var(--focus-ring-color, var(--color-action, #1976d2));
 		}
 	}
 
@@ -4291,7 +4317,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #1976d2);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
 			outline-offset: 1px;
 		}
 	}
@@ -4371,7 +4397,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #1976d2);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
 			outline-offset: -2px;
 			border-radius: 2px;
 		}
@@ -4551,8 +4577,8 @@
 		to {
 			transform: scale(1.015);
 			box-shadow:
-				0 10px 24px rgb(0 0 0 / 0.16),
-				0 3px 8px rgb(0 0 0 / 0.12);
+				0 10px 24px light-dark(rgb(0 0 0 / 0.16), transparent),
+				0 3px 8px light-dark(rgb(0 0 0 / 0.12), transparent);
 		}
 	}
 
@@ -4567,8 +4593,11 @@
 		z-index: 1000;
 		display: grid;
 		pointer-events: none;
-		filter: drop-shadow(0 18px 32px rgb(0 0 0 / 0.22))
-			drop-shadow(0 6px 12px rgb(0 0 0 / 0.16));
+		filter: drop-shadow(0 18px 32px light-dark(rgb(0 0 0 / 0.22), transparent))
+			drop-shadow(0 6px 12px light-dark(rgb(0 0 0 / 0.16), transparent));
+		/* Dark mode has no shadow, so a hairline separates the lifted rows */
+		outline: 1px solid light-dark(transparent, var(--color-border, #4b5563));
+		outline-offset: -1px;
 		border-radius: var(--table-radius, 14px);
 		@supports (corner-shape: squircle) {
 			corner-shape: squircle;
@@ -4579,7 +4608,7 @@
 	}
 
 	.drag-overlay.settling {
-		filter: drop-shadow(0 6px 14px rgb(0 0 0 / 0.12));
+		filter: drop-shadow(0 6px 14px light-dark(rgb(0 0 0 / 0.12), transparent));
 		transition: filter 300ms ease;
 	}
 
@@ -4646,7 +4675,7 @@
 		font-size: 0.75rem;
 		font-weight: 700;
 		font-variant-numeric: tabular-nums;
-		box-shadow: 0 2px 6px rgb(0 0 0 / 0.25);
+		box-shadow: 0 2px 6px light-dark(rgb(0 0 0 / 0.25), transparent);
 	}
 
 	.ghost-row {

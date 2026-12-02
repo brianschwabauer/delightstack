@@ -149,8 +149,8 @@ interface PanoramaHotspot {
 - **Arrow keys** pan the view, **+/-** zoom in/out
 - **Home** resets the view to the initial position
 - **Space** toggles auto-rotation pause
-- Hotspot buttons have `aria-label` set to the hotspot label or "Hotspot N"
+- Hotspot buttons have `aria-label` set to the hotspot label or "Hotspot N". Each pulses once the first time it appears, then stays still
 - Control buttons (zoom in, zoom out, fullscreen, reset) have descriptive `aria-label`
 - Focus-visible outlines on all interactive elements
 - Auto-rotation respects `prefers-reduced-motion`
-- Pauses rendering when the element is not visible (IntersectionObserver)
+- Draws only when something changes (interaction, auto-rotate, resize, image load) and not at all while off screen

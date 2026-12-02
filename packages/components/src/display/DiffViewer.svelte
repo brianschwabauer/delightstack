@@ -463,7 +463,7 @@
 		font-family: var(--diff-font, inherit);
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, currentcolor);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, currentcolor));
 			outline-offset: 2px;
 		}
 	}
@@ -471,7 +471,7 @@
 	@supports (corner-shape: squircle) {
 		.diff {
 			corner-shape: squircle;
-			border-radius: calc(var(--radius) * 2);
+			border-radius: calc(var(--radius) * var(--squircle-ratio, 2));
 		}
 	}
 
@@ -531,7 +531,7 @@
 
 	tbody tr {
 		&:focus-visible {
-			outline: 2px solid var(--color-action, currentcolor);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, currentcolor));
 			outline-offset: -2px;
 		}
 
@@ -715,7 +715,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, currentcolor);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, currentcolor));
 			outline-offset: -2px;
 		}
 	}

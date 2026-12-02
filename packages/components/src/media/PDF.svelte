@@ -87,6 +87,14 @@
 		 */
 		text_layer = true,
 
+		/**
+		 * URL of the pdf.js worker script. Defaults to the matching
+		 * `pdfjs-dist` build on unpkg; a strict Content-Security-Policy that
+		 * blocks that origin needs a self-hosted copy here (for example
+		 * `import worker_src from 'pdfjs-dist/build/pdf.worker.min.mjs?url'`).
+		 */
+		worker_src = undefined as string | undefined,
+
 		/** Element ID */
 		id = propId,
 
@@ -128,6 +136,7 @@
 		pixel_density?: number;
 		skeleton?: boolean;
 		text_layer?: boolean;
+		worker_src?: string;
 		id?: string;
 		class?: string;
 		element?: HTMLElement | undefined;
@@ -223,6 +232,11 @@
 		// themselves before mounting <PDF> — we only overwrite the placeholder.)
 		const workerOptions = (lib as { GlobalWorkerOptions: { workerSrc: string } })
 			.GlobalWorkerOptions;
+		if (workerOptions && worker_src) {
+			workerOptions.workerSrc = worker_src;
+			pdfjs_lib = lib;
+			return lib;
+		}
 		const cdnUrl = `https://unpkg.com/pdfjs-dist@${version}/build/pdf.worker.min.mjs`;
 		const isPlaceholder =
 			!workerOptions.workerSrc ||
@@ -239,7 +253,22 @@
 	/*  Document loading                                                   */
 	/* ------------------------------------------------------------------ */
 
+	// Each load gets a generation; a load that finds a newer one when it
+	// resumes after an await was superseded and must not touch state.
+	let load_generation = 0;
+	let loading_task: { destroy: () => Promise<void> } | undefined;
+
+	/** Supersedes any load in flight and frees the worker-side document */
+	function releaseDocument() {
+		load_generation++;
+		const task = loading_task;
+		loading_task = undefined;
+		// Destroying the loading task also destroys the document it produced
+		task?.destroy().catch(() => {});
+	}
+
 	async function loadDocument(source: string | ArrayBuffer | Uint8Array) {
+		const generation = ++load_generation;
 		loading = true;
 		error_message = '';
 		pdf_doc = undefined;
@@ -250,8 +279,10 @@
 
 		try {
 			const lib = (await loadPdfJs()) as Record<string, unknown>;
+			if (generation !== load_generation) return;
 			const getDocument = lib.getDocument as (params: Record<string, unknown>) => {
 				promise: Promise<unknown>;
+				destroy: () => Promise<void>;
 			};
 
 			const params: Record<string, unknown> = {};
@@ -261,7 +292,11 @@
 				params.data = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
 			}
 
-			const doc = await getDocument(params).promise;
+			const task = getDocument(params);
+			loading_task = task;
+			const doc = await task.promise;
+			// A superseded load's task was already destroyed by releaseDocument()
+			if (generation !== load_generation) return;
 			const typedDoc = doc as {
 				numPages: number;
 				getPage: (n: number) => Promise<unknown>;
@@ -282,6 +317,7 @@
 				const vp = typedPage.getViewport({ scale: 1, rotation });
 				infos.push({ width: vp.width, height: vp.height, rendered: false });
 			}
+			if (generation !== load_generation) return;
 			page_infos = infos;
 			page_elements = Array.from({ length: total_pages }, () => null);
 
@@ -290,9 +326,11 @@
 
 			// Extract text for search (skipped in single_page mode where there's no search UI)
 			if (searchable && !single_page) {
-				extractAllText(typedDoc);
+				extractAllText(typedDoc, generation);
 			}
 		} catch (err) {
+			// Destroying a superseded load rejects its promises; that is not an error
+			if (generation !== load_generation) return;
 			loading = false;
 			const e = err instanceof Error ? err : new DelightError(String(err));
 			error_message = e.message;
@@ -300,10 +338,13 @@
 		}
 	}
 
-	async function extractAllText(doc: {
-		numPages: number;
-		getPage: (n: number) => Promise<unknown>;
-	}) {
+	async function extractAllText(
+		doc: {
+			numPages: number;
+			getPage: (n: number) => Promise<unknown>;
+		},
+		generation: number,
+	) {
 		const texts: string[] = [];
 		for (let i = 1; i <= doc.numPages; i++) {
 			try {
@@ -318,6 +359,7 @@
 				texts.push('');
 			}
 		}
+		if (generation !== load_generation) return;
 		page_texts = texts;
 	}
 
@@ -345,7 +387,13 @@
 	async function renderPageImpl(page_num: number) {
 		if (!pdf_doc) return;
 		const typedDoc = pdf_doc as { getPage: (n: number) => Promise<unknown> };
-		const pg = await typedDoc.getPage(page_num);
+		let pg: unknown;
+		try {
+			pg = await typedDoc.getPage(page_num);
+		} catch {
+			// the document was destroyed (src changed or unmounted) mid-render
+			return;
+		}
 		const typedPage = pg as {
 			getViewport: (opts: { scale: number; rotation: number }) => {
 				width: number;
@@ -882,18 +930,22 @@
 			return;
 		}
 		loadDocument(src);
+		return () => releaseDocument();
 	});
 
 	// Setup intersection observer after pages mount
 	$effect(() => {
 		if (total_pages > 0 && pages_container && page_elements.length > 0) {
 			// Wait for elements to be in DOM
+			let disconnect: (() => void) | undefined;
 			const timer = setTimeout(() => {
-				const cleanup = setupObserver();
+				disconnect = setupObserver();
 				applyFit();
-				return cleanup;
 			}, 50);
-			return () => clearTimeout(timer);
+			return () => {
+				clearTimeout(timer);
+				disconnect?.();
+			};
 		}
 	});
 
@@ -1385,7 +1437,7 @@
 	}
 
 	.pdf-container:focus-visible {
-		outline: 2px solid var(--color-action, #3b82f6);
+		outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
 		outline-offset: -2px;
 	}
 
@@ -1433,7 +1485,7 @@
 			color: var(--color-text, light-dark(#1e293b, #e2e8f0));
 
 			&:focus {
-				outline: 2px solid var(--color-action, #3b82f6);
+				outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
 				outline-offset: -1px;
 			}
 		}
@@ -1525,7 +1577,7 @@
 			color: var(--color-text, light-dark(#1e293b, #e2e8f0));
 
 			&:focus {
-				outline: 2px solid var(--color-action, #3b82f6);
+				outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
 				outline-offset: -1px;
 			}
 		}
@@ -1607,8 +1659,8 @@
 		max-height: 100%;
 		object-fit: contain;
 		box-shadow:
-			0 1px 3px rgb(0 0 0 / 0.12),
-			0 1px 2px rgb(0 0 0 / 0.08);
+			0 1px 3px light-dark(rgb(0 0 0 / 0.12), transparent),
+			0 1px 2px light-dark(rgb(0 0 0 / 0.08), transparent);
 	}
 
 	/* ── Page ─────────────────────────────────────────────────── */
@@ -1616,8 +1668,8 @@
 	.pdf-page {
 		position: relative;
 		box-shadow:
-			0 1px 3px rgb(0 0 0 / 0.12),
-			0 1px 2px rgb(0 0 0 / 0.08);
+			0 1px 3px light-dark(rgb(0 0 0 / 0.12), transparent),
+			0 1px 2px light-dark(rgb(0 0 0 / 0.08), transparent);
 		background: white;
 		flex-shrink: 0;
 	}
@@ -1742,7 +1794,7 @@
 			max-width: 100%;
 			background: #ffffff;
 			border-radius: 3px;
-			box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+			box-shadow: 0 2px 12px light-dark(rgb(0 0 0 / 0.18), transparent);
 			display: flex;
 			flex-direction: column;
 			gap: 0.85rem;

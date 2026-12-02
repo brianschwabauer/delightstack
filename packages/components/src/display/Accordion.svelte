@@ -151,7 +151,9 @@
 	/* ------------------------------------------------------------------ */
 	const accordion = getContext<AccordionContext | undefined>('accordion');
 
-	const itemValue = $derived(typeof value === 'string' ? value : '');
+	// An item without a value falls back to its own id; '' would match the
+	// container's empty value and every valueless item would open together.
+	const itemValue = $derived(typeof value === 'string' && value !== '' ? value : id);
 	const isOpen = $derived(accordion ? accordion.isOpen(itemValue) : false);
 	const isDisabled = $derived(accordion ? accordion.disabled || disabled : disabled);
 	const isDense = $derived(accordion ? accordion.dense : dense);
@@ -366,7 +368,7 @@
 				scale 200ms ease;
 
 			&:focus-visible {
-				box-shadow: inset 0 0 0 2px var(--color-accent, #1976d2);
+				box-shadow: inset 0 0 0 2px var(--focus-ring-color, var(--color-action, #1976d2));
 				border-radius: 4px;
 			}
 

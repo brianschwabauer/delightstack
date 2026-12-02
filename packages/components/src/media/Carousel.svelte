@@ -29,6 +29,7 @@
 		normalizeWheel,
 		pickLargestSrc,
 		type Point,
+		prefersReducedMotion,
 		type Pointer,
 		type Transform,
 	} from './carousel.js';
@@ -605,7 +606,7 @@
 					// ignore (e.g. media not yet attached)
 				}
 			}
-			const el = getElementAtIndex(index);
+			const el = getElementAtIndex(i);
 			if (!el) return;
 			el.getAnimations().forEach((animation) => {
 				try {
@@ -902,7 +903,7 @@
 		dismissing = 0;
 
 		list.forEach((item, i) => {
-			const el = getElementAtIndex(index);
+			const el = getElementAtIndex(i);
 			if (!el) return;
 			el.getAnimations().forEach((animation) => {
 				try {
@@ -945,7 +946,7 @@
 
 	/** Animates the current item if the animation prop is set */
 	async function startItemAnimation() {
-		if (animation === 'zoom') {
+		if (animation === 'zoom' && !prefersReducedMotion()) {
 			const pageEl = getElementAtIndex(index, page);
 			if (pageEl) {
 				await animateElement(pageEl, {
@@ -1232,12 +1233,15 @@
 			const fromX = fromMatrix.e;
 			const toX = offset * -viewportW;
 			let destroyed = false;
+			const reduce_motion = prefersReducedMotion();
 			destroySafariAnimation();
 			destroySafariAnimation = () => (destroyed = true);
 			if (!transitioning) transitioning = true;
 			function nextFrame() {
 				if (destroyed) return;
-				const progress = Math.min(1, (Date.now() - start) / duration!);
+				const progress = reduce_motion
+					? 1
+					: Math.min(1, (Date.now() - start) / duration!);
 				const easingProgress = type === 'reset' ? backOut(progress) : circOut(progress);
 				const x = fromX + (toX - fromX) * easingProgress;
 				if (progress < 1) {
@@ -1284,11 +1288,12 @@
 			const fromY = fromMatrix.f;
 			const toY = pageIndex * -viewportH;
 			let destroyed = false;
+			const reduce_motion = prefersReducedMotion();
 			destroySafariAnimation();
 			destroySafariAnimation = () => (destroyed = true);
 			function nextFrame() {
 				if (destroyed) return;
-				const progress = Math.min(1, (Date.now() - start) / duration);
+				const progress = reduce_motion ? 1 : Math.min(1, (Date.now() - start) / duration);
 				const easingProgress = type === 'reset' ? backOut(progress) : circOut(progress);
 				const y = fromY + (toY - fromY) * easingProgress;
 				if (progress < 1) {
@@ -1940,6 +1945,7 @@
 	function onKeyDownEvent(e: KeyboardEvent) {
 		const keys = [' ', 'ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', '=', '-'];
 		if (!keys.includes(e.key)) return;
+		if (e.defaultPrevented || keyBelongsToTarget(e)) return;
 		e.preventDefault();
 		e.stopPropagation();
 		if (list[index]?.type === 'video' && e.key === ' ') {
@@ -1956,6 +1962,54 @@
 		if (e.key === 'ArrowLeft') return left();
 		if (e.key === 'ArrowUp') return up();
 		if (e.key === 'ArrowDown') return down();
+	}
+
+	/** Roles whose element handles arrows and/or Space itself */
+	const INTERACTIVE_ROLES = new Set([
+		'button',
+		'checkbox',
+		'combobox',
+		'grid',
+		'gridcell',
+		'link',
+		'listbox',
+		'menu',
+		'menubar',
+		'menuitem',
+		'menuitemcheckbox',
+		'menuitemradio',
+		'option',
+		'radio',
+		'radiogroup',
+		'scrollbar',
+		'searchbox',
+		'slider',
+		'spinbutton',
+		'switch',
+		'tab',
+		'tablist',
+		'textbox',
+		'tree',
+		'treegrid',
+		'treeitem',
+	]);
+
+	/**
+	 * True when the focused control owns this key: a video's seek slider wants
+	 * its arrows and a button wants its Space. Arrows on a plain button still
+	 * navigate, since a button does nothing with them.
+	 */
+	function keyBelongsToTarget(e: KeyboardEvent) {
+		const target = e.target;
+		if (!(target instanceof HTMLElement)) return false;
+		if (target.isContentEditable) return true;
+		const tag = target.tagName;
+		const role = target.getAttribute('role');
+		const is_plain_button = (tag === 'BUTTON' && !role) || role === 'button';
+		if (is_plain_button) return e.key === ' ';
+		if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+		if (tag === 'A' && target.hasAttribute('href')) return true;
+		return !!role && INTERACTIVE_ROLES.has(role);
 	}
 
 	/** Handles when a full-res image is loaded */
@@ -2053,7 +2107,13 @@
 	onDestroy(() => destroyEventListeners());
 
 	$effect(() => {
-		document.body.style.userSelect = dragging ? 'none' : '';
+		if (!dragging) return;
+		// Restore whatever was there, so a drag never clears another component's lock
+		const previous = document.body.style.userSelect;
+		document.body.style.userSelect = 'none';
+		return () => {
+			document.body.style.userSelect = previous;
+		};
 	});
 </script>
 

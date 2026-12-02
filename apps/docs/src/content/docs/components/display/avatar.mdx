@@ -160,8 +160,6 @@ ${'  '}tooltip="Alice Johnson - Online"
 
 - `name` prop auto-generates `alt` text on the image element
 - Decorative avatars (no name) use `alt=""`
-- Status indicator has `aria-label` (e.g., "Online")
-- Badge has `aria-label` (e.g., "5 notifications")
+- Status and badge are part of the avatar's own accessible name (e.g., "Ada Lovelace, online, 5 notifications"), since `role="img"` and `role="button"` hide their children
 - Interactive avatars (with `onclick`) receive `role="button"`, are focusable, and support Enter/Space activation
 - Focus ring is visible on keyboard navigation
-- Respects `prefers-reduced-motion` for pulse animation on online status

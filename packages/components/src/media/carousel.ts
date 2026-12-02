@@ -205,20 +205,37 @@ export function extractMatrixTransform(matrix: DOMMatrix) {
 	return { scale, x: matrix.e / scale, y: matrix.f / scale };
 }
 
+/** True when the user asked the OS for reduced motion */
+export function prefersReducedMotion() {
+	return (
+		typeof matchMedia === 'function' &&
+		matchMedia('(prefers-reduced-motion: reduce)').matches
+	);
+}
+
 /** Animates the target element to the given transform matrix. Returns a promise that resolves when complete */
 export async function animateElement(
 	element?: HTMLElement,
 	options?: KeyframeAnimationOptions & ElementAnimationOptions,
 ): Promise<void> {
 	if (!element) return;
+	const reduce = prefersReducedMotion();
 	element.getAnimations().forEach((animation) => {
 		try {
 			animation.commitStyles();
+			if (reduce) animation.cancel();
 		} catch {
 			// ignore
 		}
 	});
 	const matrix = options?.transform || createMatrix();
+	if (reduce) {
+		// Land on the end state in one frame, the same inline styles the
+		// animated path leaves behind after commitStyles().
+		element.style.transform = typeof matrix === 'string' ? matrix : matrix.toString();
+		if (options?.opacity !== undefined) element.style.opacity = `${options.opacity}`;
+		return;
+	}
 	const animation = element.animate(
 		[
 			{

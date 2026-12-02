@@ -66,6 +66,19 @@
 		onchange = undefined as ((value: boolean) => void) | undefined,
 
 		/**
+		 * ARIA role for the row's own control (the `<button>`/`<a>` of a
+		 * `button` list), e.g. `'option'` when the list is a listbox. The `<li>`
+		 * then becomes `role="none"` so the control belongs to the listbox.
+		 */
+		item_role = undefined as string | undefined,
+
+		/** `id` of the row's own control (the `<button>`/`<a>`), e.g. for `aria-activedescendant` */
+		item_id = undefined as string | undefined,
+
+		/** `aria-selected` on the row's own control (the `<button>`/`<a>`), for `role="option"` rows */
+		item_selected = undefined as boolean | undefined,
+
+		/**
 		 * The function to call when the list item is clicked.
 		 * If it returns a promise, the row manages its own loading feedback:
 		 * - A spinner appears only if the promise is still pending after ~100ms
@@ -266,6 +279,7 @@
 		{id}
 		bind:this={element}
 		class:active={checked || active}
+		role={item_role ? 'none' : undefined}
 		style:--level={context.level}>
 		{#if context.type === 'checkbox'}
 			<label for="checkbox-{id}" {@attach ripple(ripple_options)}>
@@ -277,7 +291,7 @@
 					name={id}
 					disabled={context.disabled || disabled}
 					{checked}
-					onchange={() => onchange?.(checked)} />
+					onchange={(e) => onchange?.(e.currentTarget.checked)} />
 				<!-- Presentational only: the hidden native input above owns
 				     interaction, focus and a11y. `inert` keeps the Checkbox from
 				     becoming a second focusable/clickable control. -->
@@ -298,7 +312,7 @@
 					name={id}
 					disabled={context.disabled || disabled}
 					{checked}
-					onchange={() => onchange?.(checked)} />
+					onchange={(e) => onchange?.(e.currentTarget.checked)} />
 				<!-- Presentational only: the hidden native input above owns
 				     interaction, focus and a11y (List's change delegation treats it
 				     like a checkbox). `inert` keeps the Toggle from becoming a
@@ -319,7 +333,7 @@
 					disabled={context.disabled || disabled}
 					id="radio-{id}"
 					name={context.id}
-					onchange={() => onchange?.(checked)}
+					onchange={(e) => onchange?.(e.currentTarget.checked)}
 					{checked} />
 				<span class="control" inert>
 					<Radio
@@ -332,6 +346,9 @@
 			{#if href}
 				<a
 					aria-disabled={context.disabled || disabled}
+					role={item_role}
+					id={item_id}
+					aria-selected={item_selected}
 					{href}
 					{target}
 					{@attach ripple(ripple_options)}>
@@ -341,6 +358,9 @@
 				<button
 					type="button"
 					disabled={context.disabled || disabled}
+					role={item_role}
+					id={item_id}
+					aria-selected={item_selected}
 					aria-busy={isLoading ? 'true' : null}
 					onclick={handleClick}
 					{@attach ripple(ripple_options)}>
@@ -621,12 +641,12 @@
 	}
 	/* Keyboard focus ring, driven by the hidden native input's focus state */
 	label:has(input:focus-visible) .control :global(.indicator-wrapper) {
-		box-shadow: 0 0 0 2px var(--color-border-active);
+		box-shadow: 0 0 0 2px var(--focus-ring-color, var(--color-action));
 		border-radius: 50%;
 	}
 	/* Same ring for toggle mode, following the Toggle's pill-shaped track */
 	label:has(input:focus-visible) .control :global(.toggle .track) {
-		box-shadow: 0 0 0 2px var(--color-border-active);
+		box-shadow: 0 0 0 2px var(--focus-ring-color, var(--color-action));
 	}
 	.text-content {
 		position: relative;
@@ -808,7 +828,7 @@
 						(var(--_radius) - var(--border-inset)) * var(--squircle-ratio, 2)
 					);
 				}
-				border: solid 1px var(--color-border-active);
+				border: solid 1px var(--focus-ring-color, var(--color-action));
 			}
 		}
 	}

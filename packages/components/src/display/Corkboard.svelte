@@ -394,7 +394,8 @@
 <!-- The plain-list shape for rows that carry controls: the focus holder is the
      board, the cursor is `aria-current`, and every key is handled here — which
      is why the group takes a tabindex and the listeners. -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
 	{id}
 	class="corkboard {class_name}"
@@ -416,7 +417,8 @@
 			ondrop={onDrop}
 			ondragend={clearDrag}>
 			{#each cards as item, index (item.id)}
-				<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_click_events_have_key_events -->
+				<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+				<!-- svelte-ignore a11y_click_events_have_key_events -->
 				<li
 					data-card={item.id}
 					animate:flip={FLIP}
@@ -451,7 +453,7 @@
 		display: block;
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #1976d2);
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
 			outline-offset: 2px;
 			border-radius: 4px;
 		}
@@ -475,7 +477,7 @@
 
 		@supports (corner-shape: squircle) {
 			corner-shape: squircle;
-			border-radius: calc(var(--_radius) * 2);
+			border-radius: calc(var(--_radius) * var(--squircle-ratio, 2));
 		}
 
 		&.cursor {

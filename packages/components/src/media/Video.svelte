@@ -164,6 +164,14 @@
 		/** Caption/subtitle tracks */
 		captions = [] as Track[],
 
+		/**
+		 * CORS mode for the video and its tracks. `'anonymous'` lets the
+		 * thumbnails and captions read cross-origin files, but a cross-origin
+		 * source served without CORS headers then fails to load: pass `null`
+		 * for those.
+		 */
+		crossorigin = 'anonymous' as 'anonymous' | 'use-credentials' | null,
+
 		/** URL to a WebVTT thumbnail track. Each cue's text should be the URL
 		 *  of a sprite image, optionally suffixed with `#xywh=x,y,w,h` to point
 		 *  at a region of a sprite sheet. When provided, hovering the seek bar
@@ -235,6 +243,7 @@
 		aspect_ratio?: string;
 		preload?: 'auto' | 'metadata' | 'none';
 		captions?: Track[];
+		crossorigin?: 'anonymous' | 'use-credentials' | null;
 		thumbnails?: string;
 		skeleton?: boolean;
 		id?: string;
@@ -630,10 +639,16 @@
 
 	function toggleFullscreen() {
 		if (!element) return;
-		if (!document.fullscreenElement) {
+		if (document.fullscreenElement) {
+			document.exitFullscreen?.().catch(() => {});
+		} else if (typeof element.requestFullscreen === 'function') {
 			element.requestFullscreen().catch(() => {});
 		} else {
-			document.exitFullscreen().catch(() => {});
+			// iPhone Safari has no element fullscreen, only the native video player's
+			const webkit_player = player as
+				| (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+				| undefined;
+			webkit_player?.webkitEnterFullscreen?.();
 		}
 	}
 
@@ -646,15 +661,34 @@
 		}
 	}
 
-	function toggleCaptions() {
+	/**
+	 * Shows one caption track, or none. The pick is the track marked default,
+	 * else the first in the page's language, else the first; showing several
+	 * at once stacks their cues on top of each other.
+	 */
+	function applyCaptions(on: boolean) {
 		if (!player) return;
-		captions_active = !captions_active;
-		for (let i = 0; i < player.textTracks.length; i++) {
-			const track = player.textTracks[i];
-			if (track.kind === 'captions' || track.kind === 'subtitles') {
-				track.mode = captions_active ? 'showing' : 'hidden';
-			}
-		}
+		const list = player.textTracks;
+		const tracks = Array.from({ length: list.length }, (_, i) => list[i]).filter(
+			(track) => track.kind === 'captions' || track.kind === 'subtitles',
+		);
+		const elements = Array.from(player.querySelectorAll('track'));
+		const lang = (document.documentElement.lang || '').toLowerCase().split('-')[0];
+		const chosen = on
+			? (tracks.find((track) =>
+					elements.some((el) => el.track === track && el.default),
+				) ??
+				(lang
+					? tracks.find((track) => track.language.toLowerCase().split('-')[0] === lang)
+					: undefined) ??
+				tracks[0])
+			: undefined;
+		for (const track of tracks) track.mode = track === chosen ? 'showing' : 'hidden';
+		captions_active = !!chosen;
+	}
+
+	function toggleCaptions() {
+		applyCaptions(!captions_active);
 	}
 
 	function selectQuality(index: number) {
@@ -1158,19 +1192,8 @@
 	// --- Enable default captions ---
 	$effect(() => {
 		if (!player) return;
-		for (let i = 0; i < player.textTracks.length; i++) {
-			const track = player.textTracks[i];
-			if (track.kind === 'captions' || track.kind === 'subtitles') {
-				// Check if this track was marked as default
-				const caption = captions[i];
-				if (caption?.default) {
-					track.mode = 'showing';
-					captions_active = true;
-				} else {
-					track.mode = 'hidden';
-				}
-			}
-		}
+		if (captions.some((caption) => caption.default)) applyCaptions(true);
+		else applyCaptions(false);
 	});
 
 	// --- Close menus on outside click ---
@@ -1259,7 +1282,7 @@
 		{preload}
 		muted={is_muted}
 		playsinline
-		crossorigin="anonymous"
+		{crossorigin}
 		onclick={togglePlay}
 		onplay={handleVideoPlay}
 		onpause={handleVideoPause}
@@ -2060,7 +2083,23 @@
 		left: 0;
 		right: 0;
 		z-index: 10;
-		background: linear-gradient(transparent, rgba(0, 0, 0, 0.7));
+		/* Eased (smoothstep over 13 stops): a linear fade ends in a visible band over the picture */
+		background: linear-gradient(
+			to bottom,
+			rgb(0 0 0 / 0) 0%,
+			rgb(0 0 0 / 0.0138) 8.33%,
+			rgb(0 0 0 / 0.0519) 16.67%,
+			rgb(0 0 0 / 0.1094) 25%,
+			rgb(0 0 0 / 0.1815) 33.33%,
+			rgb(0 0 0 / 0.2633) 41.67%,
+			rgb(0 0 0 / 0.35) 50%,
+			rgb(0 0 0 / 0.4367) 58.33%,
+			rgb(0 0 0 / 0.5185) 66.67%,
+			rgb(0 0 0 / 0.5906) 75%,
+			rgb(0 0 0 / 0.6481) 83.33%,
+			rgb(0 0 0 / 0.6862) 91.67%,
+			rgb(0 0 0 / 0.7) 100%
+		);
 		padding: 40px 0 0;
 		transition: opacity 150ms var(--ease-out, ease);
 		opacity: 0;
@@ -2098,10 +2137,23 @@
 	   so there's no visible band across the picture. */
 	.controls:has(.title) {
 		padding-top: 72px;
+		/* Smoothstep from 0 to 0.78 passes ~0.45 at 55%, the same mid-point the
+		   title needs, without the kink a three-stop linear fade has there. */
 		background: linear-gradient(
-			transparent,
-			rgba(0, 0, 0, 0.45) 55%,
-			rgba(0, 0, 0, 0.78)
+			to bottom,
+			rgb(0 0 0 / 0) 0%,
+			rgb(0 0 0 / 0.0153) 8.33%,
+			rgb(0 0 0 / 0.0578) 16.67%,
+			rgb(0 0 0 / 0.1219) 25%,
+			rgb(0 0 0 / 0.2022) 33.33%,
+			rgb(0 0 0 / 0.2934) 41.67%,
+			rgb(0 0 0 / 0.39) 50%,
+			rgb(0 0 0 / 0.4866) 58.33%,
+			rgb(0 0 0 / 0.5778) 66.67%,
+			rgb(0 0 0 / 0.6581) 75%,
+			rgb(0 0 0 / 0.7222) 83.33%,
+			rgb(0 0 0 / 0.7647) 91.67%,
+			rgb(0 0 0 / 0.78) 100%
 		);
 	}
 

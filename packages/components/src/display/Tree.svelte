@@ -177,6 +177,21 @@
 
 	const tree = $derived(isFlat(data) ? buildTreeFromFlat(data) : data);
 
+	/** Cache of lazily loaded children keyed by node ID */
+	let lazy_cache = $state(new Map<string, TreeNode[]>());
+	let loading_ids = $state(new Set<string>());
+	/** Nodes whose `load_children` rejected; they show a retry row */
+	let load_failed_ids = $state(new Set<string>());
+
+	/**
+	 * A node's children, lazily loaded ones included. Every walk over the tree
+	 * goes through this, so a loaded branch is as navigable, filterable and
+	 * selectable as one handed in with `data`.
+	 */
+	function childrenOf(node: TreeNode): TreeNode[] {
+		return lazy_cache.get(node.id) ?? node.children ?? [];
+	}
+
 	/* ------------------------------------------------------------------ */
 	/*  Node ID lookup map                                                */
 	/* ------------------------------------------------------------------ */
@@ -184,7 +199,7 @@
 	function buildNodeMap(nodes: TreeNode[], map: Map<string, TreeNode>) {
 		for (const node of nodes) {
 			map.set(node.id, node);
-			if (node.children) buildNodeMap(node.children, map);
+			buildNodeMap(childrenOf(node), map);
 		}
 	}
 
@@ -205,7 +220,7 @@
 	) {
 		for (const node of nodes) {
 			map.set(node.id, parent);
-			if (node.children) buildParentMap(node.children, node, map);
+			buildParentMap(childrenOf(node), node, map);
 		}
 	}
 
@@ -225,10 +240,7 @@
 
 	function subtreeMatchesFilter(node: TreeNode, term: string): boolean {
 		if (nodeMatchesFilter(node, term)) return true;
-		if (node.children) {
-			return node.children.some((c) => subtreeMatchesFilter(c, term));
-		}
-		return false;
+		return childrenOf(node).some((c) => subtreeMatchesFilter(c, term));
 	}
 
 	const filter_term = $derived(filter?.toLowerCase().trim() ?? '');
@@ -250,9 +262,7 @@
 					parent = parent_map.get(parent.id) ?? null;
 				}
 				// Include matching children too
-				if (node.children) {
-					for (const c of node.children) collect(c);
-				}
+				for (const c of childrenOf(node)) collect(c);
 			}
 			return matches;
 		}
@@ -267,12 +277,9 @@
 		const ids = new Set<string>();
 		function walk(node: TreeNode) {
 			if (!visible_ids!.has(node.id)) return;
-			if (node.children && node.children.some((c) => visible_ids!.has(c.id))) {
-				ids.add(node.id);
-			}
-			if (node.children) {
-				for (const c of node.children) walk(c);
-			}
+			const children = childrenOf(node);
+			if (children.some((c) => visible_ids!.has(c.id))) ids.add(node.id);
+			for (const c of children) walk(c);
 		}
 		for (const n of tree) walk(n);
 		return ids;
@@ -286,10 +293,6 @@
 	/* ------------------------------------------------------------------ */
 	/*  Expand / Collapse                                                 */
 	/* ------------------------------------------------------------------ */
-
-	/** Cache of lazily loaded children keyed by node ID */
-	let lazy_cache = $state(new Map<string, TreeNode[]>());
-	let loading_ids = $state(new Set<string>());
 
 	function isExpanded(node_id: string): boolean {
 		if (is_filtering && filter_expanded_ids.has(node_id)) return true;
@@ -312,30 +315,42 @@
 		return children.filter((c) => isNodeVisible(c));
 	}
 
-	async function toggleExpand(node: TreeNode) {
-		if (node.disabled) return;
-		const was_expanded = isExpanded(node.id);
+	/** Opens a node, loading its children first when they are lazy */
+	async function expandNode(node: TreeNode) {
+		if (node.disabled || isExpanded(node.id)) return;
+		// A second click while the first load is running must not load twice
+		if (loading_ids.has(node.id)) return;
 
-		if (!was_expanded && hasLoadableChildren(node)) {
-			loading_ids.add(node.id);
-			loading_ids = new Set(loading_ids);
+		if (hasLoadableChildren(node)) {
+			loading_ids = new Set(loading_ids).add(node.id);
+			if (load_failed_ids.has(node.id)) {
+				const failed = new Set(load_failed_ids);
+				failed.delete(node.id);
+				load_failed_ids = failed;
+			}
 			try {
 				const children = await load_children!(node);
-				lazy_cache.set(node.id, children);
-				lazy_cache = new Map(lazy_cache);
+				lazy_cache = new Map(lazy_cache).set(node.id, children);
+			} catch {
+				// Stay collapsed and offer a retry under the node
+				load_failed_ids = new Set(load_failed_ids).add(node.id);
+				return;
 			} finally {
-				loading_ids.delete(node.id);
-				loading_ids = new Set(loading_ids);
+				const loading = new Set(loading_ids);
+				loading.delete(node.id);
+				loading_ids = loading;
 			}
 		}
 
-		if (was_expanded) {
-			expanded = expanded.filter((id) => id !== node.id);
-		} else {
-			expanded = [...expanded, node.id];
-		}
+		if (!expanded.includes(node.id)) expanded = [...expanded, node.id];
+		onexpand?.({ node, expanded: true });
+	}
 
-		onexpand?.({ node, expanded: !was_expanded });
+	async function toggleExpand(node: TreeNode) {
+		if (node.disabled) return;
+		if (!isExpanded(node.id)) return expandNode(node);
+		expanded = expanded.filter((id) => id !== node.id);
+		onexpand?.({ node, expanded: false });
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -494,21 +509,10 @@
 
 	function getAllDescendantIds(node: TreeNode): string[] {
 		const ids: string[] = [];
-		if (node.children) {
-			for (const c of node.children) {
-				if (!c.disabled) {
-					ids.push(c.id);
-					ids.push(...getAllDescendantIds(c));
-				}
-			}
-		}
-		const cached = lazy_cache.get(node.id);
-		if (cached) {
-			for (const c of cached) {
-				if (!c.disabled) {
-					ids.push(c.id);
-					ids.push(...getAllDescendantIds(c));
-				}
+		for (const c of childrenOf(node)) {
+			if (!c.disabled) {
+				ids.push(c.id);
+				ids.push(...getAllDescendantIds(c));
 			}
 		}
 		return ids;
@@ -1009,14 +1013,9 @@
 				if (current_node) {
 					const parent = parent_map.get(current_node.id);
 					const siblings = parent ? getVisibleChildren(parent) : tree;
-					const ids_to_expand = siblings
-						.filter(
-							(s: TreeNode) =>
-								(hasChildren(s) || hasLoadableChildren(s)) && !isExpanded(s.id),
-						)
-						.map((s: TreeNode) => s.id);
-					if (ids_to_expand.length > 0) {
-						expanded = [...expanded, ...ids_to_expand];
+					// Through expandNode, so lazy siblings load instead of opening empty
+					for (const sibling of siblings) {
+						if (hasChildren(sibling) || hasLoadableChildren(sibling)) expandNode(sibling);
 					}
 				}
 				break;
@@ -1446,6 +1445,25 @@
 				{/if}
 			</div>
 
+			{#if load_failed_ids.has(node.id)}
+				<div
+					class="load-error"
+					role="alert"
+					style:padding-left="calc({level} * var(--_indent))">
+					<span>Couldn't load</span>
+					<!-- Its own Enter/Space: the tree's key handler would claim them -->
+					<button
+						type="button"
+						class="retry"
+						onclick={() => expandNode(node)}
+						onkeydown={(e) => {
+							if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
+						}}>
+						Retry
+					</button>
+				</div>
+			{/if}
+
 			<!-- Children container with grid expand animation -->
 			{#if has_kids && children.length > 0 && mounted_ids.has(node.id)}
 				<div class="children" class:show={shown_ids.has(node.id)}>
@@ -1492,7 +1510,7 @@
 		   suppresses Chromium's modifier-held-click :focus-visible match so
 		   ctrl/shift multi-select clicks don't flash the container outline. */
 		&:focus-visible:not(.pointer-focus) {
-			box-shadow: inset 0 0 0 2px var(--color-action, #1976d2);
+			box-shadow: inset 0 0 0 2px var(--focus-ring-color, var(--color-action, #1976d2));
 			border-radius: 8px;
 			@supports (corner-shape: squircle) {
 				corner-shape: squircle;
@@ -1912,7 +1930,23 @@
 		.node
 		> .children
 		> :global(ul > .node:first-child:not(:last-child))::before {
-		mask-image: linear-gradient(to bottom, transparent, #000 0.5rem);
+		/* Eased (smoothstep, 13 stops): a linear fade ends in a visible step */
+		mask-image: linear-gradient(
+			to bottom,
+			rgb(0 0 0 / 0) 0rem,
+			rgb(0 0 0 / 0.0197) 0.0417rem,
+			rgb(0 0 0 / 0.0741) 0.0833rem,
+			rgb(0 0 0 / 0.1563) 0.125rem,
+			rgb(0 0 0 / 0.2593) 0.1667rem,
+			rgb(0 0 0 / 0.3762) 0.2083rem,
+			rgb(0 0 0 / 0.5) 0.25rem,
+			rgb(0 0 0 / 0.6238) 0.2917rem,
+			rgb(0 0 0 / 0.7407) 0.3333rem,
+			rgb(0 0 0 / 0.8438) 0.375rem,
+			rgb(0 0 0 / 0.9259) 0.4167rem,
+			rgb(0 0 0 / 0.9803) 0.4583rem,
+			rgb(0 0 0 / 1) 0.5rem
+		);
 	}
 
 	.tree.show-lines .node > .children.show > :global(ul > .node:not(:last-child))::before,
@@ -1935,6 +1969,26 @@
 			rgb(from var(--color-action, #5c9ce6) r g b / 0.55)
 		);
 		transition: none;
+	}
+
+	/* Shown under a node whose load_children rejected */
+	.load-error {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding-block: 0.25rem;
+		font-size: var(--text-sm, 0.875rem);
+		color: var(--color-text-muted, #6b7280);
+
+		.retry {
+			border: none;
+			background: none;
+			padding: 0;
+			font: inherit;
+			color: var(--color-action, #1976d2);
+			text-decoration: underline;
+			cursor: pointer;
+		}
 	}
 
 	/* ========== Drag-and-Drop Indicators ========== */

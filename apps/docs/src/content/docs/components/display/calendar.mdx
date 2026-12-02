@@ -223,16 +223,16 @@ interface MarkedDate {
 ## Accessibility
 
 - Calendar container has `role="group"` with `aria-label="Calendar"`
-- Day grid has `role="grid"` with `aria-label="Calendar dates"`
+- Day grid has `role="grid"` with `aria-label="Calendar dates"`, containing a header row and one `role="row"` per week
 - Weekday headers use `role="columnheader"`
-- Each day cell is a `<button>` with `role="gridcell"`, `aria-selected`, and `aria-disabled`
+- Each day cell is a `<button>` with `role="gridcell"`, `aria-selected`, and `aria-disabled`. Disabled days stay focusable so keyboard focus can pass over them, but cannot be selected
 - Today and event information included in each cell's `aria-label`
 - Month/year header uses `aria-live="polite"` for screen reader announcements
 - Navigation buttons have `aria-label` ("Previous month", "Next month")
 - Time slots panel has `role="listbox"` with `role="option"` on each slot
 - Full keyboard navigation:
   - **Arrow keys** move focus between days
-  - **Page Up / Page Down** moves by month (with Shift, by year)
+  - **Page Up / Page Down** moves by month (with Shift, by year), landing on the last day of a shorter month rather than spilling into the next
   - **Home / End** moves to start/end of week
   - **Enter / Space** selects the focused date
 - Focus wraps across month boundaries automatically

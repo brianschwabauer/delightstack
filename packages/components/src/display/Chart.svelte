@@ -28,7 +28,7 @@
 		/** Data to display */
 		data,
 
-		/** Chart height in pixels */
+		/** Height of the plot area in pixels (the legend sits below it) */
 		height = 300,
 
 		/** Custom color palette */
@@ -61,6 +61,12 @@
 		/** Loading skeleton */
 		skeleton = false,
 
+		/**
+		 * Formats values on the value axis and in tooltips. Without it, axis ticks
+		 * abbreviate (1.2K, 3M) and tooltips show the full localized number.
+		 */
+		format_value = undefined as ((value: number) => string) | undefined,
+
 		/** Element ID */
 		id = propId,
 
@@ -80,6 +86,7 @@
 		show_points?: boolean;
 		inner_radius?: number;
 		skeleton?: boolean;
+		format_value?: (value: number) => string;
 		id?: string;
 		class?: string;
 	} = $props();
@@ -699,30 +706,179 @@
 		return segments;
 	});
 
+	/* ── Data marks (tooltip + keyboard targets) ───────────────── */
+
+	/**
+	 * Every point, bar or slice in reading order (category first, then series),
+	 * with the spot its tooltip anchors to in plot coordinates. Pointer and
+	 * keyboard both show tooltips from this list.
+	 */
+	interface Mark {
+		x: number;
+		y: number;
+		label: string;
+		dataset: string;
+		value_text: string;
+	}
+
+	function formatValue(value: number): string {
+		return format_value ? format_value(value) : value.toLocaleString();
+	}
+
+	const marks = $derived.by((): Mark[] => {
+		if (type === 'line' || type === 'area') {
+			const result: Mark[] = [];
+			for (let i = 0; i < data.labels.length; i++) {
+				for (const ds of line_datasets) {
+					const pt = ds.points[i];
+					if (!pt) continue;
+					result.push({
+						x: pt.x,
+						y: pt.y,
+						label: data.labels[i],
+						dataset: ds.label,
+						value_text: formatValue(ds.values[i] ?? 0),
+					});
+				}
+			}
+			return result;
+		}
+		if (type === 'bar') {
+			return bar_rects.map((bar) => ({
+				x: bar.x + bar.width / 2,
+				y: bar.y,
+				label: bar.label,
+				dataset: bar.dataset_label,
+				value_text: formatValue(bar.value),
+			}));
+		}
+		if (type === 'horizontal-bar') {
+			return hbar_rects.map((bar) => ({
+				x: bar.x + bar.width,
+				y: bar.y + bar.height / 2,
+				label: bar.label,
+				dataset: bar.dataset_label,
+				value_text: formatValue(bar.value),
+			}));
+		}
+		const cx = container_width / 2;
+		const cy = height / 2;
+		const r = (Math.min(cx, cy) - 30) * 0.7;
+		return pie_segments.map((seg) => ({
+			x: cx + r * Math.cos(seg.mid_angle),
+			y: cy + r * Math.sin(seg.mid_angle),
+			label: seg.label,
+			dataset: '',
+			value_text: `${formatValue(seg.value)} (${seg.percentage.toFixed(1)}%)`,
+		}));
+	});
+
+	let plot_el = $state<HTMLElement | undefined>(undefined);
+	/** The mark keyboard focus last sat on; the one with tabindex 0 */
+	let focus_index = $state(0);
+	const roving_index = $derived(focus_index < marks.length ? focus_index : 0);
+
 	/* ── Tooltip helpers ──────────────────────────────────────── */
 
-	function showTooltipAt(
-		event: MouseEvent,
-		label: string,
-		dataset: string,
-		value: string,
-	) {
-		if (!show_tooltip) return;
-		const rect = (event.currentTarget as Element)
-			.closest('.chart')
-			?.getBoundingClientRect();
-		if (!rect) return;
-		tooltip_x = event.clientX - rect.left;
-		tooltip_y = event.clientY - rect.top - 40;
-		tooltip_label = label;
-		tooltip_dataset = dataset;
-		tooltip_value = value;
+	function showMarkTooltip(index: number, x: number, y: number) {
+		const mark = marks[index];
+		if (!show_tooltip || !mark) return;
+		tooltip_x = x;
+		tooltip_y = y - 40;
+		tooltip_label = mark.label;
+		tooltip_dataset = mark.dataset;
+		tooltip_value = mark.value_text;
 		tooltip_visible = true;
+	}
+
+	/** Pointer (mouse, pen or touch) on a mark: the tooltip follows the pointer */
+	function onMarkPointerEnter(event: PointerEvent, index: number) {
+		const rect = plot_el?.getBoundingClientRect();
+		if (!rect) return;
+		showMarkTooltip(index, event.clientX - rect.left, event.clientY - rect.top);
+	}
+
+	/** A touch lifts right after it lands, so its tooltip stays until the next tap */
+	function onMarkPointerLeave(event: PointerEvent) {
+		if (event.pointerType !== 'touch') hideTooltip();
+	}
+
+	function onPlotPointerDown(event: PointerEvent) {
+		const target = event.target as Element | null;
+		if (!target?.closest('[data-mark]')) hideTooltip();
+	}
+
+	function onMarkFocus(index: number) {
+		focus_index = index;
+		const mark = marks[index];
+		if (mark) showMarkTooltip(index, mark.x, mark.y);
+	}
+
+	/** Arrow keys walk the marks in reading order; Home/End jump to the ends */
+	function onMarkKeydown(event: KeyboardEvent, index: number) {
+		let next = index;
+		if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = index + 1;
+		else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = index - 1;
+		else if (event.key === 'Home') next = 0;
+		else if (event.key === 'End') next = marks.length - 1;
+		else if (event.key === 'Escape') {
+			hideTooltip();
+			return;
+		} else return;
+		event.preventDefault();
+		next = Math.max(0, Math.min(marks.length - 1, next));
+		plot_el?.querySelector<SVGElement>(`[data-mark="${next}"]`)?.focus();
 	}
 
 	function hideTooltip() {
 		tooltip_visible = false;
 	}
+
+	/** Pointer, focus and keyboard wiring shared by bars and slices */
+	function markProps(index: number, name: string) {
+		return {
+			'data-mark': show_tooltip ? index : undefined,
+			tabindex: show_tooltip ? (index === roving_index ? 0 : -1) : undefined,
+			role: show_tooltip ? 'img' : 'presentation',
+			'aria-label': show_tooltip
+				? `${name}: ${marks[index]?.value_text ?? ''}`
+				: undefined,
+			onpointerenter: (e: PointerEvent) => onMarkPointerEnter(e, index),
+			onpointerleave: onMarkPointerLeave,
+			onfocus: () => onMarkFocus(index),
+			onblur: hideTooltip,
+			onkeydown: (e: KeyboardEvent) => onMarkKeydown(e, index),
+		};
+	}
+
+	/* ── Category labels ──────────────────────────────────────── */
+
+	/**
+	 * Which x-axis labels to draw: as many as fit without touching, evenly
+	 * spaced, always the first and the last. Width is estimated from the
+	 * longest label at the 11px axis font (~6.5px a character).
+	 */
+	const x_label_indices = $derived.by(() => {
+		const shown = new Set<number>();
+		const count = data.labels.length;
+		if (count === 0) return shown;
+		const step =
+			type === 'bar' ? chart_width / count : chart_width / Math.max(1, count - 1);
+		let longest = 0;
+		for (const label of data.labels) longest = Math.max(longest, String(label).length);
+		const label_width = longest * 6.5 + 8;
+		const every = step > 0 ? Math.max(1, Math.ceil(label_width / step)) : count;
+		for (let i = 0; i < count; i += every) shown.add(i);
+		const last = count - 1;
+		if (!shown.has(last)) {
+			// The last label replaces the regular one before it, which would be
+			// closer than one interval and overlap
+			const before = last - (last % every);
+			if (before !== 0) shown.delete(before);
+			shown.add(last);
+		}
+		return shown;
+	});
 
 	/* ── Legend toggle ─────────────────────────────────────────── */
 
@@ -757,6 +913,7 @@
 	/* ── Tick formatting ──────────────────────────────────────── */
 
 	function formatTick(value: number): string {
+		if (format_value) return format_value(value);
 		if (Math.abs(value) >= 1_000_000)
 			return (value / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
 		if (Math.abs(value) >= 1_000)
@@ -772,7 +929,6 @@
 	class:skeleton
 	class:animate={animate && !has_animated}
 	class:animated={animate && has_animated}
-	style:height="{height}px"
 	{@attach resizeObserver({
 		onresize: (el) => {
 			container_width = (el as HTMLElement).clientWidth;
@@ -801,265 +957,278 @@
 				</div>
 			{/if}
 		</div>
-	{:else if is_empty}
-		<!-- Empty state -->
-		<div class="empty">
-			<span>No data available</span>
-		</div>
-	{:else if container_width > 0}
-		{#if type === 'line' || type === 'area'}
-			<!-- Line / Area Chart -->
-			<svg
-				width={container_width}
-				{height}
-				viewBox="0 0 {container_width} {height}"
-				role="img"
-				aria-label="{type} chart">
-				{#if show_grid}
-					{#each y_ticks as tick}
-						<line
-							x1={PADDING_LEFT}
-							y1={mapY(tick)}
-							x2={PADDING_LEFT + chart_width}
-							y2={mapY(tick)}
-							class="grid-line" />
-					{/each}
-				{/if}
-
-				<!-- Y-axis labels -->
-				{#each y_ticks as tick}
-					<text
-						x={PADDING_LEFT - 8}
-						y={mapY(tick)}
-						text-anchor="end"
-						dominant-baseline="middle">
-						{formatTick(tick)}
-					</text>
+		{#if show_legend}
+			<!-- Holds the legend's row so nothing shifts when the data arrives -->
+			<div class="legend" aria-hidden="true">
+				{#each Array(3) as _, i}
+					<span class="legend-skeleton">
+						<span class="skeleton-legend" style:--shimmer-delay="{i * 120}ms"></span>
+					</span>
 				{/each}
-
-				<!-- X-axis labels -->
-				{#each data.labels as label, i}
-					<text
-						x={mapX(i, data.labels.length)}
-						y={PADDING_TOP + chart_height + 20}
-						text-anchor="middle"
-						dominant-baseline="auto">
-						{label}
-					</text>
-				{/each}
-
-				<!-- Area fills -->
-				{#if type === 'area'}
-					{#each line_datasets as ds}
-						<path
-							d={ds.area_path}
-							style:fill={ds.color}
-							fill-opacity="0.15"
-							class="area" />
-					{/each}
-				{/if}
-
-				<!-- Lines. pathLength="1" measures the dash in units of the path's real
-				     (curved) length, so the draw-in always ends exactly at the last point. -->
-				{#each line_datasets as ds}
-					<path
-						d={ds.line_path}
-						fill="none"
-						style:stroke={ds.color}
-						stroke-width="2"
-						stroke-linecap="round"
-						stroke-linejoin="round"
-						class="line"
-						pathLength="1"
-						style:stroke-dasharray={animate ? '1 1.01' : 'none'}
-						style:stroke-dashoffset={animate && !has_animated ? 1 : 0} />
-				{/each}
-
-				<!-- Data points -->
-				{#each line_datasets as ds}
-					{#each ds.points as pt, pi}
-						{#if show_points || show_tooltip}
-							<circle
-								cx={pt.x}
-								cy={pt.y}
-								r={show_points ? 4 : 8}
-								style:fill={show_points ? ds.color : 'transparent'}
-								style:stroke={show_points ? 'var(--color-bg, white)' : 'none'}
-								stroke-width={show_points ? 2 : 0}
-								class="point"
-								onmouseenter={(e) =>
-									showTooltipAt(
-										e,
-										data.labels[pi],
-										ds.label,
-										(ds.values[pi] ?? 0).toLocaleString(),
-									)}
-								onmouseleave={hideTooltip}
-								role="presentation" />
-						{/if}
-					{/each}
-				{/each}
-			</svg>
-		{:else if type === 'bar'}
-			<!-- Bar Chart -->
-			<svg
-				width={container_width}
-				{height}
-				viewBox="0 0 {container_width} {height}"
-				role="img"
-				aria-label="bar chart">
-				{#if show_grid}
-					{#each y_ticks as tick}
-						<line
-							x1={PADDING_LEFT}
-							y1={mapY(tick)}
-							x2={PADDING_LEFT + chart_width}
-							y2={mapY(tick)}
-							class="grid-line" />
-					{/each}
-				{/if}
-
-				<!-- Y-axis labels -->
-				{#each y_ticks as tick}
-					<text
-						x={PADDING_LEFT - 8}
-						y={mapY(tick)}
-						text-anchor="end"
-						dominant-baseline="middle">
-						{formatTick(tick)}
-					</text>
-				{/each}
-
-				<!-- X-axis labels -->
-				{#each data.labels as label, i}
-					{@const group_width = chart_width / data.labels.length}
-					<text
-						x={PADDING_LEFT + i * group_width + group_width / 2}
-						y={PADDING_TOP + chart_height + 20}
-						text-anchor="middle"
-						dominant-baseline="auto">
-						{label}
-					</text>
-				{/each}
-
-				<!-- Bars. Stacked segments are inset by a hairline so each reads as its
-				     own piece; corners round to a quarter of the bar width (max 4px). -->
-				{#each bar_rects as bar}
-					{@const seam = stacked && bar.height > 3 ? 1 : 0}
-					<rect
-						x={bar.x}
-						y={bar.y + seam}
-						width={Math.max(0, bar.width)}
-						height={Math.max(0, bar.height - seam * 2)}
-						style:fill={bar.color}
-						rx={Math.min(4, Math.max(0, bar.width) / 4)}
-						class="bar"
-						style:transform-origin="{bar.x + bar.width / 2}px {PADDING_TOP +
-							chart_height}px"
-						onmouseenter={(e) =>
-							showTooltipAt(e, bar.label, bar.dataset_label, bar.value.toLocaleString())}
-						onmouseleave={hideTooltip}
-						role="presentation" />
-				{/each}
-			</svg>
-		{:else if type === 'horizontal-bar'}
-			<!-- Horizontal Bar Chart -->
-			<svg
-				width={container_width}
-				{height}
-				viewBox="0 0 {container_width} {height}"
-				role="img"
-				aria-label="horizontal bar chart">
-				{#if show_grid}
-					{#each h_ticks as tick}
-						<line
-							x1={mapHX(tick)}
-							y1={H_PADDING_TOP}
-							x2={mapHX(tick)}
-							y2={H_PADDING_TOP + h_chart_height}
-							class="grid-line" />
-					{/each}
-				{/if}
-
-				<!-- X-axis (value) labels at bottom -->
-				{#each h_ticks as tick}
-					<text
-						x={mapHX(tick)}
-						y={H_PADDING_TOP + h_chart_height + 20}
-						text-anchor="middle"
-						dominant-baseline="auto">
-						{formatTick(tick)}
-					</text>
-				{/each}
-
-				<!-- Y-axis (category) labels -->
-				{#each data.labels as label, i}
-					{@const group_height = h_chart_height / data.labels.length}
-					<text
-						x={H_PADDING_LEFT - 8}
-						y={H_PADDING_TOP + i * group_height + group_height / 2}
-						text-anchor="end"
-						dominant-baseline="middle">
-						{label}
-					</text>
-				{/each}
-
-				<!-- Bars -->
-				{#each hbar_rects as bar}
-					<rect
-						x={bar.x}
-						y={bar.y}
-						width={Math.max(0, bar.width)}
-						height={Math.max(0, bar.height)}
-						style:fill={bar.color}
-						rx={Math.min(4, Math.max(0, bar.height) / 4)}
-						class="hbar"
-						style:transform-origin="{H_PADDING_LEFT}px {bar.y + bar.height / 2}px"
-						onmouseenter={(e) =>
-							showTooltipAt(e, bar.label, bar.dataset_label, bar.value.toLocaleString())}
-						onmouseleave={hideTooltip}
-						role="presentation" />
-				{/each}
-			</svg>
-		{:else if type === 'pie' || type === 'donut'}
-			<!-- Pie / Donut Chart -->
-			<svg
-				width={container_width}
-				{height}
-				viewBox="0 0 {container_width} {height}"
-				role="img"
-				aria-label="{type} chart">
-				<g class="pie" style:transform-origin="{container_width / 2}px {height / 2}px">
-					{#each pie_segments as seg}
-						<path
-							d={seg.path}
-							style:fill={seg.color}
-							class="segment"
-							style:transform-origin="{container_width / 2}px {height / 2}px"
-							onmouseenter={(e) =>
-								showTooltipAt(
-									e,
-									seg.label,
-									'',
-									`${seg.value.toLocaleString()} (${seg.percentage.toFixed(1)}%)`,
-								)}
-							onmouseleave={hideTooltip}
-							role="presentation" />
-					{/each}
-				</g>
-			</svg>
-		{/if}
-
-		<!-- Tooltip -->
-		{#if show_tooltip && tooltip_visible}
-			<div class="tooltip" style:left="{tooltip_x}px" style:top="{tooltip_y}px">
-				{#if tooltip_dataset}
-					<span class="dataset">{tooltip_dataset}</span>
-				{/if}
-				<span class="label">{tooltip_label}</span>
-				<span class="value">{tooltip_value}</span>
 			</div>
 		{/if}
+	{:else if is_empty}
+		<!-- Empty state -->
+		<div class="empty" style:height="{height}px">
+			<span>No data available</span>
+		</div>
+	{:else}
+		<!-- The plot area is `height` tall; the legend below adds to it -->
+		<!-- svelte-ignore a11y_no_static_element_interactions -->
+		<div
+			class="plot"
+			style:height="{height}px"
+			bind:this={plot_el}
+			onpointerdown={onPlotPointerDown}>
+			{#if container_width <= 0}
+				<!-- Measuring width; the plot area already holds its height -->
+			{:else if type === 'line' || type === 'area'}
+				<!-- Line / Area Chart -->
+				<svg
+					width={container_width}
+					{height}
+					viewBox="0 0 {container_width} {height}"
+					role={show_tooltip ? 'group' : 'img'}
+					aria-label="{type} chart">
+					{#if show_grid}
+						{#each y_ticks as tick}
+							<line
+								x1={PADDING_LEFT}
+								y1={mapY(tick)}
+								x2={PADDING_LEFT + chart_width}
+								y2={mapY(tick)}
+								class="grid-line" />
+						{/each}
+					{/if}
+
+					<!-- Y-axis labels -->
+					{#each y_ticks as tick}
+						<text
+							x={PADDING_LEFT - 8}
+							y={mapY(tick)}
+							text-anchor="end"
+							dominant-baseline="middle">
+							{formatTick(tick)}
+						</text>
+					{/each}
+
+					<!-- X-axis labels -->
+					{#each data.labels as label, i}
+						{#if x_label_indices.has(i)}
+							<text
+								x={mapX(i, data.labels.length)}
+								y={PADDING_TOP + chart_height + 20}
+								text-anchor="middle"
+								dominant-baseline="auto">
+								{label}
+							</text>
+						{/if}
+					{/each}
+
+					<!-- Area fills -->
+					{#if type === 'area'}
+						{#each line_datasets as ds}
+							<path
+								d={ds.area_path}
+								style:fill={ds.color}
+								fill-opacity="0.15"
+								class="area" />
+						{/each}
+					{/if}
+
+					<!-- Lines. pathLength="1" measures the dash in units of the path's real
+					     (curved) length, so the draw-in always ends exactly at the last point. -->
+					{#each line_datasets as ds}
+						<path
+							d={ds.line_path}
+							fill="none"
+							style:stroke={ds.color}
+							stroke-width="2"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							class="line"
+							pathLength="1"
+							style:stroke-dasharray={animate ? '1 1.01' : 'none'}
+							style:stroke-dashoffset={animate && !has_animated ? 1 : 0} />
+					{/each}
+
+					<!-- Data points -->
+					{#each line_datasets as ds, dsi}
+						{#each ds.points as pt, pi}
+							{#if show_points || show_tooltip}
+								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+								<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+								<circle
+									cx={pt.x}
+									cy={pt.y}
+									r={show_points ? 4 : 8}
+									style:fill={show_points ? ds.color : 'transparent'}
+									style:stroke={show_points ? 'var(--color-bg, white)' : 'none'}
+									stroke-width={show_points ? 2 : 0}
+									class="point"
+									{...markProps(
+										pi * line_datasets.length + dsi,
+										`${data.labels[pi]}, ${ds.label}`,
+									)} />
+							{/if}
+						{/each}
+					{/each}
+				</svg>
+			{:else if type === 'bar'}
+				<!-- Bar Chart -->
+				<svg
+					width={container_width}
+					{height}
+					viewBox="0 0 {container_width} {height}"
+					role={show_tooltip ? 'group' : 'img'}
+					aria-label="bar chart">
+					{#if show_grid}
+						{#each y_ticks as tick}
+							<line
+								x1={PADDING_LEFT}
+								y1={mapY(tick)}
+								x2={PADDING_LEFT + chart_width}
+								y2={mapY(tick)}
+								class="grid-line" />
+						{/each}
+					{/if}
+
+					<!-- Y-axis labels -->
+					{#each y_ticks as tick}
+						<text
+							x={PADDING_LEFT - 8}
+							y={mapY(tick)}
+							text-anchor="end"
+							dominant-baseline="middle">
+							{formatTick(tick)}
+						</text>
+					{/each}
+
+					<!-- X-axis labels -->
+					{#each data.labels as label, i}
+						{@const group_width = chart_width / data.labels.length}
+						{#if x_label_indices.has(i)}
+							<text
+								x={PADDING_LEFT + i * group_width + group_width / 2}
+								y={PADDING_TOP + chart_height + 20}
+								text-anchor="middle"
+								dominant-baseline="auto">
+								{label}
+							</text>
+						{/if}
+					{/each}
+
+					<!-- Bars. Stacked segments are inset by a hairline so each reads as its
+					     own piece; corners round to a quarter of the bar width (max 4px). -->
+					{#each bar_rects as bar, bi}
+						{@const seam = stacked && bar.height > 3 ? 1 : 0}
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+						<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+						<rect
+							x={bar.x}
+							y={bar.y + seam}
+							width={Math.max(0, bar.width)}
+							height={Math.max(0, bar.height - seam * 2)}
+							style:fill={bar.color}
+							rx={Math.min(4, Math.max(0, bar.width) / 4)}
+							class="bar"
+							style:transform-origin="{bar.x + bar.width / 2}px {PADDING_TOP +
+								chart_height}px"
+							{...markProps(bi, `${bar.label}, ${bar.dataset_label}`)} />
+					{/each}
+				</svg>
+			{:else if type === 'horizontal-bar'}
+				<!-- Horizontal Bar Chart -->
+				<svg
+					width={container_width}
+					{height}
+					viewBox="0 0 {container_width} {height}"
+					role={show_tooltip ? 'group' : 'img'}
+					aria-label="horizontal bar chart">
+					{#if show_grid}
+						{#each h_ticks as tick}
+							<line
+								x1={mapHX(tick)}
+								y1={H_PADDING_TOP}
+								x2={mapHX(tick)}
+								y2={H_PADDING_TOP + h_chart_height}
+								class="grid-line" />
+						{/each}
+					{/if}
+
+					<!-- X-axis (value) labels at bottom -->
+					{#each h_ticks as tick}
+						<text
+							x={mapHX(tick)}
+							y={H_PADDING_TOP + h_chart_height + 20}
+							text-anchor="middle"
+							dominant-baseline="auto">
+							{formatTick(tick)}
+						</text>
+					{/each}
+
+					<!-- Y-axis (category) labels -->
+					{#each data.labels as label, i}
+						{@const group_height = h_chart_height / data.labels.length}
+						<text
+							x={H_PADDING_LEFT - 8}
+							y={H_PADDING_TOP + i * group_height + group_height / 2}
+							text-anchor="end"
+							dominant-baseline="middle">
+							{label}
+						</text>
+					{/each}
+
+					<!-- Bars -->
+					{#each hbar_rects as bar, bi}
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+						<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+						<rect
+							x={bar.x}
+							y={bar.y}
+							width={Math.max(0, bar.width)}
+							height={Math.max(0, bar.height)}
+							style:fill={bar.color}
+							rx={Math.min(4, Math.max(0, bar.height) / 4)}
+							class="hbar"
+							style:transform-origin="{H_PADDING_LEFT}px {bar.y + bar.height / 2}px"
+							{...markProps(bi, `${bar.label}, ${bar.dataset_label}`)} />
+					{/each}
+				</svg>
+			{:else if type === 'pie' || type === 'donut'}
+				<!-- Pie / Donut Chart -->
+				<svg
+					width={container_width}
+					{height}
+					viewBox="0 0 {container_width} {height}"
+					role={show_tooltip ? 'group' : 'img'}
+					aria-label="{type} chart">
+					<g class="pie" style:transform-origin="{container_width / 2}px {height / 2}px">
+						{#each pie_segments as seg, si}
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+							<path
+								d={seg.path}
+								style:fill={seg.color}
+								class="segment"
+								style:transform-origin="{container_width / 2}px {height / 2}px"
+								{...markProps(si, seg.label)} />
+						{/each}
+					</g>
+				</svg>
+			{/if}
+
+			<!-- Tooltip -->
+			{#if show_tooltip && tooltip_visible}
+				<div class="tooltip" style:left="{tooltip_x}px" style:top="{tooltip_y}px">
+					{#if tooltip_dataset}
+						<span class="dataset">{tooltip_dataset}</span>
+					{/if}
+					<span class="label">{tooltip_label}</span>
+					<span class="value">{tooltip_value}</span>
+				</div>
+			{/if}
+		</div>
 
 		<!-- Legend -->
 		{#if show_legend}
@@ -1069,6 +1238,7 @@
 						<button
 							class:hidden={hidden_slices.has(i)}
 							type="button"
+							aria-pressed={!hidden_slices.has(i)}
 							onclick={() => toggleSlice(i)}>
 							<span class="dot" style:background-color={getColor(i)}></span>
 							<span class="label">{label}</span>
@@ -1079,6 +1249,7 @@
 						<button
 							class:hidden={hidden_datasets.has(i)}
 							type="button"
+							aria-pressed={!hidden_datasets.has(i)}
 							onclick={() => toggleDataset(i)}>
 							<span class="dot" style:background-color={ds.color ?? getColor(i)}></span>
 							<span class="label">{ds.label}</span>
@@ -1097,8 +1268,21 @@
 		overflow: hidden;
 	}
 
+	.plot {
+		position: relative;
+	}
+
 	svg {
 		display: block;
+	}
+
+	/* Keyboard cursor on a point, bar or slice */
+	[data-mark] {
+		outline: none;
+		&:focus-visible {
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
+			outline-offset: 2px;
+		}
 	}
 
 	/* ── Grid ─────────────────────────────────────────────────── */
@@ -1354,7 +1538,8 @@
 	}
 
 	.skeleton-bar,
-	.skeleton-circle {
+	.skeleton-circle,
+	.skeleton-legend {
 		position: relative;
 		overflow: hidden;
 		background: var(--skeleton-bg, rgb(from var(--color-text, #888) r g b / 0.1));
@@ -1384,6 +1569,19 @@
 			border-radius: calc(var(--radius-lg, 0.5rem) * var(--squircle-ratio, 2))
 				calc(var(--radius-lg, 0.5rem) * var(--squircle-ratio, 2)) 0 0;
 		}
+	}
+
+	/* Same box as a legend button: 2px 6px padding around one 12px line */
+	.legend-skeleton {
+		display: inline-flex;
+		padding: 2px 6px;
+		font-size: 12px;
+	}
+	.skeleton-legend {
+		width: 5em;
+		height: 0.7em;
+		margin-block: calc((1lh - 0.7em) / 2);
+		border-radius: var(--radius-full, 1e5px);
 	}
 
 	/* Same disc the real pie/donut draws: centered, diameter = min(w,h) - 60. */
@@ -1443,7 +1641,8 @@
 		}
 
 		.skeleton-bar::after,
-		.skeleton-circle::after {
+		.skeleton-circle::after,
+		.skeleton-legend::after {
 			animation: none;
 		}
 	}

@@ -136,7 +136,8 @@ ${'  '}let src = $state('');
 | `controls` | `boolean` | `true` | Show custom controls |
 | `aspect_ratio` | `string` | `'16/9'` | CSS aspect ratio |
 | `preload` | `'auto' \| 'metadata' \| 'none'` | `'metadata'` | Preload behavior |
-| `captions` | `Track[]` | `[]` | Caption/subtitle tracks |
+| `captions` | `Track[]` | `[]` | Caption/subtitle tracks. Turning captions on shows one track: the one marked `default`, else the first in the page's language, else the first |
+| `crossorigin` | `'anonymous' \| 'use-credentials' \| null` | `'anonymous'` | CORS mode of the video and its tracks. Cross-origin captions and thumbnails need CORS; a cross-origin video served without CORS headers fails to load in CORS mode, so pass `null` for it |
 | `skeleton` | `boolean` | `false` | Show loading skeleton while no `src` is known yet (providing a `src` disables it) |
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |

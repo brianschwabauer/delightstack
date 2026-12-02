@@ -305,13 +305,14 @@
 		fullscreenActive || (display !== 'slider' && display !== 'slideshow' && slide >= 0),
 	);
 	$effect(() => {
-		if (typeof window !== 'undefined') {
-			if (isModal) {
-				window.document.body.style.overflow = 'hidden';
-			} else {
-				window.document.body.style.overflow = '';
-			}
-		}
+		if (!isModal) return;
+		// Only touch the body while this lightbox holds the lock, and hand back
+		// whatever was there (a Modal underneath may have locked it first).
+		const previous = document.body.style.overflow;
+		document.body.style.overflow = 'hidden';
+		return () => {
+			document.body.style.overflow = previous;
+		};
 	});
 
 	// Prevent the modal from automatically being active when switching between display modes
@@ -453,13 +454,28 @@
 		slide = i;
 	}
 
+	/** This Gallery's grid/list root, so lookups never reach another Gallery's tiles */
+	let gallery_el = $state<HTMLElement>();
+
+	/** Tiles are role="button", so Space opens them like Enter does */
+	function onItemKeydown(i: number, e: KeyboardEvent) {
+		if (e.key === 'Enter') return onItemClick(i, e);
+		// A Space from an action button inside the tile belongs to that button
+		if (e.key === ' ' && e.target === e.currentTarget) {
+			e.preventDefault();
+			onItemClick(i, e);
+		}
+	}
+
 	/** Returns the gallery item element that triggered this carousel open so focus can be returned to it */
 	function focusTrapSetReturnFocus(
 		elFocusedBeforeActivation: HTMLElement | SVGElement,
 	): HTMLElement | false {
-		const items = Array.from(document.querySelectorAll('.gallery.grid .gallery-item'));
-		const target = items[slide] as HTMLElement;
-		return target || elFocusedBeforeActivation;
+		const items = gallery_el?.querySelectorAll<HTMLElement>(
+			':scope > .gallery-item, :scope > .list-item > .info',
+		);
+		// The opener is an HTMLElement in practice; the type also allows SVG
+		return items?.[slide] ?? (elFocusedBeforeActivation as HTMLElement);
 	}
 
 	/** Opens the media player in full screen mode */
@@ -852,7 +868,7 @@
 			: undefined}
 		{@attach contextMenu({ actions: flattenActions(actions?.[index]) })}
 		onclick={(e) => onItemClick(index, e)}
-		onkeydown={(e) => e.key !== 'Enter' || onItemClick(index, e)}>
+		onkeydown={(e) => onItemKeydown(index, e)}>
 		<div class="image">
 			{@render itemThumbnail(item, '100vw')}
 		</div>
@@ -886,6 +902,7 @@
 		class:outside-gap-on={outside_gap === true}
 		class:outside-gap-off={outside_gap === false}
 		role="group"
+		bind:this={gallery_el}
 		{style}>
 		{#each list as item, i (i)}
 			{@render galleryItem(item, i)}
@@ -897,6 +914,7 @@
 	<div
 		class="gallery display-list size-{size} spacing-{spacing} radius-{radius}"
 		role="group"
+		bind:this={gallery_el}
 		{style}>
 		{#each list as item, index (index)}
 			<div class="list-item">
@@ -910,7 +928,7 @@
 						color: 'var(--color-text, currentColor)',
 					})}
 					onclick={(e) => onItemClick(index, e)}
-					onkeydown={(e) => e.key !== 'Enter' || onItemClick(index, e)}
+					onkeydown={(e) => onItemKeydown(index, e)}
 					{@attach contextMenu({ actions: flattenActions(actions?.[index]) })}>
 					<div class="thumbnail">
 						{@render itemThumbnail(item, '64px')}
@@ -1320,7 +1338,8 @@
 			}
 		}
 		&:focus {
-			outline: solid 4px var(--color-text, var(--text));
+			outline: solid 4px
+				var(--focus-ring-color, var(--color-action, var(--color-text, var(--text))));
 		}
 		&:focus:not(:focus-visible) {
 			outline: none;
@@ -1913,7 +1932,23 @@
 				content: '';
 				position: absolute;
 				inset: 0;
-				background-image: linear-gradient(to top, rgba(0, 0, 0, 0.95), rgba(0, 0, 0, 0));
+				/* Eased (smoothstep over 13 stops) so the scrim dissolves instead of ending in a band */
+				background-image: linear-gradient(
+					to top,
+					rgb(0 0 0 / 0.95) 0%,
+					rgb(0 0 0 / 0.9313) 8.33%,
+					rgb(0 0 0 / 0.8796) 16.67%,
+					rgb(0 0 0 / 0.8016) 25%,
+					rgb(0 0 0 / 0.7037) 33.33%,
+					rgb(0 0 0 / 0.5927) 41.67%,
+					rgb(0 0 0 / 0.475) 50%,
+					rgb(0 0 0 / 0.3573) 58.33%,
+					rgb(0 0 0 / 0.2463) 66.67%,
+					rgb(0 0 0 / 0.1484) 75%,
+					rgb(0 0 0 / 0.0704) 83.33%,
+					rgb(0 0 0 / 0.0187) 91.67%,
+					rgb(0 0 0 / 0) 100%
+				);
 				z-index: -1;
 			}
 			text-align: center;
@@ -2655,7 +2690,7 @@
 						content: '';
 						position: absolute;
 						inset: 2px 0;
-						border: solid 1px var(--color-border-active);
+						border: solid 1px var(--focus-ring-color, var(--color-action));
 						border-radius: var(--radius-lg);
 						@supports (corner-shape: squircle) {
 							corner-shape: squircle;

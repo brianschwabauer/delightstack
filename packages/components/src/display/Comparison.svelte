@@ -670,7 +670,7 @@
 		&:focus-visible {
 			box-shadow:
 				var(--handle-shadow),
-				0 0 0 3px rgba(59, 130, 246, 0.5);
+				0 0 0 3px var(--focus-ring-color, var(--color-action, #3b82f6));
 		}
 
 		.dragging & {

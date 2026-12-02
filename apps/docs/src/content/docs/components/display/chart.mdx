@@ -149,7 +149,7 @@ For a one-off chart, prefer the `colors` prop or a per-series `color`.
 |------|------|---------|-------------|
 | `type` | `'line' \| 'area' \| 'bar' \| 'horizontal-bar' \| 'pie' \| 'donut'` | `'line'` | Chart type |
 | `data` | `ChartData` | required | Data to display |
-| `height` | `number` | `300` | Chart height in pixels |
+| `height` | `number` | `300` | Height of the plot area in pixels. The legend sits below it and adds to the total height |
 | `colors` | `string[]` | theme | Custom color palette (overrides the theme `--chart-*` default) |
 | `show_grid` | `boolean` | `true` | Show grid lines |
 | `show_legend` | `boolean` | `true` | Show legend |
@@ -160,6 +160,7 @@ For a one-off chart, prefer the `colors` prop or a per-series `color`.
 | `show_points` | `boolean` | `false` | Show data points on line/area charts |
 | `inner_radius` | `number` | `0` | Inner radius ratio for donut (0 = pie, >0 = donut) |
 | `skeleton` | `boolean` | `false` | Show loading skeleton |
+| `format_value` | `(value: number) => string` | - | Formats value-axis ticks and tooltip values. Without it, ticks abbreviate (`1.2K`, `3M`) and tooltips show the full localized number |
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
 
@@ -180,10 +181,12 @@ interface Dataset {
 
 ## Accessibility
 
-- SVG chart has `role="img"` with an `aria-label` describing the chart type
-- Legend items are interactive buttons for toggling dataset visibility
-- Tooltips appear on hover showing exact values and dataset labels
+- The SVG has an `aria-label` describing the chart type (`role="group"` while tooltips are on, `role="img"` otherwise)
+- Legend items are toggle buttons with `aria-pressed` for each dataset (or slice)
+- Tooltips appear on hover and on touch, showing exact values and dataset labels
+- Points, bars and slices are reachable by keyboard: Tab into the chart, then the arrow keys move between them (Home/End jump to the ends) and show the same tooltip; Escape hides it
 - Click legend items to toggle datasets on or off (at least one dataset must remain visible)
-- Responsive width via `resizeObserver` attachment -- height is fixed via the `height` prop
+- X-axis labels thin out to the ones that fit without overlapping; the first and last are always drawn
+- Responsive width via `resizeObserver` attachment -- the plot height is fixed via the `height` prop
 - Empty state displays a "No data available" message
 - Respects `prefers-reduced-motion` by disabling all animations

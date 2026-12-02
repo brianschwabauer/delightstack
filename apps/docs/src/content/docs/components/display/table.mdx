@@ -53,7 +53,11 @@ ${'  '}]}
 
 ### Sortable Columns
 
-Mark columns as `sortable` and bind the sort state.
+Mark columns as `sortable` and bind the sort state. The built-in sort orders dates
+by time, booleans `false` first, numbers numerically and text naturally (`item 2`
+before `item 10`, case-insensitive), with empty values last in both directions. Give
+a column a `sort` comparator (`(a, b) => number` over whole rows) to order it
+yourself; the descending sort reverses it.
 
 <ComponentPreview code={`<script>
 ${'  '}import { Table } from '@delightstack/components';
@@ -322,7 +326,8 @@ Set `reorderable` to let users drag rows into a new order. On desktop, press and
 drag a row; on touch, hold a row until it lifts, then drag. The new order is
 handed to `onreorder` only after the drop animation finishes, so assigning it to
 your data never interrupts the animation. Works with `selectable` (drag the
-whole selection at once) and `virtual_scroll`.
+whole selection at once) and `virtual_scroll`. Reordering pauses while a sort is
+active (`sort_by` is set), since the sort would put the rows straight back.
 
 Give each row a stable [`row_key`](#props) (a field name or `(row) => id`) when
 combining `reorderable` with `selectable`. Without it, rows are keyed by their
@@ -517,7 +522,7 @@ ${'  '}data={loading ? [] : rows}
 
 | Event | Detail | Description |
 |-------|--------|-------------|
-| `onsort` | `{ column: string, direction: 'asc' \| 'desc' }` | Sort changed (use for server-side sorting) |
+| `onsort` | `{ column: string, direction: 'asc' \| 'desc' }` or `{ column: undefined, direction: undefined }` | Sort changed (use for server-side sorting). The third click on a header clears the sort and sends `undefined` for both |
 | `onselect` | `{ selected: T[] }` | Selection changed |
 | `onrowclick` | `{ row: T, index: number }` | Row clicked |
 | `oncolumnresize` | `{ column: string, width: number }` | Column resized |
@@ -541,6 +546,7 @@ interface Column<T> {
   key: string;
   label: string;
   sortable?: boolean;
+  sort?: (a: T, b: T) => number; // custom ascending comparator for the client-side sort
   width?: string;
   minWidth?: string;
   align?: 'left' | 'center' | 'right';

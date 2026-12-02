@@ -183,11 +183,14 @@
 		}
 	}
 
-	// Reset retry counter when src changes so a new src gets its own retry budget.
+	// A new src starts over: its own retry budget, and back to loading so an
+	// earlier failure (which unmounts the <img>) doesn't hide the new image.
 	$effect(() => {
 		void src;
 		retry_count = 0;
 		clearTimeout(retry_timer);
+		load_state = 'loading';
+		fading = true;
 	});
 
 	// Cancel any pending retry on unmount.

@@ -121,7 +121,7 @@ ${'  '}change_label="fewer than last week"
 ## Accessibility
 
 - The stat value uses `aria-live="polite"` so screen readers announce value changes
-- Change indicator includes an `aria-label` with direction and value (e.g., "increased by 12.5 percent, vs last month")
+- Change indicator carries visually hidden text with direction and value (e.g., "increased by 12.5 percent, vs last month"), and hides the visible shorthand from screen readers
 - Trend direction is communicated via text, not just color
 - The arrow icon is `aria-hidden="true"` since the text conveys the information
 - Respects `prefers-reduced-motion` for skeleton shimmer animations

@@ -24,9 +24,12 @@ import '@delightstack/styles';
 ## Core conventions
 
 - **Single import point:** `import { Button, Input, Modal } from '@delightstack/components';`
-  Unused components are tree-shaken; there is no need for sub-path imports — with two
+  Unused components are tree-shaken; there is no need for sub-path imports — with four
   exceptions: `PDF` imports from `@delightstack/components/pdf` and `Panorama` from
-  `@delightstack/components/panorama` (they have heavy optional peer deps).
+  `@delightstack/components/panorama` (they have heavy optional peer deps), `Code` from
+  `@delightstack/components/display/Code.svelte` and `Corkboard` from
+  `@delightstack/components/display/Corkboard.svelte` (kept out of the barrel so they never
+  ride along in a chunk that doesn't render them).
 - **Props are snake_case, callbacks are camelCase:** `snap_points`, `max_width`,
   `morph_percent` vs `onclick`, `onchange`, `onsubmit`. This is intentional — do not
   "fix" it.
@@ -54,7 +57,8 @@ import '@delightstack/styles';
   content areas.
 - **Theming:** components read CSS custom properties from `@delightstack/styles`.
   Re-theme by overriding `--color-primary` (re-derives the palette) or individual
-  tokens (`--color-action`, `--radius-md`, …) in your own CSS. Dark mode is built in
+  tokens (`--color-action`, `--radius-md`, …) in your own CSS; `--focus-ring-color`
+  recolours every focus ring. Dark mode is built in
   via `light-dark()` token values — never hardcode colors next to components.
 - **Optional peer deps:** `three` (Panorama) and `pdfjs-dist` (PDF) must be installed
   by the consuming app. They are dynamically imported; in Vite dev, add them to
@@ -76,14 +80,14 @@ have the exact types. Do not guess prop names.
 ## Component index
 
 ### Actions
-- `Button` — Polished button with ripple, promise-aware loading, dropdown menus, confirmation flows; colors `accent` (ink), `error`, `success`, `warning` (docs: /components/actions/button.md)
-- `ButtonGroup` — Groups related buttons with shared borders and context-driven prop inheritance. `bind:value` + child `<Button value>` makes it a segmented control — the default for 2–5 exclusive options; add `translucent` for a neutral selected chip instead of the brand fill (docs: /components/actions/button-group.md)
+- `Button` — Polished button with ripple, promise-aware loading (spinner, then a success checkmark; the busy button stays focusable via `aria-disabled`), dropdown menus; colors `accent` (ink), `error`, `success`, `warning`; sizes `'0000'`–`'6'` (docs: /components/actions/button.md)
+- `ButtonGroup` — Groups related buttons with shared borders and context-driven prop inheritance. `bind:value` + child `<Button value>` makes it a segmented control — the default for 2–5 exclusive options (`selectable` or `onchange` when nothing is picked yet); add `translucent` for a neutral selected chip instead of the brand fill (docs: /components/actions/button-group.md)
 - `Modal` — Dialog overlay with animations, focus trapping, backdrop blur, crossfade transitions (docs: /components/actions/modal.md)
 - `Alert` — Confirmation dialog built on Modal; programmatic yes/no `alert()` API (docs: /components/actions/alert.md)
 - `Popover` — Floating container with Floating UI positioning, trigger modes, hover-safe diagonal movement (docs: /components/actions/popover.md)
 - `ContextMenu` — Right-click menu via `{@attach contextMenu()}` attachment (docs: /components/actions/context-menu.md)
 - `Portal` — Renders children elsewhere in the DOM, escaping overflow and stacking contexts (docs: /components/actions/portal.md)
-- `CommandPalette` — Keyboard command interface with fuzzy search, recents, categories (docs: /components/actions/command-palette.md)
+- `CommandPalette` — Keyboard command interface with fuzzy search, recents, categories; opens on `shortcut` (default `'mod+k'`, `false` for none) (docs: /components/actions/command-palette.md)
 - `ThemeToggle` — Light/dark/auto theme switcher with animated sun-moon morph (docs: /components/actions/theme-toggle.md)
 
 ### Display
@@ -91,54 +95,54 @@ have the exact types. Do not guess prop names.
 - `Avatar` — Profile image with initials fallback, status indicators, deterministic colors (docs: /components/display/avatar.md)
 - `AvatarGroup` — Stacked overlapping avatars with overflow indicator (docs: /components/display/avatar-group.md)
 - `Calendar` — Date display/selection with single, range, and multiple modes (docs: /components/display/calendar.md)
-- `Chart` — Data visualization: line, area, bar, horizontal bar, pie, donut (docs: /components/display/chart.md)
-- `Code` — Syntax-highlighted code block with line numbers, copy, diff display; its line tokenizer is exported as `tokenizeLine`/`CodeToken` from `@delightstack/components/display` for external highlighters (docs: /components/display/code.md)
+- `Chart` — Data visualization: line, area, bar, horizontal bar, pie, donut; `format_value` formats axis and tooltip values (docs: /components/display/chart.md)
+- `Code` — Syntax-highlighted code block with line numbers, copy, diff display. No barrel export — import `@delightstack/components/display/Code.svelte`. Its line tokenizer, `tokenizeLine`, is exported from `@delightstack/components/display/code-tokens` for external highlighters (the `CodeToken` type also from `@delightstack/components/display`) (docs: /components/display/code.md)
 - `Comparison` — Before/after image slider using CSS clip-path reveal (docs: /components/display/comparison.md)
 - `Counter` — Animated count-up/down number with scroll-into-view trigger (docs: /components/display/counter.md)
 - `Corkboard` — Keyboard-navigable, drag-reorderable card grid with FLIP settling; 2D arrow navigation, the shared multi-select model, `mod`+arrow reorder, `droppable` cards, and a pure grid model beside it. Deliberately no barrel export — import `@delightstack/components/display/Corkboard.svelte` and `…/display/corkboard-model` (docs: /components/display/corkboard.md)
 - `DiffViewer` — Word-level diff of two texts, inline or side-by-side; line numbers, collapsed context, `n`/`p` navigation, and a pure `buildDiffModel` exported alongside for pre-aligned hunks including moves (docs: /components/display/diff-viewer.md)
 - `Expand` — Animated expand/collapse container (docs: /components/display/expand.md)
-- `List` / `ListItem` — Selection-aware list; items act as buttons, radios, checkboxes, submenus (docs: /components/display/list.md, /components/display/list-item.md)
+- `List` / `ListItem` — Selection-aware list; items act as buttons, radios, checkboxes, submenus. For a listbox, pass `role="none"` to `List` and `item_role="option"`, `item_id`, `item_selected` to each `ListItem` (they land on the row's own button) (docs: /components/display/list.md, /components/display/list-item.md)
 - `QR` — QR code generator rendering crisp SVGs with colors, logo overlay, download (docs: /components/display/qr.md)
 - `SplitPane` — Resizable two-pane split with drag, keyboard, snap, collapse (docs: /components/display/split-pane.md)
 - `Stat` — Key metric display with labels, icons, change indicators; `positive="down"` for lower-is-better metrics (docs: /components/display/stat.md)
-- `Table` — Data table: sorting, pagination, selection, inline editing, CSV/JSON export; row dividers only unless `column_dividers` (docs: /components/display/table.md)
+- `Table` — Data table: sorting, pagination, selection, inline editing, CSV/JSON export; row dividers only unless `column_dividers`. A column's `sort` comparator overrides the client-side sort; `onsort` gets `{ column: undefined, direction: undefined }` when the sort is cleared; `reorderable` rows pause while a sort is active (docs: /components/display/table.md)
 - `Timeline` / `TimelineItem` — Chronological events, vertical/horizontal, scroll-reveal (docs: /components/display/timeline.md)
 - `Tree` — Hierarchical data with expand/collapse, checkboxes, drag-and-drop, lazy loading, search, and multi-select (`shift`/`mod` click, `shift+↑/↓`, `mod+a`, `escape`) (docs: /components/display/tree.md)
 - `Typewriter` — Character-by-character typing animation with text cycling (docs: /components/display/typewriter.md)
 
 ### Feedback
-- `Callout` — Highlighted information block; inline callouts or full-width banners (docs: /components/feedback/callout.md)
-- `Confetti` — Canvas confetti celebration; programmatic `confetti()` or declarative component (docs: /components/feedback/confetti.md)
+- `Callout` — Highlighted information block; inline callouts or full-width banners; `live={false}` for one that is always on the page (docs: /components/feedback/callout.md)
+- `Confetti` — Canvas confetti celebration; programmatic `confetti()` or declarative component; skipped under reduced motion unless `disable_for_reduced_motion: false` (docs: /components/feedback/confetti.md)
 - `Progress` — Unified loading indicator: circular spinners, linear bars, overlays (docs: /components/feedback/progress.md)
 - `Toaster` — Toast container; notifications created programmatically via `toast()` (docs: /components/feedback/toast.md)
 
 ### Form
 - `Checkbox` — Styled checkbox with animated checkmark and indeterminate state (docs: /components/form/checkbox.md)
-- `Fieldset` — Semantic form-field grouping with optional border, grid layout, collapsible sections (docs: /components/form/fieldset.md)
-- `FileUpload` — Drag-and-drop file upload with previews; dropzone, compact, avatar variants (docs: /components/form/file-upload.md)
+- `Fieldset` — Semantic form-field grouping with optional border, grid layout, collapsible sections; `disabled` disables every control inside it (docs: /components/form/fieldset.md)
+- `FileUpload` — Drag-and-drop file upload with previews; dropzone, compact, avatar variants; shows why a file was turned away unless an `onerror` handler takes it (docs: /components/form/file-upload.md)
 - `Form` — Form container with Standard Schema validation, field-level validators, promise-aware submit, error auto-focus (docs: /components/form/form.md)
 - `Input` — 13 input types with floating labels, autocomplete, chips, masking, password strength, `parse` validation (docs: /components/form/input.md)
-- `Radio` / `RadioGroup` — Styled radio buttons, standalone or grouped (docs: /components/form/radio.md)
+- `Radio` / `RadioGroup` — Styled radio buttons, standalone or grouped. Like Range and Rating, a given `value`/`bind:value` wins over Form data (docs: /components/form/radio.md)
 - `Range` — Slider with two-thumb range mode, tick marks, value tooltips (docs: /components/form/range.md)
-- `Rating` — Star rating input with half-star precision, custom icons, read-only mode (docs: /components/form/rating.md)
-- `Select` — Dropdown with search, multi-select chips, groups, async loading, virtual scrolling (docs: /components/form/select.md)
-- `Toggle` — On/off switch with slide animation, three-state mode, `parse` validation (docs: /components/form/toggle.md)
+- `Rating` — Star rating input with half-star precision, custom icons, read-only mode; `label` names it (docs: /components/form/rating.md)
+- `Select` — Dropdown with search, multi-select chips, groups, async loading (docs: /components/form/select.md)
+- `Toggle` — On/off switch (a native checkbox with `role="switch"`) with slide animation, three-state mode, `parse` validation (docs: /components/form/toggle.md)
 
 ### Media
 - `Gallery` — Media gallery with seven display modes plus headless lightbox (docs: /components/media/gallery.md)
 - `Carousel` — Low-level media viewport behind Gallery: swipe, pinch-zoom, mixed media (docs: /components/media/carousel.md)
 - `Image` — Optimized image with lazy loading, blur-up placeholder, skeleton shimmer (docs: /components/media/image.md)
 - `Panorama` — Three.js 360° viewer; import from `@delightstack/components/panorama` (docs: /components/media/panorama.md)
-- `PDF` — Full PDF viewer; import from `@delightstack/components/pdf` (docs: /components/media/pdf.md)
-- `Video` — Custom video player with HLS quality switching, captions, PiP (docs: /components/media/video.md)
+- `PDF` — Full PDF viewer; import from `@delightstack/components/pdf`; `worker_src` self-hosts the pdf.js worker (strict CSP) (docs: /components/media/pdf.md)
+- `Video` — Custom video player with HLS quality switching, captions, PiP; `crossorigin` (default `'anonymous'`) (docs: /components/media/video.md)
 
 ### Navigation
-- `BottomSheet` — Mobile slide-up panel with snap points, spring gestures, pull-to-dismiss (docs: /components/navigation/bottom-sheet.md)
+- `BottomSheet` — Mobile slide-up panel with snap points, spring gestures, pull-to-dismiss; named by its `header` or `aria_label`; `initial_focus` (like Modal's) picks where focus lands on open, otherwise an `autofocus` element or the panel (docs: /components/navigation/bottom-sheet.md)
 - `Breadcrumbs` — Navigation trail with auto home icon and SSR-safe collapsing (docs: /components/navigation/breadcrumbs.md)
 - `Pagination` — Page navigation with ellipsis algorithm and page size selector (docs: /components/navigation/pagination.md)
 - `Steps` / `Step` — Multi-step progress indicator with animated wizard mode, error states, and horizontal overflow paging (docs: /components/navigation/steps.md)
-- `Tabs` — Data-driven tabbed navigation (`tabs={[{ label, badge, disabled, content }]}` + `bind:tab` index); spring sliding indicator; underline / pills / boxed (segmented) variants; vertical orientation; ripple feedback; fade/slide content transitions (docs: /components/navigation/tabs.md)
+- `Tabs` — Data-driven tabbed navigation (`tabs={[{ label, badge, disabled, content }]}` + `bind:tab` index); spring sliding indicator; underline / pills / boxed (segmented) variants; vertical orientation; ripple feedback; fade/slide content transitions; `keep_mounted` keeps visited panels alive (docs: /components/navigation/tabs.md)
 
 ## Beyond components
 
