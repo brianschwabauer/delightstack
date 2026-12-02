@@ -19,6 +19,7 @@
 	import type { FormContext } from './Form.svelte';
 	import type { FieldsetContext } from './Fieldset.svelte';
 	import { AsyncChange } from './async-change.svelte.js';
+	import { filterOptions } from './select-filter.js';
 	import SaveStatus from './SaveStatus.svelte';
 	import { scale } from 'svelte/transition';
 	import { flip } from 'svelte/animate';
@@ -252,12 +253,12 @@
 		return options.find((opt) => opt.value === value) ?? null;
 	});
 
-	/** Filtered options based on search query. With `onsearch` the consumer
-	 *  filters (often server-side), so the options it supplies are shown as-is. */
+	/** Filtered options based on search query, best matches first (see
+	 *  `select-filter.ts`). With `onsearch` the consumer filters (often
+	 *  server-side), so the options it supplies are shown as-is. */
 	const filteredOptions = $derived.by(() => {
-		if (onsearch || !searchable || !searchQuery.trim()) return options;
-		const q = searchQuery.toLowerCase().trim();
-		return options.filter((opt) => opt.label.toLowerCase().includes(q));
+		if (onsearch || !searchable) return options;
+		return filterOptions(options, searchQuery);
 	});
 
 	/** Group the filtered options by their group property */
@@ -419,7 +420,9 @@
 	function onSearchInput(e: Event) {
 		const target = e.target as HTMLInputElement;
 		searchQuery = target.value;
-		highlightedIndex = -1;
+		// While a query is typed the best match is highlighted, so Enter takes it.
+		highlightedIndex = searchQuery.trim() ? getNextIndex(-1, 1) : -1;
+		scrollHighlightedIntoView();
 
 		if (onsearch) {
 			clearTimeout(searchDebounceTimer);
@@ -652,6 +655,11 @@
 					highlightedIndex < flatSelectableOptions.length
 				) {
 					selectOption(flatSelectableOptions[highlightedIndex]);
+				} else if (searchQuery.trim()) {
+					// Nothing highlighted (e.g. `onsearch` results arrived after the
+					// last keystroke): Enter takes the top match.
+					const top = getNextIndex(-1, 1);
+					if (top !== -1) selectOption(flatSelectableOptions[top]);
 				}
 				break;
 			}
