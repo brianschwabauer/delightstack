@@ -199,7 +199,13 @@ function assertUpdatePatch() {
 	void articles.update('article', 'a1', { slug: 'changed' });
 	// @ts-expect-error — wrong value type, however deep
 	void articles.update('article', 'a1', { seo: { noindex: 'yes' } });
+	// A table whose fields are erased to `Database.Table` still takes patches.
+	void erased.update('image', 'i1', { caption: 'c', person_ids: ['p1'] });
+	// @ts-expect-error — `id` is still not patchable
+	void erased.update('image', 'i1', { id: 'other' });
 }
+
+declare const erased: DatabaseClient<{ image: Database.Table }>;
 
 describe('db.create / db.update input typing', () => {
 	it('is asserted at compile time', () => {

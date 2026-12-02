@@ -128,7 +128,9 @@ function createFakeWorker() {
 				return `sub_${++subscriptions}`;
 			},
 		),
-		updateSubscription: vi.fn(async () => {}),
+		updateSubscription: vi.fn(
+			async (_id: string, _query: unknown, _token?: number) => {},
+		),
 		unsubscribe: vi.fn(async (_id: string) => {}),
 		applyExternalChange: vi.fn(
 			async (
@@ -684,6 +686,88 @@ describe('ListHandle', () => {
 		await settle();
 
 		expect(worker.unsubscribe).toHaveBeenCalledWith('sub_late');
+	});
+
+	it('live pushes keep landing after a refresh()', async () => {
+		// The real worker echoes the token it was last handed for a subscription.
+		const tokens: Record<string, number> = {};
+		const callbacks: Record<string, (result: WorkerSearchResult) => void> = {};
+		worker.subscribe.mockImplementation(async (_type, _query, callback, token = 0) => {
+			const id = 'sub_live';
+			tokens[id] = token;
+			callbacks[id] = callback;
+			callback({ hits: [], count: 0, mode: 'client', token });
+			return id;
+		});
+		worker.updateSubscription.mockImplementation(
+			async (id: string, _query: unknown, token = 0) => {
+				tokens[id] = token;
+			},
+		);
+		const push = (title: string) =>
+			callbacks.sub_live({
+				hits: [{ id: 'p1', score: 1, document: { id: 'p1', title } }],
+				count: 1,
+				mode: 'client',
+				token: tokens.sub_live,
+			});
+		const db = createClient();
+		await db.init();
+		const handle = db.list('post', { term: '' });
+		const stop = watch(() => {
+			void handle.items;
+		});
+		await settle();
+
+		await handle.refresh();
+		await settle();
+		push('added after the refresh');
+		svelte.flushSync();
+		expect(handle.items).toEqual([{ id: 'p1', title: 'added after the refresh' }]);
+		stop();
+	});
+
+	it('live pushes land when the query was answered once while subscribe was in flight', async () => {
+		const subscribed = gate();
+		const tokens: Record<string, number> = {};
+		const callbacks: Record<string, (result: WorkerSearchResult) => void> = {};
+		worker.subscribe.mockImplementation(async (_type, _query, callback, token = 0) => {
+			await subscribed.promise;
+			const id = 'sub_slow';
+			tokens[id] = token;
+			callbacks[id] = callback;
+			callback({ hits: [], count: 0, mode: 'client', token });
+			return id;
+		});
+		worker.updateSubscription.mockImplementation(
+			async (id: string, _query: unknown, token = 0) => {
+				tokens[id] = token;
+			},
+		);
+		const db = createClient();
+		await db.init();
+		const handle = db.list('post', { term: '' });
+		const stop = watch(() => {
+			void handle.items;
+		});
+		await settle();
+		// A one-shot answers before the subscription exists (what a growing
+		// `limit` does while the handle is still connecting).
+		await handle.refresh();
+		subscribed.open();
+		await settle();
+		await new Promise((resolve) => setTimeout(resolve, 400));
+		await settle();
+
+		callbacks.sub_slow({
+			hits: [{ id: 'p1', score: 1, document: { id: 'p1', title: 'live' } }],
+			count: 1,
+			mode: 'client',
+			token: tokens.sub_slow,
+		});
+		svelte.flushSync();
+		expect(handle.items).toEqual([{ id: 'p1', title: 'live' }]);
+		stop();
 	});
 
 	it('`source` is part of the cache key', async () => {

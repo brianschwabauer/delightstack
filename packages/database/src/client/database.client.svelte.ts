@@ -134,10 +134,17 @@ export interface DatabaseClientConfig<T extends TableMap = TableMap> {
 /** Fields the server owns: never sent on a create, never patchable. */
 type ManagedKey = 'id' | 'created_at' | 'updated_at';
 
-/** Top-level fields of `T` declared `.readonly()` (the primary key among them). */
-type ReadonlyKeys<T extends Database.Table> = {
-	[K in keyof T['_']]: T['_'][K] extends { _: { readonly: true } } ? K : never;
-}[keyof T['_']];
+/**
+ * Top-level fields of `T` declared `.readonly()` (the primary key among them).
+ * A table typed only as `Database.Table` (its fields erased, as a table built
+ * by a helper that returns the base type is) has no known readonly fields:
+ * without this check every key would read as readonly and no patch would type.
+ */
+type ReadonlyKeys<T extends Database.Table> = string extends keyof T['_']
+	? never
+	: {
+			[K in keyof T['_']]: T['_'][K] extends { _: { readonly: true } } ? K : never;
+		}[keyof T['_']];
 
 // Defined with the schema types so `DatabaseServer`'s stub types can share it
 // without depending on this Svelte module.
@@ -1604,6 +1611,15 @@ export class ListHandle<
 				this.#mode = result.mode;
 				this.#error = null;
 				this.#status = 'ready';
+				// This one-shot claimed a token the live subscription never saw. The
+				// worker keeps echoing the older one, so every later push would fail
+				// the sequence guard and the list would freeze until a reload. Hand
+				// the subscription this token.
+				if (worker && this.#subscriber_id && token === this.#push_token) {
+					void worker
+						.updateSubscription(this.#subscriber_id, query, token)
+						.catch(() => {});
+				}
 			}
 			return result;
 		} catch (e) {
@@ -1846,6 +1862,7 @@ export class ListHandle<
 					() => $state.snapshot(this.#query_state) as SearchQueryInput,
 				);
 				this.#sent_query = JSON.stringify(initial_query);
+				const subscribe_token = this.#push_token;
 				const subscriber_id = await worker.subscribe(
 					this.entity_type,
 					initial_query,
@@ -1873,7 +1890,7 @@ export class ListHandle<
 						this.#error = null;
 						this.#status = 'ready';
 					}),
-					this.#push_token,
+					subscribe_token,
 					// Liveness probe: the worker pings this periodically and drops the
 					// subscription when the ping stops settling (this tab's port died
 					// without an unsubscribe — crash, hard navigation).
@@ -1893,7 +1910,12 @@ export class ListHandle<
 				const now_query = JSON.stringify(
 					untrack(() => $state.snapshot(this.#query_state)),
 				);
-				if (now_query !== this.#sent_query) this.#schedulePushQuery();
+				// A one-shot (`refresh()`, or a query change pushed before there was
+				// a subscription to update) may also have claimed a newer token while
+				// subscribe was in flight; catch the subscription up to it.
+				if (now_query !== this.#sent_query || this.#push_token !== subscribe_token) {
+					this.#schedulePushQuery();
+				}
 			} catch (e) {
 				if (!current()) return;
 				this.#error = DelightError.fromWorker(e) ?? e;
