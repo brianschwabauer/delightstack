@@ -1,5 +1,52 @@
 # @delightstack/database
 
+## 3.1.0
+
+### Minor Changes
+
+- 2b90ee4: Fix correctness bugs in the database client and its worker.
+
+  - Switching `db_name` (`setScope`) while a sync, write or query is in flight no longer writes one org's rows into the other org's local database. The worker abandons the old scope's work and drops its list subscriptions and outbox listeners. `setScope(db_name, { hooks })` accepts new websocket hooks.
+  - Rows changed by a sync page now drop the worker's cached copy and refresh `db.get` readers, except rows with mutations still queued in the offline outbox: their cached copy (with the local edit) stays, and a read that reaches the server returns the server's row with the queued mutations applied on top. A websocket event without `data` drops the cached row so readers refetch it, and event `data` refreshes only rows already in the entity cache.
+  - A sync page or websocket event older than the version already indexed is skipped, and a recently deleted row cannot be brought back by a page fetched before the delete.
+  - Offline outbox: a mutation the server rejects is rolled back locally (a rejected create's row removed; a rejected update or delete refetched from the server). 408, 425 and 429 retry, honouring `Retry-After`. A 401 pauses the queue with every row kept (a 403 fails that mutation like any other 4xx, so it cannot block the rest); `sync_state` gains `'unauthorized'`, and the queue resumes on the next `init()`, `online`, the app returning to the foreground, or `db.drainOutbox()`. A successful read does not resume it. A `Retry-After` longer than 5 minutes is cut back to 5 minutes. Every connected tab now receives outbox state.
+  - Without a live websocket, the client syncs again on `online` and when the tab becomes visible, at most every 30 seconds.
+  - `EntityState.save()` sends only the fields that changed (nested objects as a nested patch) and keeps edits typed while the save was in flight. With `offline: true`, the answer to that patch is the worker's local copy, which may hold only the indexed fields and the patch; `save()` merges it over the value it saved, so other fields stay in `value` and `server_value`. An offline update of a row with no cached copy no longer caches that partial copy (the next `db.get` reads the server's row with the queued edit on top). A second concurrent `load()` resolves with the entity. A 404 settles as `'ready'` with `server_value === null`; any other failed load is `'error'` with a `DelightError` carrying the status (the worker's `get()` now rejects on non-404 failures instead of resolving `undefined`).
+  - `db.create/update/delete` wait for an in-flight `init()` and reject with a 503 (`worker_unavailable`) when there is no worker, instead of resolving `undefined`. A failed `init()` sets the new `status` value `'error'` and exposes `db.error`. A second `init()` no longer registers the websocket hooks twice.
+  - A list handle stopped while subscribing no longer leaks a worker subscription. List handles are keyed by `source` as well as the query, and handles only ever used through `.load()` are evicted LRU like `db.get` handles. `db.entity(type)` drafts without an id are no longer cached or shared.
+  - `destroy()` on one client no longer closes the worker connection other clients in the tab use.
+  - IndexedDB writes resolve when their transaction commits and reject when it aborts, instead of reporting success early or hanging. Sign-out no longer hangs on a connection that never releases the database.
+  - Types: `db.create()` accepts data without `.default()` fields; `db.update()` takes a deep partial and rejects `id`, `created_at`, `updated_at` and readonly fields. New exported types `CreateInput` and `UpdatePatch`.
+  - After `setScope()` (or `init()` again after `signOut()`), list and `db.get` handles a component still reads are cleared and subscribe again against the new scope, so they keep updating; cached `db.entity()` instances drop the previous scope's row and unsaved edits and load again on their next read. A background refresh started before the switch is not delivered to them. Handles nothing reads are dropped.
+  - A live push, background refresh or `load()` that lands while an `EntityState` has unsaved edits now updates the fields the user has not edited (nested objects field by field) and keeps the edited ones, so the next `save()` no longer sends another client's change back with its old value.
+  - Offline and optimistic updates merge a nested partial patch into the local row the way the server does (objects key by key, arrays and binary values replaced, `null` clears), instead of replacing the whole nested object.
+  - A delete is only remembered (to stop a stale page bringing the row back) when a server time is known for it; the client's clock is no longer used, so a client clock running ahead cannot drop a legitimate re-create.
+
+- 09b2127: Close authorization leaks and fix correctness bugs in `DatabaseServer` and the websocket server.
+
+  - New `DatabaseServer` option `broadcast_data` (default `true`). With `false`, websocket broadcasts carry `action`, `entity_type`, `id` and `sparse` but no `data`. Turn it off when read hooks hide rows from some members of the room.
+  - `list()` cursors carry only the page position, the `order` they were made under and a hash of the query. Every other parameter comes from the request (after `beforeList`), so a hand-made cursor can no longer swap in its own `where`, `limit`, `highlight`, `fields`, `facets`, `distinct_on` or `vector`. Send the same query again with the cursor (only `limit` may change). A cursor from another ordering is a 400 (`cursor_order_mismatch`); one sent with a different `where`, `term`, `fields`, `facets`, `distinct_on`, `vector`, `sparse`, `highlight` or `source`, including a request carrying only the cursor, is a 400 (`cursor_query_mismatch`) instead of paging through the unfiltered table; a malformed one is a 400 (`invalid_cursor`) instead of silently restarting at page one. Every cursor made by the previous version, offset or keyset, is rejected with a 400 (`invalid_cursor`); start again from the first page. The query hash is taken after `beforeList` runs, so a hook that injects a value that changes between requests (for example `published_at: { lte: Date.now() }`) makes every later page fail with `cursor_query_mismatch`: such a hook must produce the same filter for every page.
+  - A write that reuses a known `op_id` for a different kind of write, table or entity is a 409 (`operation_id_conflict`) and is not applied, instead of returning the other write's recorded result.
+  - A duplicate unique value is a 409 (`unique_violation`, `detail` = the field) and a broken foreign key a 409 (`foreign_key_violation`), instead of a 500 carrying SQLite's message.
+  - Sync pages never end inside a run of rows or deletions that share a timestamp, so such rows are no longer skipped. Each sync page reads at most `limit + 1` tombstones instead of every tombstone in the window.
+  - A raw write's `updated_at` more than five seconds ahead of the clock is cut back to that, so one bad value can no longer push the table's sync clock into the future.
+  - `releaseFileDeletions()` and term searches with a large filter stay under Durable Object SQLite's 100-parameter limit.
+  - An unfiltered browse `list()` counts from the maintained document count instead of `COUNT(*)`. An explicit `tolerance` is off in a field with more than 200,000 distinct words, like the default. A number facet accepts at most 100 ranges (400 beyond).
+  - The `/rpc` dev endpoint needs `env.DEV` to be `true` or `'true'`; the string `'false'` no longer enables it.
+  - `allow_readonly` is no longer part of the public `DatabaseServerTransaction` type.
+  - `DatabaseStub` gains `history`, `changesSince`, `operationChanges`, `revert`, `revertOperation`, `appliedOperation`, `pendingFileDeletions`, `releaseFileDeletion` and `releaseFileDeletions`.
+  - README: the file read and clean-up examples resolve `store` through a map of known bindings instead of indexing `env` with a client-supplied name; corrected leftover `batchChanges`/`revertBatch`/`batch_id` names, the removed `/schema` export, and the old claim that objects, arrays and file references share the `json` overflow column.
+  - websocket: `filterEntityChange` receives `data` and `sparse` as well, so a filter can decide by owner without a database read.
+  - websocket: a rate-limited message no longer costs a token, so a sender is allowed again as soon as one refills instead of staying blocked for minutes. The ephemeral bucket now defaults to 60 tokens refilling 30 a second, enough for a presence cursor.
+  - `schema.file()` takes `stores` (the store names a client may set on a reference) and `key_prefix` (what a client-written `key` must start with). `createDatabaseHandle()` rejects a create or update body whose file reference names a store other than the field's own `store` or one listed in `stores`, with a 400 (`file_store_not_allowed`), and a key outside `key_prefix` with a 400 (`file_key_not_allowed`). Writes through the Durable Object stub, and data a `before*` hook returns, are not restricted.
+  - `DatabaseStub.create` and `ScopedDatabase.create` accept data without `.default()` fields, like the client's `db.create`.
+  - websocket: when a connection attempt closes without ever opening, the client worker asks the same URL once over plain HTTP; a 401 or 403 stops the retries and sets the new `ConnectionStatus` value `'unauthorized'` on every tab, until `connect()` is called again or the tab wakes. `createWebsocketHandle()` now authorizes every request to its path and answers an unauthorized one with 401, upgrade or not.
+
+### Patch Changes
+
+- Updated dependencies [6e97deb]
+  - @delightstack/utilities@1.4.0
+
 ## 3.0.5
 
 ### Patch Changes

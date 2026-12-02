@@ -1,5 +1,27 @@
 # @delightstack/styles
 
+## 1.4.0
+
+### Minor Changes
+
+- c8f1fc9: actions, feedback, navigation: one Escape press now closes one layer. Modal, Alert, BottomSheet and CommandPalette handle Escape on keydown, only when they are the top overlay and the key wasn't already handled, and consume it; Toast's Escape-to-dismiss waits until no overlay is open. Popover closes on Escape keydown and consumes it only while open, so a Popover inside a Modal no longer closes the Modal with it.
+
+  New options: `ButtonGroup` `selectable` (a segmented control with nothing picked yet; an `onchange` handler does the same), `CommandPalette` `shortcut` (default `'mod+k'`, `false` turns it off), `Tabs` `keep_mounted` (visited panels stay mounted, hidden and inert), `BottomSheet` `aria_label` and `initial_focus` (as on Modal; by default an element inside the sheet that already has focus or carries `autofocus` keeps it, otherwise the panel takes it), `Callout` `live` (default `true`; `false` drops the live-region role), and the `disable_for_reduced_motion` confetti option. `@delightstack/styles` adds `--focus-ring-color`, which every focus ring in these components uses.
+
+  Accessibility: Modal is labelled by its title, its close button is named, and `modal_id` is now the dialog's `id`; Alert is an `alertdialog` labelled by its title and described by its message. BottomSheet is named, keeps focus inside while blocking and returns it on close. A Button whose promise `onclick` is running, and Pagination's Prev/Next at the first or last page, stay focusable (`aria-disabled`) instead of dropping focus to the page; the busy Button keeps its focus ring. A disabled link Button loses its `href`, a disabled split Button disables its dropdown trigger, and an icon Button is named by its tooltip. Popover's click trigger gets `aria-expanded`/`aria-controls`, and `open_on_focus` no longer strips an author's own `tabindex`. Breadcrumb separators are no longer list items. Back toasts' controls leave the tab order, and keyboard focus inside the toasts pauses their countdown (focus left by a mouse click doesn't, so the toast still times out). With `keep_mounted`, a tab's `aria-controls` names its panel only while that panel is rendered. Tabs, a segmented ButtonGroup, Pagination and Progress keep their state visible in forced-colors mode.
+
+  Fixes: Callout renders visible in server HTML (no shift on hydration, shown without JavaScript) and animates in only when it is mounted on the client rather than hydrated, decided per callout, so the first callout to appear after load animates too. CommandPalette's arrow keys follow the grouped order on screen, and the page doesn't scroll behind it. ThemeToggle reads the stored theme before the first paint (no sun-to-moon animation on load) and keeps every toggle on the page and in other tabs in step. Confetti honours `disable_for_reduced_motion={false}`, runs at the same speed on 120 Hz displays and clears its `onend` timer on unmount. BottomSheet releases its drag listeners and text-selection lock if destroyed mid-drag. Button sizes `'0000'` and `'000'` get a real font size. The reduced-motion spinner keeps turning. Steps' edge fade is eased, its pager shadow is light-mode only, and the current step no longer pulses. The boxed Tabs thumb's corners are concentric with the track.
+
+### Patch Changes
+
+- 6e97deb: utilities: `createDevRpcHandler(request, bindings, env)` now takes the worker env as a third argument and answers 404 unless `env.DEV` is `true` or `'true'`; pass `env` and set `DEV=true` in `.dev.vars` to keep the local RPC bridge working. `DelightError` no longer imports zod: it recognises Zod errors by shape, and `parseSchema` accepts any schema with a `parse` method (zod is no longer a dependency). `generateID` and `generateTimestampID` use `crypto.getRandomValues` with unbiased selection (falling back to `Math.random` only where the platform refuses it, such as a Cloudflare Worker's module scope), and timestamp IDs never sort before an earlier ID from the same process. The `tooltip` attachment now shows on keyboard focus (`:focus-visible`, including focus inside a wrapper host), hides on blur and Escape, describes its host with `aria-describedby` only while showing (on the single control inside a role-less wrapper), and names only an unnamed button or link with `aria-label`, so a labelled input keeps its label. `mutationObserver` observes children, attributes and text by default (it threw before), accepts `options`, and debounces for real. Also fixed: `hexToRgb` for `#rgb`/`#rgba`/`#rrggbbaa`, the OKLCH to RGB round trip, `parseUrl` keeping an explicit `http://`, `encodeWebsafeBase64` with non-Latin-1 text (now UTF-8; `decodeWebsafeBase64` falls back to one character per byte for data that isn't valid UTF-8, so binary and older Latin-1 values still decode), `ripple` on the Space key, `fitText` re-arming its observers, `truncateText` working on text instead of HTML, `onDragDropFile` calling `onDrag(true)` when the target changes, reading folders past 100 entries, and drawing its indicator with existing tokens.
+
+  styles: `global.css` no longer references the undefined `--link` variable.
+
+  components, presence: `.svelte` subpath exports now carry a `types` condition; components no longer lists a nonexistent `src/lib` in `files`.
+
+  images: drop the unused `zod` dependency.
+
 ## 1.3.1
 
 ### Patch Changes
