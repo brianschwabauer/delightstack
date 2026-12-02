@@ -266,6 +266,8 @@
 	import { portal } from './Portal.svelte';
 	import { scrollbar } from './scrollbar.js';
 	import Shortcut from './Shortcut.svelte';
+	import { matchesShortcut, parseShortcut } from './shortcut-keys.js';
+	import { registerOverlay } from './overlay-stack.js';
 
 	const propId = $props.id();
 	let {
@@ -307,6 +309,12 @@
 		 * an async source; debouncing is the parent's responsibility.
 		 */
 		onquery = undefined as ((query: string) => void) | undefined,
+
+		/**
+		 * The keys that open and close the palette from anywhere on the page, joined by
+		 * `+` (`'mod+k'`, `'shift+mod+p'`). `mod` is ⌘ or Ctrl. `false` turns it off.
+		 */
+		shortcut = 'mod+k' as string | false,
 
 		/** Whether an external source (see `onquery`) is still searching —
 		 *  shows "Searching…" instead of "No results found" while empty */
@@ -411,10 +419,16 @@
 		}));
 	});
 
+	// Rows in the order they render (grouped), which is the order the arrow keys walk
+	const nav_commands = $derived(grouped_commands.flatMap((group) => group.commands));
+	const nav_index = $derived(
+		new Map(nav_commands.map((command, index) => [command.id, index])),
+	);
+
 	// The active descendant ID
 	const active_descendant_id = $derived(
-		visible_commands[selected_index]
-			? `${id}-option-${visible_commands[selected_index].id}`
+		nav_commands[selected_index]
+			? `${id}-option-${nav_commands[selected_index].id}`
 			: undefined,
 	);
 
@@ -445,16 +459,29 @@
 		}
 	});
 
-	// Global Ctrl/Cmd+K listener (only the active palette in the registry responds)
+	// The open palette's place in the overlay stack, so Escape closes only the top
+	// overlay when the palette and a dialog are both open
+	let overlay: ReturnType<typeof registerOverlay> | undefined;
+	$effect(() => {
+		if (!open) return;
+		const entry = registerOverlay();
+		overlay = entry;
+		return () => {
+			entry.release();
+			if (overlay === entry) overlay = undefined;
+		};
+	});
+
+	// Global shortcut listener (only the active palette in the registry responds)
+	const parsed_shortcut = $derived(shortcut ? parseShortcut(shortcut) : undefined);
 	$effect(() => {
 		const registration = { isOpen: () => open };
 		paletteRegistry.push(registration);
 		function handleGlobalKeydown(e: KeyboardEvent) {
-			if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
-				if (activePalette() !== registration) return;
-				e.preventDefault();
-				open = !open;
-			}
+			if (!parsed_shortcut || !matchesShortcut(e, parsed_shortcut)) return;
+			if (activePalette() !== registration) return;
+			e.preventDefault();
+			open = !open;
 		}
 		document.addEventListener('keydown', handleGlobalKeydown);
 		return () => {
@@ -481,11 +508,12 @@
 	function handleKeydown(e: KeyboardEvent) {
 		// Escape must work even with zero results (e.g. a query nothing matches)
 		if (e.key === 'Escape') {
+			if (e.defaultPrevented || (overlay && !overlay.isTop())) return;
 			e.preventDefault();
 			close();
 			return;
 		}
-		const count = visible_commands.length;
+		const count = nav_commands.length;
 		if (!count) return;
 
 		switch (e.key) {
@@ -503,11 +531,8 @@
 				break;
 			case 'Enter':
 				e.preventDefault();
-				if (
-					visible_commands[selected_index] &&
-					!visible_commands[selected_index].disabled
-				) {
-					executeCommand(visible_commands[selected_index]);
+				if (nav_commands[selected_index] && !nav_commands[selected_index].disabled) {
+					executeCommand(nav_commands[selected_index]);
 				}
 				break;
 		}
@@ -560,6 +585,7 @@
 		role="dialog"
 		aria-modal="true"
 		aria-label="Command palette"
+		data-command-palette
 		in:scale={{ duration: 150, start: 0.95, opacity: 0 }}
 		out:scale={{ duration: 100, start: 0.95, opacity: 0 }}
 		{@attach focusTrap({
@@ -631,7 +657,7 @@
 						</div>
 					{/if}
 					{#each group.commands as command, group_i (command.id)}
-						{@const flat_index = visible_commands.indexOf(command)}
+						{@const flat_index = nav_index.get(command.id) ?? -1}
 						{@const is_selected = flat_index === selected_index}
 						{@const option_id = `${id}-option-${command.id}`}
 						<!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -688,6 +714,10 @@
 {/if}
 
 <style>
+	/* The same page scroll lock Modal uses */
+	:global(html:has([data-command-palette])) {
+		overflow: hidden;
+	}
 	.backdrop {
 		position: fixed;
 		top: 0;

@@ -555,9 +555,12 @@
 			transition:
 				opacity 200ms ease,
 				visibility 200ms ease;
+			/* Shadows are light-mode only; in dark mode a 1px border-colour ring
+			   separates the pager from the steps behind it instead. */
 			box-shadow:
-				0 2px 6px rgba(0, 0, 0, 0.12),
-				0 1px 2px rgba(0, 0, 0, 0.08);
+				0 2px 6px light-dark(rgb(0 0 0 / 0.12), transparent),
+				0 1px 2px light-dark(rgb(0 0 0 / 0.08), transparent),
+				0 0 0 1px light-dark(transparent, var(--color-border));
 
 			/* Button puts `disabled` on its inner <button>, so reach it via :has().
 			   Muting opacity + dropping the shadow reads as "nothing more this
@@ -603,13 +606,37 @@
 			   so nothing shifts when the steps fit. */
 			padding-block: 0.5rem;
 			margin-block: -0.5rem;
-			/* Edge fades hint at clipped content; 0px fades are a no-op mask. */
+			/* Edge fades hint at clipped content; 0px fades are a no-op mask.
+			   Alpha follows a smoothstep curve over 13 stops per edge: a plain
+			   two-stop fade shows a hard band where it ends. */
 			mask-image: linear-gradient(
 				to right,
-				transparent 0,
-				black var(--fade-l, 0px),
-				black calc(100% - var(--fade-r, 0px)),
-				transparent 100%
+				rgb(0 0 0 / 0) calc(var(--fade-l, 0px) * 0),
+				rgb(0 0 0 / 0.0197) calc(var(--fade-l, 0px) * 0.0833),
+				rgb(0 0 0 / 0.0741) calc(var(--fade-l, 0px) * 0.1667),
+				rgb(0 0 0 / 0.1562) calc(var(--fade-l, 0px) * 0.25),
+				rgb(0 0 0 / 0.2593) calc(var(--fade-l, 0px) * 0.3333),
+				rgb(0 0 0 / 0.3762) calc(var(--fade-l, 0px) * 0.4167),
+				rgb(0 0 0 / 0.5) calc(var(--fade-l, 0px) * 0.5),
+				rgb(0 0 0 / 0.6238) calc(var(--fade-l, 0px) * 0.5833),
+				rgb(0 0 0 / 0.7407) calc(var(--fade-l, 0px) * 0.6667),
+				rgb(0 0 0 / 0.8438) calc(var(--fade-l, 0px) * 0.75),
+				rgb(0 0 0 / 0.9259) calc(var(--fade-l, 0px) * 0.8333),
+				rgb(0 0 0 / 0.9803) calc(var(--fade-l, 0px) * 0.9167),
+				rgb(0 0 0 / 1) calc(var(--fade-l, 0px) * 1),
+				rgb(0 0 0 / 1) calc(100% - var(--fade-r, 0px) * 1),
+				rgb(0 0 0 / 0.9803) calc(100% - var(--fade-r, 0px) * 0.9167),
+				rgb(0 0 0 / 0.9259) calc(100% - var(--fade-r, 0px) * 0.8333),
+				rgb(0 0 0 / 0.8438) calc(100% - var(--fade-r, 0px) * 0.75),
+				rgb(0 0 0 / 0.7407) calc(100% - var(--fade-r, 0px) * 0.6667),
+				rgb(0 0 0 / 0.6238) calc(100% - var(--fade-r, 0px) * 0.5833),
+				rgb(0 0 0 / 0.5) calc(100% - var(--fade-r, 0px) * 0.5),
+				rgb(0 0 0 / 0.3762) calc(100% - var(--fade-r, 0px) * 0.4167),
+				rgb(0 0 0 / 0.2593) calc(100% - var(--fade-r, 0px) * 0.3333),
+				rgb(0 0 0 / 0.1562) calc(100% - var(--fade-r, 0px) * 0.25),
+				rgb(0 0 0 / 0.0741) calc(100% - var(--fade-r, 0px) * 0.1667),
+				rgb(0 0 0 / 0.0197) calc(100% - var(--fade-r, 0px) * 0.0833),
+				rgb(0 0 0 / 0) calc(100% - var(--fade-r, 0px) * 0)
 			);
 		}
 		&.horizontal::-webkit-scrollbar {
@@ -710,15 +737,14 @@
 		}
 
 		/* "You are here" is the loudest step: a solid brand fill with a soft
-		   breathing halo. It used to be a white disc, quieter than the green
-		   completed steps beside it — so the eye landed on the past, not the
-		   present. */
+		   halo. It used to be a white disc, quieter than the green completed
+		   steps beside it — so the eye landed on the past, not the present. */
 		.step.current & {
 			background: var(--color-action, #2563eb);
 			border-color: var(--color-action, #2563eb);
 			color: var(--color-action-text, #fff);
 			font-weight: 600;
-			animation: steps-pulse 2.4s ease-in-out infinite;
+			box-shadow: 0 0 0 3px oklch(from var(--color-action, #2563eb) l c h / 0.22);
 		}
 
 		.step.error & {
@@ -756,7 +782,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #2563eb);
+			outline: 2px solid var(--focus-ring-color, var(--color-action));
 			outline-offset: 2px;
 		}
 	}
@@ -953,18 +979,6 @@
 	}
 
 	/* ========== Animations ========== */
-	/* Neutral breathing halo for the current step — derived from the text
-	   color so it stays hue-free in both light and dark mode. */
-	@keyframes steps-pulse {
-		0%,
-		100% {
-			box-shadow: 0 0 0 3px oklch(from var(--color-action, #2563eb) l c h / 0.22);
-		}
-		50% {
-			box-shadow: 0 0 0 7px oklch(from var(--color-action, #2563eb) l c h / 0.06);
-		}
-	}
-
 	@keyframes steps-shake {
 		0%,
 		100% {
@@ -1001,11 +1015,6 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.step.current .circle {
-			animation: none;
-			/* Keep a static halo so "current" stays identifiable without motion. */
-			box-shadow: 0 0 0 3px oklch(from var(--color-action, #2563eb) l c h / 0.22);
-		}
 		.main {
 			transition: none;
 		}

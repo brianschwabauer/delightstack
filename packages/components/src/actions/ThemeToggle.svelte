@@ -1,4 +1,27 @@
+<script lang="ts" module>
+	type Theme = 'light' | 'dark' | 'auto';
+
+	const STORAGE_KEY = 'delightstack:theme';
+
+	const isTheme = (value: unknown): value is Theme =>
+		value === 'light' || value === 'dark' || value === 'auto';
+
+	function readStoredTheme(): Theme | undefined {
+		try {
+			const stored = localStorage.getItem(STORAGE_KEY);
+			return isTheme(stored) ? stored : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** The theme the page's toggles last chose (or another tab stored), so every
+	 * toggle that applies the theme shows the same one */
+	let shared_theme = $state<Theme | undefined>(undefined);
+</script>
+
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { tooltip, ripple } from '@delightstack/utilities';
 
 	/**
@@ -7,11 +30,9 @@
 	 * between them with a soft fade/scale microinteraction.
 	 */
 
-	const STORAGE_KEY = 'delightstack:theme';
-
 	let {
 		/** The current theme: 'light', 'dark', or 'auto' */
-		theme = $bindable('auto') as 'light' | 'dark' | 'auto',
+		theme = $bindable('auto') as Theme,
 
 		/** Whether the current effective theme is dark. */
 		is_dark = $bindable(false) as boolean,
@@ -53,6 +74,47 @@
 
 	let systemPrefersDark = $state(false);
 
+	// Read the stored choice and the OS preference before the first render on the
+	// client, so a dark page doesn't first draw the sun and then turn it into a moon
+	if (typeof window !== 'undefined') {
+		const stored = readStoredTheme();
+		if (stored) adopt(stored);
+		systemPrefersDark =
+			window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+	}
+
+	/** Icon transitions stay off until after the first paint */
+	let ready = $state(false);
+	$effect(() => {
+		let frame = requestAnimationFrame(() => {
+			frame = requestAnimationFrame(() => (ready = true));
+		});
+		return () => cancelAnimationFrame(frame);
+	});
+
+	function adopt(next: Theme) {
+		const value = disable_auto && next === 'auto' ? 'light' : next;
+		if (value !== untrack(() => theme)) theme = value;
+	}
+
+	// Follow the other toggles on the page. Display-only toggles (apply_theme
+	// false) keep their own state.
+	$effect(() => {
+		const next = shared_theme;
+		if (!apply_theme || next === undefined) return;
+		untrack(() => adopt(next));
+	});
+
+	// And the choice made in another tab
+	$effect(() => {
+		if (!apply_theme) return;
+		function onStorage(e: StorageEvent) {
+			if (e.key === STORAGE_KEY && isTheme(e.newValue)) shared_theme = e.newValue;
+		}
+		window.addEventListener('storage', onStorage);
+		return () => window.removeEventListener('storage', onStorage);
+	});
+
 	const effectiveDark = $derived(
 		theme === 'dark' ? true : theme === 'light' ? false : systemPrefersDark,
 	);
@@ -62,15 +124,6 @@
 	});
 
 	$effect(() => {
-		try {
-			const stored = localStorage.getItem(STORAGE_KEY);
-			if (stored === 'light' || stored === 'dark' || stored === 'auto') {
-				theme = disable_auto && stored === 'auto' ? 'light' : stored;
-			}
-		} catch {
-			// ignore
-		}
-
 		const mql = window.matchMedia('(prefers-color-scheme: dark)');
 		systemPrefersDark = mql.matches;
 
@@ -113,6 +166,7 @@
 			else theme = 'light';
 		}
 		persistTheme(theme);
+		if (apply_theme) shared_theme = theme;
 		onchange?.(theme);
 	}
 
@@ -142,6 +196,7 @@
 	class:is-dark={effectiveDark}
 	class:is-auto={theme === 'auto'}
 	class:has-label={show_label}
+	class:ready
 	aria-label={ariaLabel}
 	onclick={cycleTheme}
 	onkeydown={handleKeyDown}
@@ -230,7 +285,7 @@
 			translate: 0px 1px clamp(-10px, calc(0.2em - 12px), -2px);
 		}
 		&:focus-visible {
-			outline: 2px solid currentColor;
+			outline: 2px solid var(--focus-ring-color, var(--color-action));
 			outline-offset: 2px;
 		}
 
@@ -343,6 +398,14 @@
 		50% {
 			opacity: 1;
 			transform: scale(1.15);
+		}
+	}
+
+	/* Before the first paint the icon takes its initial state without animating */
+	button:not(.ready) {
+		.icon svg,
+		.rays {
+			transition: none;
 		}
 	}
 

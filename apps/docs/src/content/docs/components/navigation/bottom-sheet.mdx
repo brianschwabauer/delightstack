@@ -196,6 +196,8 @@ ${'  '}</div>
 | `backdrop`     | `boolean`                  | `true`             | Render the frosted (blur + tint) backdrop; when `false` it stays transparent but still taps to dismiss |
 | `blocking`     | `boolean`                  | `true`             | Lock body scroll while open                                                                  |
 | `max_width`     | `number`                   | `500`              | Maximum sheet width in pixels (stays centered when wider)                                    |
+| `aria_label`   | `string`                   | `undefined`        | The sheet's accessible name. Without it, a sheet with a `header` is named by the header      |
+| `initial_focus` | `HTMLElement \| string \| false \| (() => HTMLElement \| string \| false)` | `undefined` | Where focus goes when a blocking sheet opens (focus-trap's `initialFocus`); `false` leaves it where it was. By default an element inside that already has focus keeps it, then an `autofocus` element, then the panel |
 | `id`           | `string`                   | auto               | Element ID                                                                                   |
 | `class`        | `string`                   | `''`               | Additional CSS classes                                                                       |
 | `children`     | `Snippet<[number]>`        | `undefined`        | Scrollable content; receives the current morph percent                                       |
@@ -224,8 +226,9 @@ The sheet sets these on its root element (handy for morphing headers and custom 
 
 ## Accessibility
 
-- `role="dialog"` with `aria-modal="true"` on the sheet panel
-- **Escape** dismisses the sheet (when `dismissible` is true)
+- `role="dialog"` with `aria-modal="true"` on the sheet panel, named by `aria_label` or the `header`
+- While `blocking`, focus moves into the sheet as it opens (an element inside that already has focus or carries `autofocus`, otherwise the panel; `initial_focus` overrides this), Tab stays inside it, and focus returns to where it was when the sheet closes
+- **Escape** dismisses the sheet (when `dismissible` is true), unless a dialog is open on top of it
 - Backdrop tap dismisses the sheet (when `dismissible` is true)
 - Body scroll is locked when `blocking` is true
 - Spring-physics animation with rubber banding past the top snap and velocity-based flick dismissal

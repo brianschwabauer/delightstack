@@ -179,6 +179,7 @@ const commands = [
 | `open` | `boolean` | `false` | Controls visibility (`$bindable()`) |
 | `commands` | `CommandOption[]` | `[]` | Available commands to search |
 | `placeholder` | `string` | `'Type a command or search...'` | Input placeholder text |
+| `shortcut` | `string \| false` | `'mod+k'` | Keys that open and close the palette from anywhere on the page, joined by `+` (`'shift+mod+p'`); `mod` is Cmd or Ctrl. `false` turns it off |
 | `recent_limit` | `number` | `5` | Number of recent items to show when input is empty |
 | `group_by` | `'category' \| 'none'` | `'category'` | How to group results |
 | `dense` | `boolean` | `false` | Compact result item spacing |
@@ -234,8 +235,8 @@ interface CommandOption {
 
 | Key | Action |
 |-----|--------|
-| `Ctrl/Cmd + K` | Toggle open (global shortcut) |
-| `Arrow Up` / `Arrow Down` | Navigate results |
+| `Ctrl/Cmd + K` | Toggle open (global shortcut; change it with `shortcut`) |
+| `Arrow Up` / `Arrow Down` | Navigate results, in the order they are shown |
 | `Enter` | Execute selected command |
 | `Escape` | Close palette |
 
@@ -258,3 +259,4 @@ Recently used commands are tracked in memory and shown when the input is empty. 
 - `role="option"` with `aria-selected` and `aria-disabled` on each result item
 - Focus trap keeps focus within the palette while open
 - Input is always focused while the palette is open
+- Page scrolling is locked while the palette is open

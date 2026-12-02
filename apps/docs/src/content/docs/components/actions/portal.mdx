@@ -5,6 +5,7 @@ description: A utility component that renders children in a different DOM locati
 
 import { Portal, portal } from '@delightstack/components/actions';
 import ComponentPreview from '../../../../components/ComponentPreview.astro';
+import PortalDemo from '../../../../components/demos/PortalDemo.svelte';
 
 ## Import
 
@@ -20,11 +21,20 @@ import { portal } from '@delightstack/components';
 
 ## Basic Usage
 
-```svelte
-<Portal>
-  <div>This content renders in the .portals container at the end of body.</div>
-</Portal>
-```
+<ComponentPreview code={`<script>
+${'  '}import { Button, Portal } from '@delightstack/components';
+${'  '}let open = $state(false);
+</script>
+
+<Button onclick={() => (open = !open)}>{open ? 'Hide' : 'Show'} portaled box</Button>
+
+{#if open}
+${'  '}<Portal>
+${'  '}${'  '}<div class="box">I live at the end of &lt;body&gt;</div>
+${'  '}</Portal>
+{/if}`}>
+	<PortalDemo client:load />
+</ComponentPreview>
 
 ## Examples
 

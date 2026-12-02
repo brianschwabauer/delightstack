@@ -53,6 +53,13 @@
 		/** How the panel content animates between tabs. */
 		transition = 'none' as TabsTransition,
 
+		/**
+		 * Keep each tab's `content` panel mounted once it has been shown, hidden (and
+		 * inert) while another tab is active, so form drafts and scroll positions
+		 * survive switching tabs. Panels then switch without `transition`.
+		 */
+		keep_mounted = false,
+
 		/** Show a skeleton loading state in place of the tab list. */
 		skeleton = false,
 
@@ -276,6 +283,26 @@
 
 	const hasPanel = $derived(!!activeContent || !!children);
 	const panelId = $derived(`tabpanel-${id}`);
+
+	/** keep_mounted: the tabs whose panels have been shown, so they stay mounted */
+	let shown_tabs = $state<number[]>([]);
+	$effect(() => {
+		const current = tab;
+		if (!keep_mounted) return;
+		untrack(() => {
+			if (!shown_tabs.includes(current)) shown_tabs = [...shown_tabs, current];
+		});
+	});
+	/** The id of the panel a tab controls, only while that panel is in the DOM */
+	function controlsId(i: number) {
+		if (!keep_mounted) return hasPanel ? panelId : undefined;
+		if (tabs[i]?.content) {
+			return i === tab || shown_tabs.includes(i) ? `${panelId}-${i}` : undefined;
+		}
+		// Tabs without their own `content` share the children panel, rendered only
+		// while the active tab has no `content`
+		return !activeContent && children ? panelId : undefined;
+	}
 </script>
 
 <div
@@ -316,7 +343,7 @@
 					class:disabled={isDisabled}
 					aria-selected={tab === i}
 					aria-disabled={isDisabled || undefined}
-					aria-controls={hasPanel ? panelId : undefined}
+					aria-controls={controlsId(i)}
 					id="tab-{id}-{i}"
 					tabindex={tab === i ? 0 : -1}
 					bind:this={tabEls[i]}
@@ -332,8 +359,33 @@
 		</div>
 
 		{#if hasPanel}
-			<div class="panels" class:animated={effTransition !== 'none'}>
-				{#if effTransition === 'none'}
+			<div class="panels" class:animated={effTransition !== 'none' && !keep_mounted}>
+				{#if keep_mounted}
+					{#each tabs as t, i (i)}
+						{#if t.content && (i === tab || shown_tabs.includes(i))}
+							<div
+								class="panel"
+								role="tabpanel"
+								id="{panelId}-{i}"
+								aria-labelledby="tab-{id}-{i}"
+								tabindex="0"
+								hidden={i !== tab}
+								inert={i !== tab}>
+								{@render t.content()}
+							</div>
+						{/if}
+					{/each}
+					{#if !activeContent && children}
+						<div
+							class="panel"
+							role="tabpanel"
+							id={panelId}
+							aria-labelledby="tab-{id}-{tab}"
+							tabindex="0">
+							{@render children({ tab, select })}
+						</div>
+					{/if}
+				{:else if effTransition === 'none'}
 					<div
 						class="panel"
 						role="tabpanel"
@@ -395,6 +447,18 @@
 			opacity: 0.6;
 			pointer-events: none;
 		}
+
+		/* Boxed: the track's radius, padding and border, and the thumb radius
+		   concentric with it (track radius minus the gap of padding + border) */
+		&.boxed {
+			--_box-radius: var(--radius-lg, 10px);
+			--_box-pad: 0.3rem;
+			--_box-border: 1px;
+			--_thumb-radius: max(
+				calc(var(--_box-radius) - var(--_box-pad) - var(--_box-border)),
+				2px
+			);
+		}
 	}
 
 	/* ========== Tab list ========== */
@@ -422,13 +486,13 @@
 
 		.tabs.boxed & {
 			background: var(--color-bg-muted, #f1f1f1);
-			border: 1px solid var(--color-border, #e0e0e0);
-			border-radius: var(--radius-lg, 10px);
-			padding: 0.3rem;
+			border: var(--_box-border) solid var(--color-border, #e0e0e0);
+			border-radius: var(--_box-radius);
+			padding: var(--_box-pad);
 			gap: 0;
 			@supports (corner-shape: squircle) {
 				corner-shape: squircle;
-				border-radius: calc(var(--radius-lg, 10px) * var(--squircle-ratio, 2));
+				border-radius: calc(var(--_box-radius) * var(--squircle-ratio, 2));
 			}
 		}
 
@@ -494,11 +558,11 @@
 			left: 0;
 			height: auto;
 			background: var(--_thumb-bg);
-			border-radius: calc(var(--radius-lg, 10px) - 0.2rem);
+			border-radius: var(--_thumb-radius);
 			box-shadow: var(--_thumb-shadow);
 			@supports (corner-shape: squircle) {
 				corner-shape: squircle;
-				border-radius: calc((var(--radius-lg, 10px) - 0.2rem) * var(--squircle-ratio, 2));
+				border-radius: calc(var(--_thumb-radius) * var(--squircle-ratio, 2));
 			}
 		}
 	}
@@ -586,7 +650,7 @@
 		}
 
 		&:focus-visible {
-			box-shadow: inset 0 0 0 2px var(--color-action, #1976d2);
+			box-shadow: inset 0 0 0 2px var(--focus-ring-color, var(--color-action));
 			border-radius: var(--radius-md, 5px);
 			@supports (corner-shape: squircle) {
 				corner-shape: squircle;
@@ -616,11 +680,11 @@
 
 		/* ---- Boxed (text rides above the gliding thumb) ---- */
 		.tabs.boxed & {
-			border-radius: calc(var(--radius-lg, 10px) - 0.2rem);
+			border-radius: var(--_thumb-radius);
 			padding: 0.5em 1.1em;
 			@supports (corner-shape: squircle) {
 				corner-shape: squircle;
-				border-radius: calc((var(--radius-lg, 10px) - 0.2rem) * var(--squircle-ratio, 2));
+				border-radius: calc(var(--_thumb-radius) * var(--squircle-ratio, 2));
 			}
 		}
 		/* Dark text for the white thumb — but pills + boxed fills the active tab
@@ -710,7 +774,7 @@
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #1976d2);
+			outline: 2px solid var(--focus-ring-color, var(--color-action));
 			outline-offset: 2px;
 			border-radius: var(--radius-md, 5px);
 			@supports (corner-shape: squircle) {
@@ -789,6 +853,15 @@
 		}
 		.indicator {
 			transition: opacity 150ms ease;
+		}
+	}
+
+	/* Forced colours paint over the indicator, the thumb and the pill fill: the
+	   active tab carries its own outline in the system highlight instead */
+	@media (forced-colors: active) {
+		.tab.active {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
 		}
 	}
 </style>

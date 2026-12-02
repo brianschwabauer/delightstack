@@ -242,6 +242,8 @@ interface ConfettiOptions {
   scalar?: number;
   z_index?: number;
   angle?: number;
+  /** Skip the effect under prefers-reduced-motion (default true) */
+  disable_for_reduced_motion?: boolean;
 }
 
 interface CannonOptions extends ConfettiOptions {
@@ -258,5 +260,6 @@ interface RainOptions extends ConfettiOptions {
 
 - Canvas element has `aria-hidden="true"` (purely decorative)
 - `pointer-events: none` on the canvas so it never blocks interaction
-- Respects `prefers-reduced-motion` by default -- when active, `confetti()` is a no-op
+- Respects `prefers-reduced-motion` by default -- when active, `confetti()` is a no-op. Pass `disable_for_reduced_motion: false` (or the prop) to play it anyway
+- Particles move at the same speed on 60 Hz and 120 Hz displays
 - No sound effects or other sensory output

@@ -194,6 +194,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { portal } from '../actions/Portal.svelte';
+	import { hasOpenOverlay } from '../actions/overlay-stack.js';
 	import Button from '../actions/Button.svelte';
 	import Progress from './Progress.svelte';
 	import ToastSurface from './ToastSurface.svelte';
@@ -286,9 +287,25 @@
 		}
 	});
 
+	/**
+	 * Keyboard focus on a toast's control holds the countdown, like hovering does. Only
+	 * `:focus-visible` focus: a mouse click on a toast button also focuses it, and that
+	 * focus stays after the pointer leaves, which would hold the toast up for good.
+	 */
+	function keyboardFocusInside() {
+		const focused = document.activeElement;
+		if (!focused || !toaster_el?.contains(focused)) return false;
+		try {
+			return focused.matches(':focus-visible');
+		} catch {
+			// Engines without :focus-visible: treat any focus as keyboard focus
+			return true;
+		}
+	}
+
 	// Auto-dismiss countdown. Runs only on the primary instance (so multiple
 	// mounted Toasters never multiply the rate) and pauses while the stack is
-	// hovered or a toast is being dragged.
+	// hovered or focused, or a toast is being dragged.
 	$effect(() => {
 		if (!is_primary) return;
 		if (active_toasts.length === 0) return;
@@ -297,7 +314,7 @@
 		function tick(now: number) {
 			const delta = now - last_time;
 			last_time = now;
-			const paused = expanded || swipe_id !== null;
+			const paused = expanded || keyboardFocusInside() || swipe_id !== null;
 			if (!paused) {
 				for (const t of toasts) {
 					if (t.dismissed || t.options.persistent || t.variant === 'loading') continue;
@@ -311,11 +328,12 @@
 		return () => cancelAnimationFrame(raf_id);
 	});
 
-	// Escape dismisses the front toast.
+	// Escape dismisses the front toast, unless a dialog, sheet or palette is open (the
+	// Escape is theirs) or something else already handled the key.
 	$effect(() => {
 		if (!is_primary) return;
 		function onKeydown(e: KeyboardEvent) {
-			if (e.key === 'Escape') {
+			if (e.key === 'Escape' && !e.defaultPrevented && !hasOpenOverlay()) {
 				const active = active_toasts.filter((t) => t.options.dismissible !== false);
 				if (active.length > 0) active[active.length - 1].dismissed = true;
 			}
@@ -323,6 +341,13 @@
 		document.addEventListener('keydown', onKeydown);
 		return () => document.removeEventListener('keydown', onKeydown);
 	});
+
+	// A toast behind the front one hides its controls (unless the stack is expanded),
+	// so they leave the tab order too. Spread as props so a reachable control keeps
+	// its own tabindex.
+	function controlTabIndex(t: ToastEntry): { tabindex?: number } {
+		return expanded || frontDistance(t) === 0 ? {} : { tabindex: -1 };
+	}
 
 	function getRole(t: ToastEntry): string {
 		return t.variant === 'warning' || t.variant === 'error' ? 'alert' : 'status';
@@ -608,6 +633,7 @@
 							<Button
 								dense
 								size="0"
+								{...controlTabIndex(t)}
 								onclick={() => {
 									t.options.action?.onclick();
 									removeToast(t.id);
@@ -623,6 +649,7 @@
 						type="button"
 						class="close"
 						aria-label="Dismiss notification"
+						{...controlTabIndex(t)}
 						onclick={() => removeToast(t.id)}>
 						<svg
 							viewBox="0 0 24 24"
@@ -922,7 +949,7 @@
 		&:focus-visible {
 			outline: none;
 			&::before {
-				outline: 2px solid var(--color-focus, var(--color-action, Highlight));
+				outline: 2px solid var(--focus-ring-color, var(--color-action));
 				outline-offset: 1px;
 			}
 		}

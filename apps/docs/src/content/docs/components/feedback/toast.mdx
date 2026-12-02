@@ -253,10 +253,10 @@ Dismiss a specific toast by ID, or all toasts if no ID is provided.
 - Uses `role="status"` for default and success toasts (polite announcement)
 - Uses `role="alert"` for warning and error toasts (assertive announcement)
 - Each toast is an `aria-live` region so screen readers announce new toasts
-- Close button has `aria-label="Dismiss notification"`
+- Close button has `aria-label="Dismiss notification"`; the controls of toasts stacked behind the front one leave the tab order until the stack is expanded
 - Action button is keyboard-focusable
-- `Escape` key dismisses the most recent toast
+- `Escape` key dismisses the most recent toast, unless a dialog, sheet or command palette is open (its Escape comes first)
 - Focus does not move to toasts automatically (non-intrusive)
 - Supports swipe-to-dismiss on touch devices
-- Hover over the toast stack pauses all countdown timers
+- Hovering the toast stack, or keyboard focus inside it, pauses all countdown timers
 - Respects `prefers-reduced-motion` (disables slide/scale animations, uses opacity-only transitions)

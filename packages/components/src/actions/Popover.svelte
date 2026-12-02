@@ -798,6 +798,8 @@
 	let stopMouseDownListener = () => {};
 	let stopMouseMoveListener = () => {};
 	let refListeners: Array<() => void> = [];
+	/** The trigger this popover gave a tabindex to (open_on_focus), if any */
+	let tabindex_owner: HTMLElement | undefined;
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 	function stopRefListeners() {
 		refListeners.forEach((destroy) => destroy());
@@ -942,14 +944,21 @@
 		};
 	}
 
-	/** Handles when the user presses enter/escape when the trigger element is focused */
+	/**
+	 * Escape closes an open popover on keydown and is consumed there, so a dialog or
+	 * sheet the popover sits in (which listens for Escape on keydown) stays open.
+	 * Pressed while the popover is closed, it is left for whatever is underneath.
+	 */
+	function onEscapeKeyDown(e: KeyboardEvent) {
+		if (e.key !== 'Escape' || e.defaultPrevented || !untrack(() => opened)) return;
+		opened = false;
+		forcedOpened = false;
+		e.preventDefault();
+		e.stopPropagation();
+	}
+
+	/** Handles when the user presses enter/space when the trigger element is focused */
 	function onRefElementKeyUp(e: KeyboardEvent) {
-		if (e.key === 'Escape') {
-			opened = false;
-			forcedOpened = false;
-			e.preventDefault();
-			e.stopPropagation();
-		}
 		// We should ignore events that are on button like elements
 		// because they will trigger the click event (which will toggle the popover)
 		// If this also runs, it will toggle the popover twice
@@ -972,6 +981,7 @@
 		if (!ref_element) return;
 		ref_element.removeEventListener('blur', onRefElementBlur);
 		ref_element.removeEventListener('keyup', onRefElementKeyUp);
+		ref_element.removeEventListener('keydown', onEscapeKeyDown);
 		if (untrack(() => forcedOpened)) return;
 		if (!untrack(() => opened)) return;
 		opened = false;
@@ -983,6 +993,7 @@
 		ref_element.addEventListener('blur', onRefElementBlur);
 		if (close_on_escape_key) {
 			ref_element.addEventListener('keyup', onRefElementKeyUp);
+			ref_element.addEventListener('keydown', onEscapeKeyDown);
 		}
 		if (untrack(() => forcedOpened)) return;
 		if (untrack(() => opened)) return;
@@ -991,16 +1002,6 @@
 			// Delay opening the popover by a frame so the the animation in effect will work
 			opened = true;
 		});
-	}
-
-	/** Handles when the user presses escape when the portal element is focused */
-	function onPortalElementKeyUp(e: KeyboardEvent) {
-		if (e.key === 'Escape') {
-			opened = false;
-			forcedOpened = false;
-			e.preventDefault();
-			e.stopPropagation();
-		}
 	}
 
 	// Add event listeners when the ref_element is set
@@ -1020,15 +1021,25 @@
 		}
 		if (open_on_focus) {
 			ref_element.addEventListener('focus', onRefElementFocus);
-			ref_element.tabIndex = 0;
+			// Only a trigger that isn't focusable yet gets a tabindex, and only that
+			// one is taken away again: an author's own tabindex stays put
+			if (!ref_element.hasAttribute('tabindex')) {
+				ref_element.tabIndex = 0;
+				tabindex_owner = ref_element;
+			}
 		} else {
 			if (close_on_escape_key) {
 				ref_element.addEventListener('keyup', onRefElementKeyUp);
+				ref_element.addEventListener('keydown', onEscapeKeyDown);
 			} else {
 				ref_element.removeEventListener('keyup', onRefElementKeyUp);
+				ref_element.removeEventListener('keydown', onEscapeKeyDown);
 			}
 			ref_element.removeEventListener('focus', onRefElementFocus);
-			ref_element.removeAttribute('tabindex');
+			if (tabindex_owner === ref_element) {
+				ref_element.removeAttribute('tabindex');
+				tabindex_owner = undefined;
+			}
 		}
 		refListeners.push(
 			() => ref_element?.removeEventListener('mouseenter', onRefElementMouseEnter),
@@ -1037,8 +1048,29 @@
 			() => ref_element?.removeEventListener('focus', onRefElementFocus),
 			() => ref_element?.removeEventListener('blur', onRefElementBlur),
 			() => ref_element?.removeEventListener('keyup', onRefElementKeyUp),
+			() => ref_element?.removeEventListener('keydown', onEscapeKeyDown),
 		);
 		return () => stopListeners();
+	});
+
+	// A click-opened popover is a disclosure: its trigger says whether it is open and
+	// which element it opens. Attributes the trigger already had (a Button with a
+	// `menu` sets its own aria-expanded) are kept on cleanup.
+	$effect(() => {
+		const trigger = ref_element;
+		if (!trigger || !open_on_click) return;
+		const had_expanded = trigger.hasAttribute('aria-expanded');
+		const had_controls = trigger.hasAttribute('aria-controls');
+		if (!had_controls) trigger.setAttribute('aria-controls', id);
+		return () => {
+			if (!had_expanded) trigger.removeAttribute('aria-expanded');
+			if (!had_controls) trigger.removeAttribute('aria-controls');
+		};
+	});
+	$effect(() => {
+		if (ref_element && open_on_click) {
+			ref_element.setAttribute('aria-expanded', opened ? 'true' : 'false');
+		}
 	});
 
 	// Remove any remaining document listeners and pending timers on unmount
@@ -1111,7 +1143,7 @@
 					stopMouseDownListener();
 				},
 			})}
-			onkeyup={onPortalElementKeyUp}
+			onkeydown={onEscapeKeyDown}
 			onclick={(e) => {
 				if (!close_on_inside_click) return;
 				let element = e.target as HTMLElement;

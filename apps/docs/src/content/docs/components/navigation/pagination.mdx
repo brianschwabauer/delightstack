@@ -137,7 +137,8 @@ Control how many sibling and boundary pages are visible.
 - Page buttons are `<button>` elements with `aria-label="Page N"`
 - Current page button has `aria-current="page"`
 - Prev/next buttons have `aria-label="Previous page"` / `aria-label="Next page"`
-- Disabled buttons (first/last page) have `disabled` attribute
+- Prev/next at the first/last page are `aria-disabled="true"` (they stay focusable, so focus isn't lost when the last page is reached)
+- In forced-colors mode the current page is outlined in the system highlight colour
 - Ellipsis markers are `aria-hidden="true"`
 - Page size selector has `aria-label="Items per page"`
 - Focus-visible outlines on all interactive elements

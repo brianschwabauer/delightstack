@@ -37,6 +37,8 @@
 		z_index?: number;
 		/** Launch angle in degrees (90 = straight up) */
 		angle?: number;
+		/** Skip the effect when the user prefers reduced motion. @default true */
+		disable_for_reduced_motion?: boolean;
 	}
 
 	export interface CannonOptions extends ConfettiOptions {
@@ -84,7 +86,14 @@
 	let ctx: CanvasRenderingContext2D | null = null;
 	let particles: Particle[] = [];
 	let animation_frame: number | null = null;
+	/** The previous frame's timestamp, so the physics advance by elapsed time */
+	let last_frame_time: number | null = null;
 	let active_intervals: number[] = [];
+
+	/** The physics constants (velocity, gravity, ticks) are per frame at this rate */
+	const TICK_MS = 1000 / 60;
+	/** A frame later than this (a background tab resuming) advances no further */
+	const MAX_FRAME_MS = 100;
 
 	function isBrowser(): boolean {
 		return typeof window !== 'undefined' && typeof document !== 'undefined';
@@ -262,13 +271,15 @@
 		context.restore();
 	}
 
-	function updateParticle(p: Particle): boolean {
-		p.x += p.vx;
-		p.y += p.vy;
-		p.vx *= p.decay;
-		p.vy = p.vy * p.decay + p.gravity;
-		p.rotation += p.rotation_speed;
-		p.ticks_remaining--;
+	/** Advance a particle by `steps` 60 Hz ticks (fractional on faster displays) */
+	function updateParticle(p: Particle, steps: number): boolean {
+		const decay = Math.pow(p.decay, steps);
+		p.x += p.vx * steps;
+		p.y += p.vy * steps;
+		p.vx *= decay;
+		p.vy = p.vy * decay + p.gravity * steps;
+		p.rotation += p.rotation_speed * steps;
+		p.ticks_remaining -= steps;
 
 		// Fade out in the last 20% of ticks
 		const fade_start = 40;
@@ -279,15 +290,19 @@
 		return p.ticks_remaining > 0;
 	}
 
-	function tick(): void {
+	function tick(now: number): void {
 		if (!ctx || !canvas) return;
+
+		const elapsed = last_frame_time === null ? TICK_MS : now - last_frame_time;
+		last_frame_time = now;
+		const steps = Math.min(Math.max(elapsed, 0), MAX_FRAME_MS) / TICK_MS;
 
 		const w = window.innerWidth;
 		const h = window.innerHeight;
 		ctx.clearRect(0, 0, w, h);
 
 		particles = particles.filter((p) => {
-			const alive = updateParticle(p);
+			const alive = updateParticle(p, steps);
 			if (alive) {
 				drawParticle(ctx!, p);
 			}
@@ -298,17 +313,19 @@
 			animation_frame = requestAnimationFrame(tick);
 		} else {
 			animation_frame = null;
+			last_frame_time = null;
 			removeCanvas();
 		}
 	}
 
 	function startLoop(): void {
 		if (animation_frame !== null) return;
+		last_frame_time = null;
 		animation_frame = requestAnimationFrame(tick);
 	}
 
 	function addParticles(options: ConfettiOptions): void {
-		if (checkReducedMotion()) return;
+		if (options.disable_for_reduced_motion !== false && checkReducedMotion()) return;
 
 		ensureCanvas(options.z_index);
 
@@ -484,6 +501,7 @@
 			cancelAnimationFrame(animation_frame);
 			animation_frame = null;
 		}
+		last_frame_time = null;
 
 		removeCanvas();
 	};
@@ -518,7 +536,7 @@
 		/** Horizontal drift per frame */
 		drift = undefined as number | undefined,
 
-		/** Particle lifetime in frames */
+		/** Particle lifetime in frames (at 60 per second, whatever the display's rate) */
 		ticks = undefined as number | undefined,
 
 		/** Launch origin {x, y} as fraction of viewport (0-1) for local effects */
@@ -554,11 +572,13 @@
 
 	let stop_fn: (() => void) | null = null;
 	let was_active = false;
+	let onend_timer: ReturnType<typeof setTimeout> | undefined;
+	$effect(() => () => clearTimeout(onend_timer));
 
 	// Only forward props the caller actually set, so each preset keeps its own
 	// defaults (e.g. the bigger fireworks/sides bursts) when a prop is left unset.
 	function buildOptions(): ConfettiOptions {
-		const opts: ConfettiOptions = { z_index };
+		const opts: ConfettiOptions = { z_index, disable_for_reduced_motion };
 		if (particle_count !== undefined) opts.particle_count = particle_count;
 		if (spread !== undefined) opts.spread = spread;
 		if (start_velocity !== undefined) opts.start_velocity = start_velocity;
@@ -600,10 +620,11 @@
 		}
 
 		// Schedule onend callback
+		clearTimeout(onend_timer);
 		if (onend) {
 			const estimated_duration =
 				preset === 'cannon' || preset === 'rain' ? duration + 5000 : 5000;
-			setTimeout(() => {
+			onend_timer = setTimeout(() => {
 				onend?.();
 			}, estimated_duration);
 		}

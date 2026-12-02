@@ -170,7 +170,8 @@ function alert(options: AlertOptions): Promise<boolean>;
 
 ## Accessibility
 
-- Inherits all Modal accessibility features (`role="dialog"`, `aria-modal`, focus trap)
+- `role="alertdialog"` with `aria-modal`, labelled by its title and described by its message
+- Inherits the rest of Modal's accessibility features (focus trap, Escape closes only the top dialog)
 - Keyboard navigable: Tab between Confirm and Cancel buttons
 - Escape key and backdrop click trigger the cancel action
 - When `destructive` is true, the `icon` section is styled with the error color

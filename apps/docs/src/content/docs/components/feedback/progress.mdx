@@ -168,5 +168,6 @@ interface ProgressSegment {
 - Uses `role="progressbar"` for determinate mode with `aria-valuenow`, `aria-valuemin`, and `aria-valuemax`
 - Uses `role="status"` for indeterminate mode
 - `aria-label` provides context (e.g., "Uploading file" or "75% complete")
-- Respects `prefers-reduced-motion` -- shows a static partial arc instead of spinning
+- Respects `prefers-reduced-motion` -- the spinner keeps turning (a still ring stops reading as busy) but its arc stays a fixed length
+- In forced-colors mode the bar and arc are painted in the system highlight colour
 - Overlay mode uses `backdrop-filter: blur(2px)` for subtle background blur

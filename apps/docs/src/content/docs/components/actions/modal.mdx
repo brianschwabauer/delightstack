@@ -138,7 +138,7 @@ Animate the modal from a specific trigger element for a connected spatial experi
 | `title` | `string` | `''` | Modal title text |
 | `closable` | `boolean` | `true` | Allow closing via Escape key and backdrop click |
 | `disable_close_icon` | `boolean` | `false` | Hide the X close button |
-| `modal_id` | `string` | `''` | ID used for transition target tracking |
+| `modal_id` | `string` | `''` | The dialog element's `id` |
 | `width` | `string` | `''` | Explicit CSS width (desktop) |
 | `height` | `string` | `''` | Explicit CSS height (desktop) |
 | `max_width` | `string` | `'calc(100vw - 2rem)'` | Maximum width |
@@ -168,9 +168,9 @@ Animate the modal from a specific trigger element for a connected spatial experi
 ## Accessibility
 
 - `role="dialog"` with `aria-modal="true"`
-- `aria-labelledby` pointing to the title element
-- `aria-describedby` pointing to the body content
+- `aria-labelledby` pointing to the title element; without a `title`, pass an `aria-label`
+- The close button is named "Close"
 - Focus trap via `focusTrap` from `@delightstack/utilities` (Tab cycles within modal only)
-- Escape key dismissal (when `closable` is true)
+- Escape key dismissal (when `closable` is true). With dialogs, sheets or a command palette stacked, Escape closes only the top one, and an Escape a control inside already handled (a Select closing its dropdown) is left alone
 - Body scroll is locked while the modal is open (`html { overflow: hidden }`)
 - Backdrop has a blur effect for visual depth

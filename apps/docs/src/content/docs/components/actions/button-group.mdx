@@ -172,6 +172,7 @@ ${'  '}<Button>Three</Button>
 | `disabled` | `boolean` | `false` | Disable all child Buttons via context |
 | `attached` | `boolean` | `true` | Visually connect buttons (shared borders, merged radii). Ignored in segmented mode |
 | `value` | `string \| number` | `undefined` | Bindable selected value. Setting it turns the group into a segmented control |
+| `selectable` | `boolean` | `false` | Make the group a segmented control while `value` is still undefined (nothing picked yet). Passing `onchange` does the same |
 | `onchange` | `(value) => void` | `undefined` | Called when the user picks an option |
 | `id` | `string` | auto-generated | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
@@ -204,4 +205,5 @@ Child Buttons read this context via `getContext('button-group')` and merge the g
 - `role="group"` on the container element
 - Provide an `aria-label` to describe the group's purpose
 - Buttons remain individually focusable
+- In segmented mode each option is a toggle button with `aria-pressed`; in forced-colors mode the selected option is outlined
 - Hovered and focused buttons are raised above siblings via `z-index` for clean border visibility

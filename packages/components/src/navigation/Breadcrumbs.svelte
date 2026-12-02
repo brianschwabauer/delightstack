@@ -311,10 +311,10 @@
 				</li>
 			{/if}
 			{#each { length: skeleton_count } as _, i}
-				{#if show_home || i > 0}
-					<li class="sep">{@render sep()}</li>
-				{/if}
 				<li>
+					{#if show_home || i > 0}
+						<span class="sep" aria-hidden="true">{@render sep()}</span>
+					{/if}
 					<span class="skeleton-cell" style:--shimmer-delay="{i * 120}ms">
 						<span
 							class="skeleton-bar"
@@ -338,8 +338,8 @@
 			{#if !collapsible}
 				{#each allItems as item, i}
 					{@const isLast = i === n - 1}
-					{#if i > 0}<li class="sep">{@render sep()}</li>{/if}
 					<li class:current={isLast} aria-current={isLast ? 'page' : undefined}>
+						{#if i > 0}<span class="sep" aria-hidden="true">{@render sep()}</span>{/if}
 						{@render itemButton(item, i, isLast)}
 					</li>
 				{/each}
@@ -352,10 +352,8 @@
 				<!-- Ellipsis: a real Button + Popover menu listing the collapsed items.
 				     The separator + trigger collapse to zero (pure CSS) once every
 				     middle item fits inline; the portaled Popover is unaffected. -->
-				<li class="sep collapse-inv" style:--bc-reveal="{ellipsisReveal}em">
-					{@render sep()}
-				</li>
 				<li class="collapse-inv" style:--bc-reveal="{ellipsisReveal}em" data-bc-inert>
+					<span class="sep" aria-hidden="true">{@render sep()}</span>
 					<Button
 						transparent
 						dense
@@ -381,22 +379,20 @@
 
 				<!-- Middle items: collapse from the tail side inward as space shrinks -->
 				{#each middleEntries as m (m.item.href ?? m.index)}
-					<li class="sep collapse" style:--bc-reveal="{m.reveal}em">
-						{@render sep()}
-					</li>
 					<li
 						class="collapse"
 						style:--bc-reveal="{m.reveal}em"
 						data-bc-inert
 						data-bc-mid={m.index}>
+						<span class="sep" aria-hidden="true">{@render sep()}</span>
 						{@render itemButton(m.item, m.index, false)}
 					</li>
 				{/each}
 
 				<!-- Tail: always visible -->
 				{#each tailEntries as t (t.item.href ?? t.index)}
-					<li class="sep">{@render sep()}</li>
 					<li class:current={t.isLast} aria-current={t.isLast ? 'page' : undefined}>
+						<span class="sep" aria-hidden="true">{@render sep()}</span>
 						{@render itemButton(t.item, t.index, t.isLast)}
 					</li>
 				{/each}
@@ -508,11 +504,12 @@
 		}
 	}
 
+	/* The separator sits inside the crumb it precedes (not a list item of its
+	 * own), so a trail reads as one list entry per crumb, and a separator
+	 * collapses together with its crumb, clipped by the crumb's .collapse box. */
 	.sep {
-		/* Spacing lives in padding (not gap/margin). When a separator collapses,
-		 * the padding must collapse too — border-box keeps padding at its set
-		 * value even at max-width:0, which would leave a ghost gap — so the
-		 * collapsible variants drive padding-inline with the same clamp. */
+		display: flex;
+		align-items: center;
 		padding-inline: var(--bc-sep-pad);
 		/* Subtler than the full-contrast crumb labels, but still clearly visible.
 		 * Must NOT use --color-text-disabled here: that token is a currentColor-
@@ -521,13 +518,6 @@
 		 * compounds and washes the chevron into the background in both modes. */
 		color: light-dark(var(--color-text-muted, #6b7280), var(--color-text-muted, #9ca3af));
 		flex-shrink: 0;
-
-		&.collapse {
-			padding-inline: clamp(0px, (100cqi - var(--bc-reveal)) * 1000, var(--bc-sep-pad));
-		}
-		&.collapse-inv {
-			padding-inline: clamp(0px, (var(--bc-reveal) - 100cqi) * 1000, var(--bc-sep-pad));
-		}
 
 		svg {
 			display: block;

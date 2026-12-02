@@ -40,6 +40,13 @@
 		/** Number of body placeholder lines shown while skeleton is active */
 		skeleton_lines = 2,
 
+		/**
+		 * Whether the callout is a live region (`role="alert"` for errors and warnings,
+		 * `role="status"` otherwise), so a screen reader announces it as it appears. Set
+		 * `false` for a callout that is always part of the page.
+		 */
+		live = true,
+
 		/** Element ID */
 		id = propId,
 
@@ -60,11 +67,17 @@
 	} = $props();
 
 	let dismissed = $state(false);
-	let visible = $state(false);
-
-	$effect(() => {
-		visible = true;
-	});
+	/**
+	 * Mounted on the client rather than hydrated over server HTML: grows into place
+	 * instead of being there from the start. `$props.id()` is the same on the server
+	 * and during hydration, so a hydrating callout finds its own server-rendered
+	 * element already in the document; a fresh mount gets a new id that isn't there.
+	 */
+	const enter =
+		typeof document !== 'undefined' &&
+		!document.querySelector(
+			`[data-ssr-id="${globalThis.CSS?.escape?.(propId) ?? propId}"]`,
+		);
 
 	const variant = $derived(
 		error ? 'error' : warning ? 'warning' : success ? 'success' : tip ? 'tip' : 'info',
@@ -82,14 +95,15 @@
 	<svelte:element
 		this={banner ? 'aside' : 'div'}
 		{id}
+		data-ssr-id={propId}
 		class={['callout', variant, class_name].filter(Boolean).join(' ')}
 		class:banner
 		class:sticky={banner && sticky}
 		class:dense
 		class:comfortable
 		class:skeleton
-		class:visible
-		role={alertRole ? 'alert' : 'status'}>
+		class:enter
+		role={live ? (alertRole ? 'alert' : 'status') : undefined}>
 		<div class="inner">
 			<div class="icon" aria-hidden="true">
 				{#if icon}
@@ -243,24 +257,24 @@
 		--_gap: 0.75rem;
 		--_accent-bar-margin: -0.25rem;
 		display: grid;
-		grid-template-rows: 0fr;
+		grid-template-rows: 1fr;
 		border-radius: var(--radius-lg);
 		@supports (corner-shape: squircle) {
 			corner-shape: squircle;
 			border-radius: calc(var(--radius-lg) * var(--squircle-ratio, 2));
 		}
 		background: var(--callout-bg);
-		opacity: 0;
-		transform: scale(0.98);
 		transition:
 			grid-template-rows 300ms ease,
 			opacity 300ms ease,
 			transform 300ms ease;
 
-		&.visible {
-			grid-template-rows: 1fr;
-			opacity: 1;
-			transform: scale(1);
+		&.enter {
+			@starting-style {
+				grid-template-rows: 0fr;
+				opacity: 0;
+				transform: scale(0.98);
+			}
 		}
 
 		&.success {
@@ -296,13 +310,6 @@
 			--callout-fg: var(--callout-on);
 			color: var(--callout-on);
 			transform: none;
-			opacity: 0;
-			translate: 0 -100%;
-
-			&.visible {
-				opacity: 1;
-				translate: 0 0;
-			}
 
 			.inner {
 				justify-content: center;
@@ -429,7 +436,7 @@
 		height: 1.4em;
 		line-height: 1.4em;
 
-		.visible & {
+		.enter & {
 			animation: icon-bounce 400ms ease 150ms both;
 		}
 	}
@@ -544,7 +551,7 @@
 		}
 
 		.icon {
-			.visible & {
+			.enter & {
 				animation: none;
 			}
 		}

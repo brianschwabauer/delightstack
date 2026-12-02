@@ -20,8 +20,8 @@
 		orientation: 'horizontal' | 'vertical';
 		/** Whether the buttons are visually attached (merged borders, no gap) */
 		attached: boolean;
-		/** True when the group owns a selection (`bind:value`): child Buttons
-		 *  with a `value` become pressed/unpressed toggles. */
+		/** True when the group owns a selection (`selectable`, `bind:value` or
+		 *  `onchange`): child Buttons with a `value` become pressed/unpressed toggles. */
 		selectable: boolean;
 		/** The selected child's value (selection mode only) */
 		value: string | number | undefined;
@@ -73,6 +73,11 @@
 		 * rest stay quiet inside one shared frame.
 		 */
 		value = $bindable(undefined) as string | number | undefined,
+		/**
+		 * Makes the group a segmented control even while `value` is still undefined
+		 * (nothing picked yet). A defined `value` or an `onchange` handler does the same.
+		 */
+		selectable = false,
 		/** Called with the new value when the user picks an option */
 		onchange = undefined as undefined | ((value: string | number) => void),
 
@@ -85,6 +90,8 @@
 		/** The child elements to display inside the group */
 		children = undefined as undefined | Snippet,
 	} = $props();
+
+	const is_selectable = $derived(selectable || value !== undefined || !!onchange);
 
 	// Getters keep the context live — children re-read the current prop values
 	// whenever the parent updates them (no snapshot + sync effect needed).
@@ -117,10 +124,10 @@
 			return orientation;
 		},
 		get attached() {
-			return attached && value === undefined;
+			return attached && !is_selectable;
 		},
 		get selectable() {
-			return value !== undefined;
+			return is_selectable;
 		},
 		get value() {
 			return value;
@@ -139,13 +146,13 @@
 	class={['button-group', class_name].filter(Boolean).join(' ')}
 	class:vertical={orientation === 'vertical'}
 	class:horizontal={orientation === 'horizontal'}
-	class:attached={attached && value === undefined}
-	class:selectable={value !== undefined}
+	class:attached={attached && !is_selectable}
+	class:selectable={is_selectable}
 	role="group"
 	style:display="inline-flex"
 	style:align-items="stretch"
 	style:flex-direction={orientation === 'vertical' ? 'column' : 'row'}
-	style:gap={attached && value === undefined ? null : '0.25em'}>
+	style:gap={attached && !is_selectable ? null : '0.25em'}>
 	{#if children}{@render children()}{/if}
 </div>
 

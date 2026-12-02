@@ -1,6 +1,7 @@
 /**
  * What a shortcut's key prints on its keycap, for `Shortcut` (the keycaps that
- * `ContextMenu` and `CommandPalette` draw).
+ * `ContextMenu` and `CommandPalette` draw), and matching a shortcut string such as
+ * `'mod+k'` against a keydown (CommandPalette's `shortcut` prop).
  *
  * Pure: the platform comes in as an argument, so it can be tested on both.
  */
@@ -80,4 +81,87 @@ export function shortcutKeyCap(key: string, apple: boolean): ShortcutKeyCap {
 			? key.toUpperCase()
 			: key;
 	return { text, name: GLYPH_NAMES[text] };
+}
+
+/** A keyboard shortcut like `'mod+k'`, split into its key and modifiers */
+export interface ParsedShortcut {
+	/** The key itself, lower case (`k`, `escape`, `/`) */
+	key: string;
+	/** `mod`: Ctrl or ⌘, whichever is held */
+	mod: boolean;
+	ctrl: boolean;
+	meta: boolean;
+	alt: boolean;
+	shift: boolean;
+}
+
+const MODIFIERS: Record<string, keyof Omit<ParsedShortcut, 'key'>> = {
+	mod: 'mod',
+	ctrl: 'ctrl',
+	control: 'ctrl',
+	meta: 'meta',
+	cmd: 'meta',
+	command: 'meta',
+	alt: 'alt',
+	option: 'alt',
+	shift: 'shift',
+};
+
+/**
+ * Split a shortcut string into its key and modifiers. Parts are joined by `+` and
+ * match case-insensitively, using the same names as the keycaps (`Mod`, `Ctrl`, `Cmd`,
+ * `Alt`, `Option`, `Shift`); the last part that isn't a modifier is the key. Returns
+ * undefined when there is no key.
+ * @example parseShortcut('mod+k') // { key: 'k', mod: true, ctrl: false, … }
+ */
+export function parseShortcut(shortcut: string): ParsedShortcut | undefined {
+	const parsed: ParsedShortcut = {
+		key: '',
+		mod: false,
+		ctrl: false,
+		meta: false,
+		alt: false,
+		shift: false,
+	};
+	// A trailing '+' is the plus key itself ('mod++')
+	const parts = shortcut.endsWith('++')
+		? [...shortcut.slice(0, -2).split('+'), '+']
+		: shortcut.split('+');
+	for (const part of parts) {
+		const name = part.trim().toLowerCase();
+		if (!name) continue;
+		const modifier = MODIFIERS[name];
+		if (modifier) parsed[modifier] = true;
+		else parsed.key = name;
+	}
+	return parsed.key ? parsed : undefined;
+}
+
+/** The parts of a keyboard event a shortcut is matched against */
+export type ShortcutEvent = Pick<
+	KeyboardEvent,
+	'key' | 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'
+>;
+
+/**
+ * Whether a keydown matches a parsed shortcut. Modifiers must match exactly, except
+ * that `mod` takes either Ctrl or ⌘. Letters and digits also match by physical key, so
+ * Alt/Option (which changes `event.key` on Apple keyboards) still matches.
+ */
+export function matchesShortcut(event: ShortcutEvent, shortcut: ParsedShortcut) {
+	if (event.altKey !== shortcut.alt || event.shiftKey !== shortcut.shift) return false;
+	if (shortcut.mod) {
+		if (!event.ctrlKey && !event.metaKey) return false;
+		if (shortcut.ctrl && !event.ctrlKey) return false;
+		if (shortcut.meta && !event.metaKey) return false;
+	} else if (event.ctrlKey !== shortcut.ctrl || event.metaKey !== shortcut.meta) {
+		return false;
+	}
+	if (event.key?.toLowerCase() === shortcut.key) return true;
+	const code = /^[a-z]$/.test(shortcut.key)
+		? `Key${shortcut.key.toUpperCase()}`
+		: /^[0-9]$/.test(shortcut.key)
+			? `Digit${shortcut.key}`
+			: undefined;
+	return code !== undefined && event.code === code;
 }

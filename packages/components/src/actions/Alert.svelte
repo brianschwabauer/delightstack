@@ -142,6 +142,9 @@
 	onbackdropclick={handleBackdropClick}
 	initial_focus={() => cancel_button}
 	{id}
+	role="alertdialog"
+	aria-labelledby={title ? `${id}-title` : undefined}
+	aria-describedby={message ? `${id}-message` : undefined}
 	class="alert-modal {class_name}">
 	<div class="alert">
 		{#if Icon}
@@ -150,10 +153,10 @@
 			</div>
 		{/if}
 		{#if title}
-			<h3>{title}</h3>
+			<h3 id="{id}-title">{title}</h3>
 		{/if}
 		{#if message}
-			<p>{message}</p>
+			<p id="{id}-message">{message}</p>
 		{/if}
 		<div class="actions">
 			<Button error={destructive} full_width onclick={oncontinue}>

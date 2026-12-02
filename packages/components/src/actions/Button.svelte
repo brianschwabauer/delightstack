@@ -247,6 +247,12 @@
 	);
 	const resolvedGrouped = $derived(grouped || !!groupContext);
 
+	/** The two sizes below the shared type scale, which has no token for them */
+	const SIZE_FONTS: Partial<Record<NonNullable<typeof size>, string>> = {
+		'0000': '0.625rem',
+		'000': '0.6875rem',
+	};
+
 	let dropdownActive = $state(false);
 	let dropdownTrigger = $state(undefined as undefined | HTMLElement);
 	let menuActive = $state(false);
@@ -379,7 +385,12 @@
 	}
 
 	function handleClick(e: MouseEvent) {
-		if (inFlight || externalLoading) return;
+		// A disabled link and a busy button stay focusable (aria-disabled, not the
+		// disabled attribute), so activation is blocked here instead
+		if ((href && resolvedDisabled) || inFlight || externalLoading) {
+			e.preventDefault();
+			return;
+		}
 		if (isOption && value !== undefined) groupContext?.select(value);
 		if (!onclick) return;
 		const maybePromise = onclick(e);
@@ -461,7 +472,9 @@
 	class:error={resolvedError}
 	class:is-loading={isLoading}
 	{style}
-	style:font-size={resolvedSize === undefined ? null : `var(--font-size-${resolvedSize})`}
+	style:font-size={resolvedSize === undefined
+		? null
+		: (SIZE_FONTS[resolvedSize] ?? `var(--font-size-${resolvedSize})`)}
 	{@attach tooltip(tooltip_message)}>
 	{#if badge}
 		<div class="badge" class:dot={badge === true}>
@@ -471,18 +484,22 @@
 	<svelte:element
 		this={href ? 'a' : 'button'}
 		type={href ? null : type}
-		role="button"
+		role={href ? (resolvedDisabled ? 'link' : null) : 'button'}
 		tabindex={resolvedDisabled || isLoading || (!mounted && !href) ? -1 : 0}
+		aria-label={icon && tooltip_message ? tooltip_message : null}
 		{...rest}
 		{target}
-		{href}
+		href={resolvedDisabled ? null : href}
 		data-sveltekit-noscroll={href?.startsWith('?') ? true : null}
 		data-sveltekit-keepfocus={href?.startsWith('?') ? true : null}
 		{@attach ripple({
 			enabled: !disable_ripple && !resolvedDisabled && !isLoading,
 			zIndex: 1,
 		})}
-		disabled={resolvedDisabled || inFlight || (!mounted && !href)}
+		disabled={href ? null : resolvedDisabled || !mounted}
+		aria-disabled={(href && resolvedDisabled) || (inFlight && !resolvedDisabled)
+			? 'true'
+			: null}
 		aria-busy={isLoading ? 'true' : null}
 		aria-pressed={isOption ? isSelected : null}
 		{value}
@@ -531,6 +548,7 @@
 			aria-expanded={dropdownActive}
 			aria-label="Toggle dropdown"
 			title="Open for more actions"
+			disabled={resolvedDisabled}
 			{@attach ripple({
 				enabled: !disable_ripple && !resolvedDisabled && !isLoading,
 				zIndex: 1,
@@ -1171,7 +1189,9 @@
 			box-shadow: inset 0px 0px 0px 0px var(--color-text);
 			gap: 0.5em;
 
-			&:focus-visible:not(:disabled):not([aria-disabled='true']) {
+			/* A busy button is aria-disabled but keeps focus, so it keeps the ring;
+			   a disabled link (aria-disabled, never busy) can't be focused anyway */
+			&:focus-visible:not(:disabled):not([aria-disabled='true']:not([aria-busy='true'])) {
 				box-shadow: inset 0px 0px 0px 2px var(--color-text);
 				outline: solid 2px var(--color-bg);
 			}
@@ -1675,7 +1695,9 @@
 				&[aria-disabled='true'] {
 					color: rgba(255, 255, 255, 0.65);
 				}
-				&:focus-visible:not(:disabled):not([aria-disabled='true']) {
+				&:focus-visible:not(:disabled):not(
+						[aria-disabled='true']:not([aria-busy='true'])
+					) {
 					box-shadow: none;
 					outline: solid 2px white;
 					outline-offset: 1px;
@@ -1684,7 +1706,9 @@
 					transition: none;
 				}
 				&:hover:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']),
-				&:focus-visible:not(:disabled):not([aria-disabled='true']) {
+				&:focus-visible:not(:disabled):not(
+						[aria-disabled='true']:not([aria-busy='true'])
+					) {
 					color: rgba(255, 255, 255, 1);
 					background-color: rgba(0, 0, 0, 0.9);
 					@supports (backdrop-filter: blur(10px)) {
@@ -1695,6 +1719,13 @@
 					background-color: rgba(0, 0, 0, 1);
 				}
 			}
+		}
+	}
+	/* Forced colours drop the fill that marks a ButtonGroup's selected option */
+	@media (forced-colors: active) {
+		.button.option > button[aria-pressed='true'] {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
 		}
 	}
 </style>

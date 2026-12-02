@@ -210,11 +210,12 @@ little breathing room if precise control matters — or set `max_items` explicit
 ## Accessibility
 
 - Uses `<nav>` with `aria-label="Breadcrumb"`
-- Semantic `<ol>` list for the breadcrumb trail
+- Semantic `<ol>` list for the breadcrumb trail, one list item per crumb; separators are `aria-hidden` decoration inside the crumbs
 - Last item has `aria-current="page"`
 - Home icon includes screen-reader-only text (`<span class="sr-only">`)
-- The ellipsis uses a native `<details>`/`<summary>` disclosure (keyboard- and
-  screen-reader-friendly, works without JS)
+- The ellipsis is a Button named "Show hidden breadcrumbs" (with `aria-haspopup`
+  and `aria-expanded`) that opens a Popover menu of the hidden crumbs. The menu
+  needs JavaScript; the inline collapse itself is pure CSS
 - Collapsed (zero-width) copies are marked `inert` when JS is available, so only
   the visible copy is focusable and announced
 - Automatically generates Schema.org `BreadcrumbList` JSON-LD for SEO

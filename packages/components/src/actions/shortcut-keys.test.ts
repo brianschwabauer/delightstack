@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { shortcutKeyCap } from './shortcut-keys.js';
+import { matchesShortcut, parseShortcut, shortcutKeyCap } from './shortcut-keys.js';
 
 /** What each key prints on its cap, on one platform */
 function caps(keys: string[], apple: boolean) {
@@ -123,5 +123,76 @@ describe('shortcutKeyCap on both platforms', () => {
 		for (const key of ['Mod', 'Ctrl', 'Alt', 'Del', 'Esc', 'Space', 'G', 'F2']) {
 			expect(shortcutKeyCap(key, false).name).toBeUndefined();
 		}
+	});
+});
+
+/** A keydown with no modifier held, plus whatever is given */
+const press = (key: string, held: Partial<KeyboardEvent> = {}) => ({
+	key,
+	code: /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : '',
+	ctrlKey: false,
+	metaKey: false,
+	altKey: false,
+	shiftKey: false,
+	...held,
+});
+
+describe('parseShortcut', () => {
+	it('splits the key from its modifiers, ignoring case and spaces', () => {
+		expect(parseShortcut('Mod + K')).toEqual({
+			key: 'k',
+			mod: true,
+			ctrl: false,
+			meta: false,
+			alt: false,
+			shift: false,
+		});
+		expect(parseShortcut('shift+cmd+p')).toMatchObject({
+			key: 'p',
+			meta: true,
+			shift: true,
+		});
+		expect(parseShortcut('Option+Control+/')).toMatchObject({
+			key: '/',
+			alt: true,
+			ctrl: true,
+		});
+	});
+
+	it('reads a trailing plus as the plus key', () => {
+		expect(parseShortcut('mod++')).toMatchObject({ key: '+', mod: true });
+	});
+
+	it('has no shortcut without a key', () => {
+		expect(parseShortcut('mod+shift')).toBeUndefined();
+		expect(parseShortcut('')).toBeUndefined();
+	});
+});
+
+describe('matchesShortcut', () => {
+	const mod_k = parseShortcut('mod+k')!;
+
+	it('takes Ctrl or Command for mod', () => {
+		expect(matchesShortcut(press('k', { ctrlKey: true }), mod_k)).toBe(true);
+		expect(matchesShortcut(press('k', { metaKey: true }), mod_k)).toBe(true);
+		expect(matchesShortcut(press('K', { ctrlKey: true }), mod_k)).toBe(true);
+	});
+
+	it('needs every modifier and no extra ones', () => {
+		expect(matchesShortcut(press('k'), mod_k)).toBe(false);
+		expect(matchesShortcut(press('k', { ctrlKey: true, shiftKey: true }), mod_k)).toBe(
+			false,
+		);
+		expect(matchesShortcut(press('j', { ctrlKey: true }), mod_k)).toBe(false);
+		const ctrl_k = parseShortcut('ctrl+k')!;
+		expect(matchesShortcut(press('k', { metaKey: true }), ctrl_k)).toBe(false);
+		expect(matchesShortcut(press('k', { ctrlKey: true }), ctrl_k)).toBe(true);
+	});
+
+	it('matches a letter by physical key when Option changes the character', () => {
+		const alt_k = parseShortcut('alt+k')!;
+		expect(
+			matchesShortcut({ ...press('˚', { altKey: true }), code: 'KeyK' }, alt_k),
+		).toBe(true);
 	});
 });

@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { type Snippet, tick, untrack } from 'svelte';
+	import { focusTrap, type FocusTrapOptions } from '@delightstack/utilities';
 	import { portal } from '../actions/Portal.svelte';
 	import { scrollbar } from '../actions/scrollbar.js';
+	import { registerOverlay } from '../actions/overlay-stack.js';
 
 	/**
 	 * A snap point expressed either as a fraction of the viewport height (a value
@@ -67,6 +69,17 @@
 
 		/** Maximum width of the sheet in pixels (it stays centered when wider) */
 		max_width = 500,
+
+		/** The sheet's accessible name. Without it, a sheet with a `header` is named by the header. */
+		aria_label = undefined as string | undefined,
+
+		/**
+		 * Where focus goes when a blocking sheet opens: an element, a selector, or a
+		 * function returning one (focus-trap's `initialFocus`); `false` leaves focus where
+		 * it was. By default focus stays on an element inside the sheet that already has
+		 * it, moves to one marked `autofocus`, and otherwise lands on the panel.
+		 */
+		initial_focus = undefined as FocusTrapOptions['initialFocus'],
 
 		/** Element ID */
 		id = propId,
@@ -429,7 +442,10 @@
 		// Popover trigger stops its pointerup), and a press whose end the sheet
 		// never hears leaves it mid-gesture, following the next move and
 		// ignoring every press after.
-		window.addEventListener('pointermove', onPointerMove, { passive: false, capture: true });
+		window.addEventListener('pointermove', onPointerMove, {
+			passive: false,
+			capture: true,
+		});
 		window.addEventListener('pointerup', onPointerUp, true);
 		window.addEventListener('pointercancel', onPointerUp, true);
 	}
@@ -549,9 +565,33 @@
 		dismiss();
 	}
 
+	// The open sheet's place in the overlay stack: Escape closes only the top overlay.
+	// A sheet that neither blocks the page nor closes on Escape (a persistent peek
+	// sheet) stays out of it, so Escape still reaches whatever else is listening.
+	let overlay: ReturnType<typeof registerOverlay> | undefined;
+	$effect(() => {
+		if (!open || !(blocking || dismissible)) return;
+		const entry = registerOverlay();
+		overlay = entry;
+		return () => {
+			entry.release();
+			if (overlay === entry) overlay = undefined;
+		};
+	});
+
 	function onKeyDown(e: KeyboardEvent) {
-		if (e.key === 'Escape' && dismissible) dismiss();
+		if (e.key !== 'Escape' || e.defaultPrevented || !dismissible) return;
+		if (!overlay?.isTop()) return;
+		e.preventDefault();
+		dismiss();
 	}
+
+	// Destroyed mid-drag (a route change, an `{#if}` flipping): the capture-phase
+	// window listeners and the page-wide text-selection lock would outlive the sheet
+	$effect(() => () => {
+		cancelAnimationFrame(raf_id);
+		if (active_pointer !== null) teardownPointer();
+	});
 
 	// Attach the press handlers manually rather than via Svelte's delegated
 	// `onpointerdown`. The sheet portals to <body>, which can sit outside a
@@ -568,6 +608,20 @@
 			back?.removeEventListener('pointerdown', onBackdropPointerDown);
 		};
 	});
+
+	/**
+	 * Content that asked for focus keeps it: an element inside the sheet that already
+	 * has focus, or one marked `autofocus` (Svelte only autofocuses when nothing else is
+	 * focused, which isn't the case when a button opened the sheet). Otherwise the
+	 * panel itself, which reads the sheet's name without raising a phone keyboard.
+	 */
+	function defaultInitialFocus() {
+		if (!panel_el) return false;
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active !== panel_el && panel_el.contains(active))
+			return active;
+		return panel_el.querySelector<HTMLElement>('[autofocus]') ?? panel_el;
+	}
 
 	// --- Visibility: keep mounted through the close animation ---
 	const visible = $derived(open || offset > 0);
@@ -605,7 +659,17 @@
 			bind:this={panel_el}
 			class="panel"
 			role="dialog"
-			aria-modal={blocking ? 'true' : undefined}>
+			aria-modal={blocking ? 'true' : undefined}
+			aria-label={aria_label}
+			aria-labelledby={!aria_label && header ? `${id}-header` : undefined}
+			{@attach focusTrap({
+				// Only a blocking sheet keeps focus inside
+				enabled: open && blocking,
+				initialFocus: initial_focus === undefined ? defaultInitialFocus : initial_focus,
+				escapeDeactivates: false,
+				allowOutsideClick: true,
+				returnFocusOnDeactivate: true,
+			})}>
 			{#if show_handle}
 				<div class="handle" aria-hidden="true">
 					<div class="bar"></div>
@@ -613,7 +677,7 @@
 			{/if}
 
 			{#if header}
-				<div class="header">
+				<div class="header" id="{id}-header">
 					{@render header(morph)}
 				</div>
 			{/if}
@@ -697,6 +761,11 @@
 		overflow: clip;
 		&:not(:has(> .handle)) {
 			padding-top: 1.5rem;
+		}
+		/* Focus lands on the panel itself as it opens; the whole sheet is not a
+		   control, so it takes no ring */
+		&:focus {
+			outline: none;
 		}
 	}
 

@@ -286,10 +286,9 @@
 				<!-- Compact mode: < 6 / 11 > -->
 				<button
 					type="button"
-					disabled={isFirstPage}
 					aria-disabled={isFirstPage}
 					aria-label="Go to previous page"
-					{@attach ripple({ zIndex: 1 })}
+					{@attach ripple({ zIndex: 1, enabled: !isFirstPage })}
 					onclick={handlePrev}>
 					<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
 						<path
@@ -304,10 +303,9 @@
 				<span class="compact-info">{page} / {total_pages}</span>
 				<button
 					type="button"
-					disabled={isLastPage}
 					aria-disabled={isLastPage}
 					aria-label="Go to next page"
-					{@attach ripple({ zIndex: 1 })}
+					{@attach ripple({ zIndex: 1, enabled: !isLastPage })}
 					onclick={handleNext}>
 					<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
 						<path
@@ -323,10 +321,9 @@
 				<!-- Simple mode: < Prev   Page 6 of 11   Next > -->
 				<button
 					type="button"
-					disabled={isFirstPage}
 					aria-disabled={isFirstPage}
 					aria-label="Go to previous page"
-					{@attach ripple({ zIndex: 1 })}
+					{@attach ripple({ zIndex: 1, enabled: !isFirstPage })}
 					onclick={handlePrev}>
 					<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
 						<path
@@ -342,10 +339,9 @@
 				<span class="simple-info">Page {page} of {total_pages}</span>
 				<button
 					type="button"
-					disabled={isLastPage}
 					aria-disabled={isLastPage}
 					aria-label="Go to next page"
-					{@attach ripple({ zIndex: 1 })}
+					{@attach ripple({ zIndex: 1, enabled: !isLastPage })}
 					onclick={handleNext}>
 					<span>Next</span>
 					<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
@@ -362,10 +358,9 @@
 				<!-- Default mode: < Prev  1  2  ...  5  [6]  7  ...  10  11  Next > -->
 				<button
 					type="button"
-					disabled={isFirstPage}
 					aria-disabled={isFirstPage}
 					aria-label="Go to previous page"
-					{@attach ripple({ zIndex: 1 })}
+					{@attach ripple({ zIndex: 1, enabled: !isFirstPage })}
 					onclick={handlePrev}>
 					<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
 						<path
@@ -397,10 +392,9 @@
 
 				<button
 					type="button"
-					disabled={isLastPage}
 					aria-disabled={isLastPage}
 					aria-label="Go to next page"
-					{@attach ripple({ zIndex: 1 })}
+					{@attach ripple({ zIndex: 1, enabled: !isLastPage })}
 					onclick={handleNext}>
 					<span>Next</span>
 					<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
@@ -537,7 +531,7 @@
 		   surface. Excludes `.current`: the active page button does nothing on click,
 		   so it gets no hover affordance. Snaps in (transition drops `background`),
 		   eases out via the base rule. */
-		&:hover:not(:disabled):not(.current) {
+		&:hover:not(:disabled):not([aria-disabled='true']):not(.current) {
 			background: light-dark(
 				rgb(from var(--color-text, #000) r g b / 0.06),
 				rgb(from var(--color-text, #fff) r g b / 0.08)
@@ -548,13 +542,13 @@
 		   OWN centre. The `perspective()` lives in the button's own transform (not on
 		   a shared parent), so each button's vanishing point is its own centre rather
 		   than the container's — same feel as Button.svelte's press. */
-		&:active:not(:disabled) {
+		&:active:not(:disabled):not([aria-disabled='true']) {
 			transform: perspective(100px)
 				translate3d(0, 1px, clamp(-10px, calc(0.2em - 12px), -2px));
 		}
 
 		&:focus-visible {
-			outline: 2px solid var(--color-action, #2563eb);
+			outline: 2px solid var(--focus-ring-color, var(--color-action));
 			outline-offset: 1px;
 		}
 
@@ -566,7 +560,10 @@
 			color: var(--color-action-text, white);
 		}
 
-		&:disabled {
+		/* At the first or last page Prev/Next stay focusable (aria-disabled, not
+		   disabled): a button disabled under the keyboard drops focus to <body> */
+		&:disabled,
+		&[aria-disabled='true'] {
 			opacity: 0.4;
 			cursor: not-allowed;
 		}
@@ -634,6 +631,14 @@
 
 		button {
 			transition: none;
+		}
+	}
+
+	/* Forced colours paint over the current page's fill, so it gets an outline */
+	@media (forced-colors: active) {
+		button.current {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
 		}
 	}
 </style>

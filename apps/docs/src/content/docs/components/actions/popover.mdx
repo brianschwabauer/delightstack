@@ -221,5 +221,7 @@ ${'  '}${'  '}<p style="width: 240px">Stays inside the window.</p>
 - Focus trap via `focusTrap` from `@delightstack/utilities` keeps Tab cycling within the popover
 - Escape key closes the popover (respects nested popovers -- closes innermost first)
 - Focus returns to the trigger element on close
+- With `open_on_click`, the trigger gets `aria-expanded` and `aria-controls` pointing at the panel
+- `open_on_focus` makes a non-focusable trigger focusable; a trigger with its own `tabindex` keeps it
 - Keyboard activation on the trigger element via Enter/Space (when `open_on_click` or `open_on_focus` is used)
 - Proper `z-index` stacking with `data-popover-index` for nested popovers

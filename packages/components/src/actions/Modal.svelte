@@ -32,6 +32,7 @@
 	} from '@delightstack/utilities';
 	import Button from './Button.svelte';
 	import { scrollbar } from './scrollbar.js';
+	import { registerOverlay } from './overlay-stack.js';
 
 	let {
 		/** Title text displayed as the dialog header */
@@ -46,7 +47,7 @@
 		/** Whether the close icon should be hidden or not */
 		disable_close_icon = false,
 
-		/** The ID of the modal - used to set/unset transition targets automatically */
+		/** The ID of the dialog element */
 		modal_id = '',
 
 		/** The CSS string width of the modal (when on desktop) */
@@ -111,7 +112,6 @@
 	} = $props();
 
 	const titleId = `modal-title-${generateID({ length: 6 })}`;
-	const bodyId = `modal-body-${generateID({ length: 6 })}`;
 	const easing = (t: number, factor = 0.5) => quartOut(t) * factor + (1 - factor);
 	let _open = $state(open);
 	$effect(() => listenForLastClickedElement());
@@ -164,8 +164,24 @@
 			}
 		}
 	}
-	function handleEscapeKey({ key }: KeyboardEvent) {
-		if (key === 'Escape') close();
+	// The open dialog's place in the overlay stack: with a sheet, palette or another
+	// dialog stacked on top, Escape belongs to that one
+	let overlay: ReturnType<typeof registerOverlay> | undefined;
+	$effect(() => {
+		if (!_open) return;
+		const entry = registerOverlay();
+		overlay = entry;
+		return () => {
+			entry.release();
+			if (overlay === entry) overlay = undefined;
+		};
+	});
+
+	function handleEscapeKey(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || event.defaultPrevented) return;
+		if (!_open || !overlay?.isTop()) return;
+		event.preventDefault();
+		close();
 	}
 
 	function mountModal(node: HTMLElement) {
@@ -181,7 +197,7 @@
 	}
 </script>
 
-<svelte:window onkeyup={handleEscapeKey} />
+<svelte:window onkeydown={handleEscapeKey} />
 
 {#if _open}
 	<div
@@ -189,10 +205,10 @@
 		{style}
 		in:modalIn={{ key: 'modal' }}
 		out:modalOut
+		id={modal_id || undefined}
 		role="dialog"
 		aria-modal="true"
-		aria-labelledby={titleId}
-		aria-describedby={bodyId}
+		aria-labelledby={title ? titleId : undefined}
 		{@attach focusTrap({
 			escapeDeactivates: false,
 			allowOutsideClick: true,
@@ -204,7 +220,6 @@
 		<div
 			class="body"
 			class:has-footer={!!(footer || footer_start || footer_end)}
-			id={bodyId}
 			style:width
 			style:height
 			style:max-width={max_width}
@@ -216,7 +231,7 @@
 					class:no-close={!closable || disable_close_icon}>
 					{#if closable && !disable_close_icon}
 						<div class="close">
-							<Button transparent icon onclick={close} size="0">
+							<Button transparent icon onclick={close} size="0" aria-label="Close">
 								<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
 									<path
 										d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
@@ -224,7 +239,7 @@
 							</Button>
 						</div>
 					{/if}
-					{#if title}<h2>{title}</h2>{/if}
+					{#if title}<h2 id={titleId}>{title}</h2>{/if}
 					{#if header}
 						{@render header()}
 					{:else}

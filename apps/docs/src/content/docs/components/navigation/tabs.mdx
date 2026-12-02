@@ -183,6 +183,7 @@ final list's height so nothing shifts when content arrives.
 | `tab` | `number` | `0` | Index of the active tab (`$bindable`) |
 | `tabs` | `TabItem[]` | `[]` | The tab buttons to render, in order. The array index is the tab's value. |
 | `transition` | `'none' \| 'fade' \| 'slide'` | `'none'` | How the panel animates between tabs |
+| `keep_mounted` | `boolean` | `false` | Keep each tab's `content` panel mounted once shown (hidden and `inert` while inactive), so form drafts and scroll positions survive switching tabs. Panels then switch without `transition` |
 | `pills` | `boolean` | `false` | Use pill-shaped tab buttons |
 | `boxed` | `boolean` | `false` | Use boxed / segmented-control tab style |
 | `orientation` | `'horizontal' \| 'vertical'` | `'horizontal'` | Tab list orientation |
@@ -230,9 +231,10 @@ type TabsTransition = 'none' | 'fade' | 'slide';
 
 - The tab list uses `role="tablist"` with `aria-orientation`
 - Each button uses `role="tab"` with `aria-selected` and `aria-controls`
-- The panel uses `role="tabpanel"` with `aria-labelledby` pointing at the active tab
+- The panel uses `role="tabpanel"` with `aria-labelledby` pointing at the active tab (with `keep_mounted`, each tab controls its own panel)
 - **Arrow Left / Right** (or **Up / Down** when vertical) moves between tabs
 - **Home** / **End** jumps to the first / last enabled tab
 - **Enter / Space** activates the focused tab
 - Roving `tabindex` keeps the tab list a single tab stop; disabled tabs are skipped
 - The sliding indicator and content transitions respect `prefers-reduced-motion`
+- In forced-colors mode the active tab is outlined in the system highlight colour

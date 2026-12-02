@@ -372,11 +372,10 @@
 		}
 	}
 
+	/* Reduced motion keeps the spinner turning (a still ring stops reading as busy)
+	   and drops only the arc's grow-and-shrink, leaving a fixed-length arc. */
 	@media (prefers-reduced-motion: reduce) {
 		.progress {
-			&.circular.indeterminate .spinner {
-				animation: none;
-			}
 			&.circular.indeterminate .arc {
 				animation: none;
 				stroke-dasharray: calc(var(--spinner-c) * 0.65) calc(var(--spinner-c) * 1.6);
@@ -388,6 +387,29 @@
 			}
 			&.linear.striped .fill {
 				animation: none;
+			}
+		}
+	}
+
+	/* Forced colours flatten the fill into the track: outline the track and paint
+	   the done part (bar or arc) in the system highlight */
+	@media (forced-colors: active) {
+		.progress {
+			&.linear .track {
+				outline: 1px solid CanvasText;
+			}
+			&.linear .fill {
+				forced-color-adjust: none;
+				background: Highlight;
+			}
+			&.circular circle {
+				forced-color-adjust: none;
+			}
+			&.circular circle.track {
+				stroke: GrayText;
+			}
+			&.circular circle.arc {
+				stroke: Highlight;
 			}
 		}
 	}

@@ -172,6 +172,7 @@ ${'  '}Scheduled maintenance tonight at 11pm UTC.
 | `dense` | `boolean` | `false` | Compact padding |
 | `comfortable` | `boolean` | `false` | Relaxed padding |
 | `skeleton` | `boolean` | `false` | Show loading skeleton state |
+| `live` | `boolean` | `true` | Make the callout a live region (`role="alert"` / `role="status"`) so it is announced as it appears. Set `false` for a callout that is always part of the page |
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
 | `children` | `Snippet` | - | Main content |
@@ -188,6 +189,8 @@ ${'  '}Scheduled maintenance tonight at 11pm UTC.
 
 - Uses `role="alert"` for warning and error variants
 - Uses `role="status"` for info, success, and tip variants
+- `live={false}` leaves the role off, for a static callout that shouldn't be announced
+- A callout in the server HTML is visible from the first paint; only one mounted on the client (not hydrated) animates in
 - Banner mode renders as a semantic `<aside>` element, inline mode uses `<div>`
 - Icon has `aria-hidden="true"`
 - Dismiss button has `aria-label="Dismiss"`
