@@ -56,7 +56,6 @@ function edit(overrides: Partial<SuggestionEdit> = {}): SuggestionEdit {
 	};
 }
 
-
 /*
  * The ambiguous case, which is the one the review argued about.
  *
@@ -150,10 +149,12 @@ describe('a suggestion nothing distinguishes', () => {
 			onStale: on_stale,
 		});
 		const [, details] = on_stale.mock.calls.at(-1)!;
-		expect(details.map((entry: { suggestion: { id: string }; reason: string }) => [
-			entry.suggestion.id,
-			entry.reason,
-		])).toEqual([
+		expect(
+			details.map((entry: { suggestion: { id: string }; reason: string }) => [
+				entry.suggestion.id,
+				entry.reason,
+			]),
+		).toEqual([
 			['gone', 'missing'],
 			['twice', 'ambiguous'],
 		]);
@@ -224,7 +225,9 @@ describe('resolving a suggestion against the document', () => {
 		// the text and the context equally well. `the cat sat` is 11 characters
 		// and the second paragraph opens after it.
 		expect(resolved[0].from).toBeGreaterThan(1 + 'the cat sat'.length);
-		expect(editor.state.doc.resolve(resolved[0].from).parent.attrs.block_id).toBe('second');
+		expect(editor.state.doc.resolve(resolved[0].from).parent.attrs.block_id).toBe(
+			'second',
+		);
 	});
 
 	it('reports a suggestion whose text is gone as stale rather than dropping it', () => {
@@ -476,8 +479,16 @@ describe('anchoring the awkward cases', () => {
 			content: {
 				type: 'doc',
 				content: [
-					{ type: 'paragraph', attrs: { block_id: 'a' }, content: [{ type: 'text', text: 'first' }] },
-					{ type: 'paragraph', attrs: { block_id: 'b' }, content: [{ type: 'text', text: 'second' }] },
+					{
+						type: 'paragraph',
+						attrs: { block_id: 'a' },
+						content: [{ type: 'text', text: 'first' }],
+					},
+					{
+						type: 'paragraph',
+						attrs: { block_id: 'b' },
+						content: [{ type: 'text', text: 'second' }],
+					},
 				],
 			} as JSONContent,
 		});
@@ -531,10 +542,16 @@ describe('anchoring the awkward cases', () => {
 		});
 		const proposal = edit({ find: 'cat', replace: 'dog', block_id: 'b' });
 		const before = new Editor({
-			content: { type: 'doc', content: [block('a', 'first cat'), block('b', 'second cat')] } as JSONContent,
+			content: {
+				type: 'doc',
+				content: [block('a', 'first cat'), block('b', 'second cat')],
+			} as JSONContent,
 		});
 		const after = new Editor({
-			content: { type: 'doc', content: [block('b', 'second cat'), block('a', 'first cat')] } as JSONContent,
+			content: {
+				type: 'doc',
+				content: [block('b', 'second cat'), block('a', 'first cat')],
+			} as JSONContent,
 		});
 		const from_before = resolveSuggestions(before.state.doc, [proposal]).resolved[0];
 		const from_after = resolveSuggestions(after.state.doc, [proposal]).resolved[0];
@@ -556,11 +573,18 @@ describe('anchoring the awkward cases', () => {
 		const content = Array.from({ length: 400 }, (_, i) => ({
 			type: 'paragraph',
 			attrs: { block_id: `b${i}` },
-			content: [{ type: 'text', text: `Block ${i}: ${'lorem ipsum dolor sit amet '.repeat(8)}` }],
+			content: [
+				{ type: 'text', text: `Block ${i}: ${'lorem ipsum dolor sit amet '.repeat(8)}` },
+			],
 		}));
 		const editor = new Editor({ content: { type: 'doc', content } as JSONContent });
 		const edits = Array.from({ length: 60 }, (_, i) =>
-			edit({ id: `s${i}`, block_id: `b${i * 6}`, find: `Block ${i * 6}:`, replace: `Blk:` }),
+			edit({
+				id: `s${i}`,
+				block_id: `b${i * 6}`,
+				find: `Block ${i * 6}:`,
+				replace: `Blk:`,
+			}),
 		);
 		expect(resolveSuggestions(editor.state.doc, edits).stale).toEqual([]);
 		const started = performance.now();
@@ -628,18 +652,18 @@ describe('commands with nothing bound behind them', () => {
 		const commands = suggestionCommands(options);
 		expect(commands.acceptSuggestion(editor.state, undefined, editor.view!)).toBe(false);
 		expect(commands.rejectSuggestion(editor.state, undefined, editor.view!)).toBe(false);
-		expect(commands.acceptAllSuggestions(editor.state, undefined, editor.view!)).toBe(false);
+		expect(commands.acceptAllSuggestions(editor.state, undefined, editor.view!)).toBe(
+			false,
+		);
 		editor.destroy();
 	});
 
 	it('still report success when the host is listening', () => {
 		const options = { source: () => [edit()], onAccept: vi.fn() };
 		const editor = editorWith(SENTENCE, options);
-		expect(suggestionCommands(options).acceptSuggestion(
-			editor.state,
-			undefined,
-			editor.view!,
-		)).toBe(true);
+		expect(
+			suggestionCommands(options).acceptSuggestion(editor.state, undefined, editor.view!),
+		).toBe(true);
 		expect(options.onAccept).toHaveBeenCalledTimes(1);
 		editor.destroy();
 	});
@@ -696,7 +720,9 @@ describe('what a screen reader gets', () => {
 		const editor = editorWith(`start ${long} end`, {
 			source: () => [edit({ find: long, replace: 'short' })],
 		});
-		const label = document.querySelector('.ds-suggestion-chip')!.getAttribute('aria-label')!;
+		const label = document
+			.querySelector('.ds-suggestion-chip')!
+			.getAttribute('aria-label')!;
 		expect(label.length).toBeLessThan(140);
 		expect(label).toContain('…');
 		editor.destroy();

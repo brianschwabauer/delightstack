@@ -187,7 +187,11 @@ describe('markdown seam — paste', () => {
 			markdown: {
 				looks_like: () => true,
 				parse: () => [
-					{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'H' }] },
+					{
+						type: 'heading',
+						attrs: { level: 2 },
+						content: [{ type: 'text', text: 'H' }],
+					},
 				],
 			},
 		});

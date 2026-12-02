@@ -93,7 +93,10 @@ export function resolveSearchFields(
  * fields and a positive length. It arrives from a URL as arbitrary JSON, so
  * it is checked here once, identically for every driver.
  */
-export function validateHighlight(query: SearchQuery, search_fields: readonly string[]): void {
+export function validateHighlight(
+	query: SearchQuery,
+	search_fields: readonly string[],
+): void {
 	const option = query.highlight as unknown;
 	if (option === undefined || typeof option === 'boolean') return;
 	const fail = (message: string) =>
@@ -108,7 +111,9 @@ export function validateHighlight(query: SearchQuery, search_fields: readonly st
 		}
 		for (const field of fields as string[]) {
 			if (!search_fields.includes(field)) {
-				throw fail(`\`highlight.fields\` names "${field}", which this query does not search.`);
+				throw fail(
+					`\`highlight.fields\` names "${field}", which this query does not search.`,
+				);
 			}
 		}
 	}

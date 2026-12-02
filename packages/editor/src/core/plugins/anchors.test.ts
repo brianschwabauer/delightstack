@@ -273,7 +273,11 @@ describe('resolveAnchors, over generated documents', () => {
 	];
 
 	/** A document, and the text of each block with atoms padded as the resolver pads them. */
-	function generateDocument(): { content: JSONContent; texts: string[]; ids: Array<string | null> } {
+	function generateDocument(): {
+		content: JSONContent;
+		texts: string[];
+		ids: Array<string | null>;
+	} {
 		const blocks: JSONContent[] = [];
 		const texts: string[] = [];
 		const ids: Array<string | null> = [];
@@ -379,7 +383,10 @@ describe('the stale cache', () => {
 			{ doc: docOf('He walked toward the sea.'), anchor: { text: 'walked' } },
 			{ doc: docOf('He walked toward the sea.'), anchor: { text: 'nowhere' } },
 			{ doc: docOf('a a'), anchor: { text: 'a' } },
-			{ doc: docOf({ id: 'b1', text: 'alpha' }), anchor: { block_id: 'b1', text: 'alpha' } },
+			{
+				doc: docOf({ id: 'b1', text: 'alpha' }),
+				anchor: { block_id: 'b1', text: 'alpha' },
+			},
 			{ doc: docOf('café'), anchor: { text: 'café'.normalize('NFD') } },
 		];
 		for (const scenario of cases) {
@@ -513,7 +520,9 @@ describe('the stale cache', () => {
 
 		// One block edited, as a keystroke does. Every other block is the same
 		// immutable node, so the cache sees exactly one fresh block.
-		const edited = docOf(...blocks.map((b, at) => (at === 7 ? { ...b, text: `${b.text}!` } : b)));
+		const edited = docOf(
+			...blocks.map((b, at) => (at === 7 ? { ...b, text: `${b.text}!` } : b)),
+		);
 
 		const cold = Date.now();
 		for (let run = 0; run < 20; run++) {

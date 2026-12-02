@@ -1097,7 +1097,12 @@ describe('non-scalar field storage', () => {
 				`TEXT CHECK (json_valid("${field}"))`,
 			);
 		}
-		expect(table.config.json_fields).toEqual(['address', 'tags', 'embedding', 'location']);
+		expect(table.config.json_fields).toEqual([
+			'address',
+			'tags',
+			'embedding',
+			'location',
+		]);
 	});
 });
 

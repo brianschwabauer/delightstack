@@ -120,10 +120,7 @@ export interface SuggestionDecorationsOptions {
 	 * the alternative to refusing is striking through a sentence the user did
 	 * not mean.
 	 */
-	onStale?(
-		stale: readonly SuggestionEdit[],
-		details: readonly StaleSuggestion[],
-	): void;
+	onStale?(stale: readonly SuggestionEdit[], details: readonly StaleSuggestion[]): void;
 	/** Draw the per-suggestion accept/reject chip. On by default. */
 	chips?: boolean;
 	/** Overridable for translation. */
@@ -409,7 +406,9 @@ export function suggestionDecorations(options: SuggestionDecorationsOptions): Pl
 	function reportStale(details: StaleSuggestion[]): void {
 		// The reason is part of the key, not just the id: a suggestion that was
 		// ambiguous and is now missing is a different thing to say about it.
-		const key = details.map((entry) => `${entry.suggestion.id}:${entry.reason}`).join(',');
+		const key = details
+			.map((entry) => `${entry.suggestion.id}:${entry.reason}`)
+			.join(',');
 		if (key === last_stale) return;
 		last_stale = key;
 		options.onStale?.(

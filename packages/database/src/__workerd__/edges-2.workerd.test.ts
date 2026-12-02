@@ -52,7 +52,9 @@ describe('fresh detection', () => {
 				},
 			]);
 			const report = v2.schemaReport();
-			const names = (v2.list('contact', { sparse: false } as never) as { hits: any[] }).hits.map((hit: any) => hit.document?.name);
+			const names = (
+				v2.list('contact', { sparse: false } as never) as { hits: any[] }
+			).hits.map((hit: any) => hit.document?.name);
 			const stranded = db.state.storage.sql
 				.exec(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'person'`)
 				.toArray().length;
@@ -170,8 +172,12 @@ describe('drain inside a rolled-back transaction', () => {
 			}
 			expect(threw).toBe(true);
 			const row = server.get('deal', deal.id);
-			const zebra = (server.list('deal', { term: 'Zebra' } as never) as { hits: { id: string }[] }).hits.map((r) => r.id);
-			const elm = (server.list('deal', { term: 'Elm' } as never) as { hits: { id: string }[] }).hits.map((r) => r.id);
+			const zebra = (
+				server.list('deal', { term: 'Zebra' } as never) as { hits: { id: string }[] }
+			).hits.map((r) => r.id);
+			const elm = (
+				server.list('deal', { term: 'Elm' } as never) as { hits: { id: string }[] }
+			).hits.map((r) => r.id);
 			const pending = db.state.storage.sql
 				.exec(`SELECT COUNT(*) AS n FROM _changes`)
 				.one().n;
@@ -231,12 +237,16 @@ describe('JSON column move of odd legacy values', () => {
 				`UPDATE doc SET "json" = json_object('meta', 'just text'), _w = 1 - _w WHERE id = ?`,
 				row.id,
 			);
-			const state = JSON.parse(String(sql.exec(`SELECT json FROM state WHERE id = 'main'`).one().json));
+			const state = JSON.parse(
+				String(sql.exec(`SELECT json FROM state WHERE id = 'main'`).one().json),
+			);
 			delete state.json_columns_moved;
 			sql.exec(`UPDATE state SET json = ? WHERE id = 'main'`, JSON.stringify(state));
 			const v2 = boot(db, { doc });
 			expect(v2.schemaReport().json_columns_pending).toEqual([]);
-			expect(sql.exec(`SELECT meta FROM doc WHERE id = ?`, row.id).one().meta).toBe('"just text"');
+			expect(sql.exec(`SELECT meta FROM doc WHERE id = ?`, row.id).one().meta).toBe(
+				'"just text"',
+			);
 		});
 	});
 });
@@ -294,7 +304,9 @@ describe('explainSql and comments', () => {
 	it('sees a settings PRAGMA behind a leading comment', async () => {
 		await runInDurableObject(dbStub(), (db: TestDatabase) => {
 			const server = open(db);
-			expect(() => server.explainSql('/* hi */ PRAGMA case_sensitive_like = 1')).toThrow();
+			expect(() =>
+				server.explainSql('/* hi */ PRAGMA case_sensitive_like = 1'),
+			).toThrow();
 			expect(() =>
 				server.execMany([['EXPLAIN -- x\n PRAGMA case_sensitive_like = 1']]),
 			).toThrow();

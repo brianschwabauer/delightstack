@@ -239,7 +239,11 @@ describe('code is not prose', () => {
 	function typeCode(view: EditorView, text: string): void {
 		const code = view.state.schema.marks.code;
 		const { from } = view.state.selection;
-		view.dispatch(view.state.tr.insertText(text, from).addMark(from, from + text.length, code.create()));
+		view.dispatch(
+			view.state.tr
+				.insertText(text, from)
+				.addMark(from, from + text.length, code.create()),
+		);
 		// Land the caret at the end, inside the mark.
 		const at = from + text.length;
 		view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at)));

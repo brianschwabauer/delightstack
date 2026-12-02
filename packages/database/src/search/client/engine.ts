@@ -418,10 +418,18 @@ export class IdbSearchEngine {
 			const raw: string[][] = [];
 			const tolerances: number[] = [];
 			for (const term of plan) {
-				const tolerance = fieldTolerance(term, dictionary ? dictionary.tokens.length : Infinity);
+				const tolerance = fieldTolerance(
+					term,
+					dictionary ? dictionary.tokens.length : Infinity,
+				);
 				tolerances.push(tolerance);
 				if (dictionary) {
-					const found = expandCachedDictionary(dictionary, term.token, term.exact, tolerance);
+					const found = expandCachedDictionary(
+						dictionary,
+						term.token,
+						term.exact,
+						tolerance,
+					);
 					for (const variant of term.variants) {
 						found.push(...expandCachedDictionary(dictionary, variant, true, 0));
 					}
@@ -446,7 +454,12 @@ export class IdbSearchEngine {
 			const wanted = [...new Set(raw.flat())].sort(compareStrings);
 			const terms = await this.store.getTerms(entity_type, field, wanted);
 			const expansions: WeightedToken[][] = plan.map((term, index) =>
-				selectExpansions(term, raw[index], tolerances[index], (token) => terms.get(token)?.df ?? 0),
+				selectExpansions(
+					term,
+					raw[index],
+					tolerances[index],
+					(token) => terms.get(token)?.df ?? 0,
+				),
 			);
 			for (let token_index = 0; token_index < distinct_tokens.length; token_index++) {
 				for (const { token: candidate, weight } of expansions[token_index]) {
@@ -526,8 +539,15 @@ export class IdbSearchEngine {
 				? entries.slice(0, RERANK_WINDOW).filter((entry) => multi_match.has(entry.doc_id))
 				: [];
 		if (window.length > 0) {
-			head = known ?? (await this.#hydrate(config, window.map((entry) => entry.doc_id)));
-			const gone = new Set(window.filter((entry) => !head!.has(entry.doc_id)).map((entry) => entry.doc_id));
+			head =
+				known ??
+				(await this.#hydrate(
+					config,
+					window.map((entry) => entry.doc_id),
+				));
+			const gone = new Set(
+				window.filter((entry) => !head!.has(entry.doc_id)).map((entry) => entry.doc_id),
+			);
 			if (gone.size) entries = entries.filter((entry) => !gone.has(entry.doc_id));
 			rerankByProximity(
 				entries,

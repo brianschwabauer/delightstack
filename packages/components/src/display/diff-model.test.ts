@@ -205,11 +205,7 @@ describe('buildDiffModel — anchored alignment at the end of the text', () => {
 		const model = buildDiffModel(hunksFromText('x y', 'x y\nz\nw'), {
 			context_lines: Infinity,
 		});
-		expect(shape(model.rows)).toEqual([
-			'equal|1|1|x y',
-			'insert|-|2|z',
-			'insert|-|3|w',
-		]);
+		expect(shape(model.rows)).toEqual(['equal|1|1|x y', 'insert|-|2|z', 'insert|-|3|w']);
 	});
 
 	it('still removes the right line when the last one is anchored', () => {
@@ -391,9 +387,21 @@ describe('buildDiffModel — a move drawn at both ends', () => {
 
 	it('counts every line the span held, so the numbers below a move stay true', () => {
 		const model = buildDiffModel([
-			{ kind: 'moved', before: 'one\ntwo\nthree', before_index: 0, after_index: 1, stub: true },
+			{
+				kind: 'moved',
+				before: 'one\ntwo\nthree',
+				before_index: 0,
+				after_index: 1,
+				stub: true,
+			},
 			{ kind: 'equal', before: 'tail', after: 'tail' },
-			{ kind: 'moved', before: 'one\ntwo\nthree', after: 'one\ntwo\nthree', before_index: 0, after_index: 1 },
+			{
+				kind: 'moved',
+				before: 'one\ntwo\nthree',
+				after: 'one\ntwo\nthree',
+				before_index: 0,
+				after_index: 1,
+			},
 		]);
 		// The stub is one row but stands for three, so `tail` is still line 4.
 		expect(model.rows[1].before_line).toBe(4);
@@ -451,9 +459,9 @@ describe('buildDiffModel — a stub without indices', () => {
 	it('throws rather than folding every such stub onto one key', () => {
 		// Two stubs with no indices share a `moveID`, so they would pair with
 		// each other's span and every marker would point at the wrong row.
-		expect(() =>
-			buildDiffModel([{ kind: 'moved', before: 'b', stub: true }]),
-		).toThrow(/before_index/);
+		expect(() => buildDiffModel([{ kind: 'moved', before: 'b', stub: true }])).toThrow(
+			/before_index/,
+		);
 	});
 
 	it('names itself as a diff error, with a code a caller can narrow on', () => {

@@ -12,7 +12,11 @@
 import { DelightError } from '@delightstack/utilities';
 import { compareStrings, type PrimaryKeyType } from '../core/compare.js';
 import { resolveTextFields, resolveVectorFields } from '../core/schema_fields.js';
-import { countTokenFrequencies, fieldTokenLimit, tokenizeField } from '../core/tokenizer.js';
+import {
+	countTokenFrequencies,
+	fieldTokenLimit,
+	tokenizeField,
+} from '../core/tokenizer.js';
 import type { SearchFieldOptions } from '../core/types.js';
 import { getFieldValue, type WhereSchema } from '../core/where.js';
 import { normalizeVector } from '../server/vector.js';

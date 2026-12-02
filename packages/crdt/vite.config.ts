@@ -21,7 +21,11 @@ function svelteRunesModules(): Plugin {
 			const js = file.endsWith('.ts')
 				? (await transformWithEsbuild(code, file, { loader: 'ts' })).code
 				: code;
-			const compiled = compileModule(js, { filename: file, generate: 'client', dev: true });
+			const compiled = compileModule(js, {
+				filename: file,
+				generate: 'client',
+				dev: true,
+			});
 			return { code: compiled.js.code, map: compiled.js.map };
 		},
 	};

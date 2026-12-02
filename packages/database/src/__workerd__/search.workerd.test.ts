@@ -172,7 +172,9 @@ describe('a table with nothing to search', () => {
 	}));
 	const LOG_TABLES = { log };
 	const bootLog = (db: BareDatabase, tables: Record<string, unknown> = LOG_TABLES) =>
-		new DatabaseServer(tables as never, () => undefined, db.state, { DEV: true } as never) as unknown as {
+		new DatabaseServer(tables as never, () => undefined, db.state, {
+			DEV: true,
+		} as never) as unknown as {
 			create(type: string, data: Record<string, unknown>): { id: string };
 			delete(type: string, id: string): unknown;
 			exec(sql: string, ...bindings: unknown[]): unknown;
@@ -181,9 +183,16 @@ describe('a table with nothing to search', () => {
 	const sql = (db: BareDatabase, query: string, ...bindings: unknown[]) =>
 		db.state.storage.sql.exec(query, ...bindings).toArray();
 	const documents = (db: BareDatabase, type = 'log') =>
-		Number(sql(db, `SELECT COUNT(*) AS n FROM search_documents WHERE entity_type = ?`, type)[0].n);
+		Number(
+			sql(db, `SELECT COUNT(*) AS n FROM search_documents WHERE entity_type = ?`, type)[0]
+				.n,
+		);
 	const state = (db: BareDatabase, type = 'log') =>
-		sql(db, `SELECT doc_count, config_version FROM search_state WHERE entity_type = ?`, type)[0] as {
+		sql(
+			db,
+			`SELECT doc_count, config_version FROM search_state WHERE entity_type = ?`,
+			type,
+		)[0] as {
 			doc_count: number;
 			config_version: number;
 		};
@@ -206,7 +215,9 @@ describe('a table with nothing to search', () => {
 	it('keeps doc_count exact through library, raw and repeated deletes', async () => {
 		await runInDurableObject(stub(), (db: BareDatabase) => {
 			const server = bootLog(db);
-			const ids = [0, 1, 2].map((i) => server.create('log', { note_id: `n${i}`, kind: 'opened' }).id);
+			const ids = [0, 1, 2].map(
+				(i) => server.create('log', { note_id: `n${i}`, kind: 'opened' }).id,
+			);
 			server.delete('log', ids[0]);
 			expect(state(db).doc_count).toBe(2);
 			// Deleting what is already gone changes nothing.
@@ -235,11 +246,17 @@ describe('a table with nothing to search', () => {
 				searchSchemaSignature(type: string, with_layout?: boolean): string;
 				setSearchTableState(type: string, value: unknown): void;
 			};
-			const ids = [0, 1, 2, 3, 4].map((i) => first.create('log', { note_id: `n${i}`, kind: 'opened' }).id);
+			const ids = [0, 1, 2, 3, 4].map(
+				(i) => first.create('log', { note_id: `n${i}`, kind: 'opened' }).id,
+			);
 			// What 3.0.0 left behind: an empty document row per entity, under a
 			// signature without the layout marker.
 			for (const id of ids) {
-				sql(db, `INSERT INTO search_documents (entity_type, doc_id, lengths, terms) VALUES ('log', ?, '{}', '{}')`, id);
+				sql(
+					db,
+					`INSERT INTO search_documents (entity_type, doc_id, lengths, terms) VALUES ('log', ?, '{}', '{}')`,
+					id,
+				);
 			}
 			first.setSearchTableState('log', {
 				schema_signature: first.searchSchemaSignature('log', false),

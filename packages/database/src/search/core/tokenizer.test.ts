@@ -317,12 +317,13 @@ describe('tokenize fast paths', () => {
 		];
 		// Pseudo-random ASCII-heavy words too.
 		let seed = 7;
-		const next = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
-		const alphabet = 'abcXYZ019.-_@\' ';
+		const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+		const alphabet = "abcXYZ019.-_@' ";
 		for (let i = 0; i < 400; i++) {
 			const length = 1 + Math.floor(next() * 12);
 			let word = '';
-			for (let c = 0; c < length; c++) word += alphabet[Math.floor(next() * alphabet.length)];
+			for (let c = 0; c < length; c++)
+				word += alphabet[Math.floor(next() * alphabet.length)];
 			samples.push(word);
 		}
 		for (const sample of samples) {

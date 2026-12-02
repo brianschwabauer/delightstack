@@ -56,7 +56,9 @@ const clients = await createClients({
 	);
 
 	const counts_agree = $derived(
-		server.result !== null && search.status === 'ready' && search.count === server.result.count,
+		server.result !== null &&
+			search.status === 'ready' &&
+			search.count === server.result.count,
 	);
 
 	function startRename(id: string, name: string) {

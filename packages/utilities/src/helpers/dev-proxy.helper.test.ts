@@ -4,7 +4,10 @@ import { createDevHandle } from './dev-proxy.helper.js';
 type Platform = { env: Record<string, unknown> };
 
 async function run(platform: Platform) {
-	const handle = createDevHandle({ url: 'http://localhost:9999', bindings: ['AUTH', 'DB'] });
+	const handle = createDevHandle({
+		url: 'http://localhost:9999',
+		bindings: ['AUTH', 'DB'],
+	});
 	let seen: Platform | undefined;
 	await handle({
 		event: { platform },

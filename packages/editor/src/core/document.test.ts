@@ -212,9 +212,7 @@ describe('splitAt', () => {
 				expect(() => tail.check(), `tail at ${pos}`).not.toThrow();
 			}
 			// Nothing falls between the two halves.
-			expect(head.textContent + tail.textContent, `text at ${pos}`).toBe(
-				doc.textContent,
-			);
+			expect(head.textContent + tail.textContent, `text at ${pos}`).toBe(doc.textContent);
 		}
 	});
 

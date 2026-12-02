@@ -40,7 +40,9 @@ function mapBlockIds(fragment: Fragment, next: (id: string) => string | null): F
 			nodes.push(node.copy(content));
 			return;
 		}
-		nodes.push(node.type.create({ ...node.attrs, block_id: next(id) }, content, node.marks));
+		nodes.push(
+			node.type.create({ ...node.attrs, block_id: next(id) }, content, node.marks),
+		);
 	});
 	return Fragment.fromArray(nodes);
 }

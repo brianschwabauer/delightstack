@@ -202,10 +202,15 @@ describe('JSON columns', () => {
 			// The cursor is saved, so an instance evicted between slices resumes
 			// where this one stopped instead of rescanning from the start.
 			const saved = JSON.parse(
-				String(db.state.storage.sql.exec(`SELECT json FROM state WHERE id = 'main'`).one().json),
+				String(
+					db.state.storage.sql.exec(`SELECT json FROM state WHERE id = 'main'`).one()
+						.json,
+				),
 			);
 			expect(saved.json_columns_cursor.listing).toBeGreaterThan(0);
-			const resumed = new Small(TABLES, () => undefined, db.state, { DEV: true } as never);
+			const resumed = new Small(TABLES, () => undefined, db.state, {
+				DEV: true,
+			} as never);
 			expect(remaining()).toBe(700);
 			void resumed;
 			return (async () => {
@@ -216,7 +221,9 @@ describe('JSON columns', () => {
 				}
 				expect(remaining()).toBe(0);
 				expect(alarms).toBeGreaterThanOrEqual(2);
-				expect(ids(server, { where: { tags: { contains_any: ['t1499'] } } })).toHaveLength(1);
+				expect(
+					ids(server, { where: { tags: { contains_any: ['t1499'] } } }),
+				).toHaveLength(1);
 			})();
 		});
 	});
@@ -231,7 +238,9 @@ describe('JSON columns', () => {
 					return false;
 				}
 			}
-			const server = new Deferred(TABLES, () => undefined, db.state, { DEV: true } as never);
+			const server = new Deferred(TABLES, () => undefined, db.state, {
+				DEV: true,
+			} as never);
 			expect(server.get('listing', farm.id).tags).toEqual(['acreage']);
 			server.exec(`UPDATE listing SET tags = NULL WHERE id = ?`, farm.id);
 			expect(server.get('listing', farm.id).tags).toBeUndefined();
@@ -257,7 +266,10 @@ describe('JSON columns', () => {
 	it('upgrades generated search columns built with the old expression', async () => {
 		await runInDurableObject(stub(), (db: BareDatabase) => {
 			const first = boot(db);
-			const farm = first.create('listing', { title: 'Farmhouse', address: { city: 'Hays', zip: '1' } });
+			const farm = first.create('listing', {
+				title: 'Farmhouse',
+				address: { city: 'Hays', zip: '1' },
+			});
 			// As 2.5.1 built it: the generated column read only the overflow blob
 			const sql = db.state.storage.sql;
 			sql.exec(`DROP INDEX "idx_listing_address__city"`);
@@ -265,7 +277,9 @@ describe('JSON columns', () => {
 			sql.exec(
 				`ALTER TABLE listing ADD COLUMN "sv$address__city" GENERATED ALWAYS AS (json_extract("json", '$.address.city')) VIRTUAL`,
 			);
-			sql.exec(`CREATE INDEX "idx_listing_address__city" ON listing ("sv$address__city")`);
+			sql.exec(
+				`CREATE INDEX "idx_listing_address__city" ON listing ("sv$address__city")`,
+			);
 			// With values in their column, the old expression finds nothing
 			expect(ids(first, { where: { 'address.city': 'Hays' } })).toEqual([]);
 			const server = boot(db);

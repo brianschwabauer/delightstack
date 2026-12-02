@@ -119,7 +119,8 @@ export function schemaSql(tables: Record<string, Database.Table>): string {
 			table as unknown as SearchTableSource,
 		);
 		const generated = planGeneratedColumns(whereContext(search));
-		const fields = (table as { _?: Record<string, { _?: Record<string, unknown> }> })._ ?? {};
+		const fields =
+			(table as { _?: Record<string, { _?: Record<string, unknown> }> })._ ?? {};
 		const note = (column: string, def: string): string => {
 			const field = fields[column]?._;
 			if (field?.type === 'enum' && Array.isArray(field.options)) {
@@ -130,9 +131,10 @@ export function schemaSql(tables: Record<string, Database.Table>): string {
 			return '';
 		};
 		const lines: [sql: string, comment: string][] = [
-			...Object.entries(full).map(
-				([column, def]): [string, string] => [`\t${q(column)} ${def}`, note(column, def)],
-			),
+			...Object.entries(full).map(([column, def]): [string, string] => [
+				`\t${q(column)} ${def}`,
+				note(column, def),
+			]),
 			...generated.map((spec): [string, string] => [
 				`\t${q(spec.column)} GENERATED ALWAYS AS (${spec.expression}) VIRTUAL`,
 				`search: ${spec.field}`,

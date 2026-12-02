@@ -479,9 +479,7 @@ describe('a selection that runs past its block', () => {
 		const editor = editorWith([SENTENCE], { source: () => [] });
 		const view = editor.view;
 		if (!view) throw new Error('no view');
-		view.dispatch(
-			view.state.tr.setSelection(TextSelection.create(view.state.doc, 1, 3)),
-		);
+		view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1, 3)));
 		expect(annotationAnchorAt(view.state)?.truncated).toBe(false);
 	});
 

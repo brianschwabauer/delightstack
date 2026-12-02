@@ -393,7 +393,6 @@ function jsonRef(state: CompileState): string {
 	return `${quoteIdentifier(state.ctx.table_name)}.${quoteIdentifier(state.ctx.json_column ?? 'json')}`;
 }
 
-
 /** Whether a JS operand's type matches the field's declared type. */
 function operandMatchesType(type: SearchableType, value: unknown): boolean {
 	switch (type) {

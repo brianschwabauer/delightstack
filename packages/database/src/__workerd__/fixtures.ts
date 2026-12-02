@@ -9,18 +9,22 @@
 
 import { Database } from '../schema/schema.js';
 
-export const dealTable = Database.table('deal', (s) => ({
-	address: s.string().searchable(),
-	city: s.string().indexable().searchable(),
-	state: s.string().indexable().searchable(),
-	postal_code: s.string().indexable(),
-	kind: s.enum(['purchase', 'listing', 'lease']),
-	status: s.enum(['draft', 'active', 'closed']),
-	price_cents: s.number().optional(),
-	notes: s.string().optional(),
-	private: s.boolean().optional(),
-	tags: s.array(s.string()).optional(),
-}), { indexes: [{ columns: ['status'] }] });
+export const dealTable = Database.table(
+	'deal',
+	(s) => ({
+		address: s.string().searchable(),
+		city: s.string().indexable().searchable(),
+		state: s.string().indexable().searchable(),
+		postal_code: s.string().indexable(),
+		kind: s.enum(['purchase', 'listing', 'lease']),
+		status: s.enum(['draft', 'active', 'closed']),
+		price_cents: s.number().optional(),
+		notes: s.string().optional(),
+		private: s.boolean().optional(),
+		tags: s.array(s.string()).optional(),
+	}),
+	{ indexes: [{ columns: ['status'] }] },
+);
 
 export const personTable = Database.table('person', (s) => ({
 	name: s.string().searchable(),

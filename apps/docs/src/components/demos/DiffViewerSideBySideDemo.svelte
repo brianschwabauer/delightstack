@@ -13,7 +13,12 @@ The town was quiet, and the shutters were closed.`;
 </script>
 
 <div class="demo">
-	<DiffViewer {before} {after} mode="side-by-side" label_before="Draft 2" label_after="Draft 3" />
+	<DiffViewer
+		{before}
+		{after}
+		mode="side-by-side"
+		label_before="Draft 2"
+		label_after="Draft 3" />
 </div>
 
 <style>

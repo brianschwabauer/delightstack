@@ -45,12 +45,17 @@ function sourceFiles(dir: string): string[] {
  * `from 'loro-crdt/web';` swallows the following line's type-only import of the
  * bare specifier and reports the value export as the offender.
  */
-const BARE_STATEMENT = /(?:^|\n)\s*(import|export)\s+(type\s+)?[^;]*?from\s+['"]loro-crdt['"]/g;
+const BARE_STATEMENT =
+	/(?:^|\n)\s*(import|export)\s+(type\s+)?[^;]*?from\s+['"]loro-crdt['"]/g;
 
 describe('loro-crdt entry points', () => {
 	it('pins the bundler build on the server and the web build on the client', () => {
-		expect(readFileSync(join(SRC, 'loro.server.ts'), 'utf8')).toContain("'loro-crdt/bundler'");
-		expect(readFileSync(join(SRC, 'loro.client.ts'), 'utf8')).toContain("'loro-crdt/web'");
+		expect(readFileSync(join(SRC, 'loro.server.ts'), 'utf8')).toContain(
+			"'loro-crdt/bundler'",
+		);
+		expect(readFileSync(join(SRC, 'loro.client.ts'), 'utf8')).toContain(
+			"'loro-crdt/web'",
+		);
 	});
 
 	it('imports the bare specifier nowhere but in a type-only position', () => {

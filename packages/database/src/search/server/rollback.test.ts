@@ -55,7 +55,9 @@ describe('a rolled-back first write to a field', () => {
 			doc_count: 1,
 			total_len: 2,
 		});
-		expect(engine.list('note', { term: 'hello' }).hits.map((hit) => hit.id)).toEqual(['2']);
+		expect(engine.list('note', { term: 'hello' }).hits.map((hit) => hit.id)).toEqual([
+			'2',
+		]);
 	});
 });
 

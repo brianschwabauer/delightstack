@@ -169,7 +169,9 @@ describe('write path — diffing', () => {
 		store.indexDocument(CONFIG, 'a', { id: 'a', title: 'only' });
 		store.removeDocument(CONFIG, 'a', 1);
 		expect(
-			sql.exec('SELECT * FROM search_fields WHERE doc_count > 0 OR total_len > 0;').toArray(),
+			sql
+				.exec('SELECT * FROM search_fields WHERE doc_count > 0 OR total_len > 0;')
+				.toArray(),
 		).toEqual([]);
 		expect(sql.exec('SELECT * FROM search_terms;').toArray()).toEqual([]);
 		expect(sql.exec('SELECT * FROM search_entries;').toArray()).toEqual([]);
@@ -277,7 +279,9 @@ describe('batching under the DO SQLite caps', () => {
 		const posting_inserts = sql.log.filter(
 			(entry) =>
 				entry.sql.startsWith('INSERT INTO search_entries') &&
-				entry.params.some((param) => typeof param === 'string' && param.startsWith('word')),
+				entry.params.some(
+					(param) => typeof param === 'string' && param.startsWith('word'),
+				),
 		);
 		expect(posting_inserts.length).toBe(Math.ceil(137 / MAX_INSERT_ROWS));
 		for (const entry of posting_inserts) {
@@ -548,9 +552,21 @@ describe('a type that indexes nothing', () => {
 	it('writes no document row, and leaves doc_count to the caller', () => {
 		const { sql, store } = newStore();
 		store.allocateTimestamp('log', 1000, 1);
-		store.indexDocument(EMPTY, 'a', { id: 'a', kind: 'opened', note_id: 'n1' }, undefined, true);
+		store.indexDocument(
+			EMPTY,
+			'a',
+			{ id: 'a', kind: 'opened', note_id: 'n1' },
+			undefined,
+			true,
+		);
 		store.allocateTimestamp('log', 1001, 1);
-		store.indexDocument(EMPTY, 'b', { id: 'b', kind: 'opened', note_id: 'n1' }, undefined, true);
+		store.indexDocument(
+			EMPTY,
+			'b',
+			{ id: 'b', kind: 'opened', note_id: 'n1' },
+			undefined,
+			true,
+		);
 		expect(sql.exec(`SELECT COUNT(*) AS n FROM search_documents`).toArray()[0].n).toBe(0);
 		expect(store.getState('log')?.doc_count).toBe(2);
 		store.removeDocument(EMPTY, 'a', 1002);
@@ -565,7 +581,10 @@ describe('allocateTimestamp', () => {
 		expect(store.allocateTimestamp('article', 500, 1)).toBe(500);
 		expect(store.getState('article')?.doc_count).toBe(1);
 		expect(store.allocateTimestamp('article', 400, 1)).toBe(501);
-		expect(store.getState('article')).toMatchObject({ doc_count: 2, last_updated_at: 501 });
+		expect(store.getState('article')).toMatchObject({
+			doc_count: 2,
+			last_updated_at: 501,
+		});
 		store.allocateTimestamp('article', 600, -5);
 		expect(store.getState('article')?.doc_count).toBe(0);
 	});

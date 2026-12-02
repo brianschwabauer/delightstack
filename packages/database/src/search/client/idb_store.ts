@@ -42,7 +42,11 @@ import {
 } from '../core/dictionary.js';
 import { ToleranceMatcher } from '../core/levenshtein.js';
 import { resolveTextFields } from '../core/schema_fields.js';
-import { countTokenFrequencies, fieldTokenLimit, tokenizeField } from '../core/tokenizer.js';
+import {
+	countTokenFrequencies,
+	fieldTokenLimit,
+	tokenizeField,
+} from '../core/tokenizer.js';
 import type { SearchFieldOptions } from '../core/types.js';
 import type { SearchableType } from '../core/types.js';
 import {

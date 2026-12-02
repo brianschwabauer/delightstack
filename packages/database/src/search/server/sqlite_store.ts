@@ -35,7 +35,11 @@ import {
 } from '../core/dictionary.js';
 import { ToleranceMatcher } from '../core/levenshtein.js';
 import { resolveTextFields, resolveVectorFields } from '../core/schema_fields.js';
-import { countTokenFrequencies, fieldTokenLimit, tokenizeField } from '../core/tokenizer.js';
+import {
+	countTokenFrequencies,
+	fieldTokenLimit,
+	tokenizeField,
+} from '../core/tokenizer.js';
 import type { SearchFieldOptions } from '../core/types.js';
 import { getFieldValue, type WhereSchema } from '../core/where.js';
 import { normalizeVector } from './vector.js';
@@ -309,7 +313,10 @@ function samePostings(
 }
 
 /** Same vector fields with element-wise identical (normalized) values. */
-function sameVectors(a: Map<string, Float32Array>, b: Map<string, Float32Array>): boolean {
+function sameVectors(
+	a: Map<string, Float32Array>,
+	b: Map<string, Float32Array>,
+): boolean {
 	if (a.size !== b.size) return false;
 	for (const [field, vector] of a) {
 		const other = b.get(field);
@@ -362,7 +369,9 @@ export function prefixUpperBound(prefix: string): string | undefined {
 }
 
 /** A document's stored words, `field → word → tf`, as JSON. */
-export function encodeTerms(terms: ReadonlyMap<string, ReadonlyMap<string, number>>): string {
+export function encodeTerms(
+	terms: ReadonlyMap<string, ReadonlyMap<string, number>>,
+): string {
 	const serialized: Record<string, Record<string, number>> = {};
 	for (const field of [...terms.keys()].sort(compareStrings)) {
 		const words = terms.get(field) as ReadonlyMap<string, number>;
@@ -475,8 +484,9 @@ export class SqliteSearchStore {
 			// primary-key read per field per write; reads trust the cache.
 			if (!create) return cached;
 			const alive =
-				this.sql.exec(`SELECT 1 FROM search_fields WHERE fid = ? LIMIT 1;`, cached).toArray()
-					.length > 0;
+				this.sql
+					.exec(`SELECT 1 FROM search_fields WHERE fid = ? LIMIT 1;`, cached)
+					.toArray().length > 0;
 			if (alive) return cached;
 			this.#field_ids.delete(key);
 			this.#dictionaries.delete(key);
@@ -619,22 +629,30 @@ export class SqliteSearchStore {
 			return;
 		}
 
-		const doc = this.#writeDocument(entity_type, doc_id, stored?.doc, next.lengths, next.postings);
-		const fields = [...new Set([...previous.keys(), ...next.postings.keys()])].sort(compareStrings);
+		const doc = this.#writeDocument(
+			entity_type,
+			doc_id,
+			stored?.doc,
+			next.lengths,
+			next.postings,
+		);
+		const fields = [...new Set([...previous.keys(), ...next.postings.keys()])].sort(
+			compareStrings,
+		);
 		for (const field of fields) {
 			const fid = this.#fieldId(entity_type, field, true) as number;
 			const before = previous.get(field);
 			const after = next.postings.get(field);
 			const len = quantizeLength(next.lengths.get(field) ?? 0);
-			const length_changed =
-				quantizeLength(stored?.lengths.get(field) ?? -1) !== len;
+			const length_changed = quantizeLength(stored?.lengths.get(field) ?? -1) !== len;
 			const added: string[] = [];
 			const removed: string[] = [];
 			const writes: [string, number][] = [];
 			for (const [token, tf] of after ?? []) {
 				const old_tf = before?.get(token);
 				if (old_tf === undefined) added.push(token);
-				if (old_tf === undefined || old_tf !== tf || length_changed) writes.push([token, tf]);
+				if (old_tf === undefined || old_tf !== tf || length_changed)
+					writes.push([token, tf]);
 			}
 			for (const token of before?.keys() ?? []) {
 				if (!after?.has(token)) removed.push(token);
@@ -727,7 +745,11 @@ export class SqliteSearchStore {
 		entity_type: string,
 		doc_id: string,
 	):
-		| { doc: number; lengths: Map<string, number>; terms: Map<string, Map<string, number>> }
+		| {
+				doc: number;
+				lengths: Map<string, number>;
+				terms: Map<string, Map<string, number>>;
+		  }
 		| undefined {
 		const row = this.sql
 			.exec(
@@ -984,7 +1006,11 @@ export class SqliteSearchStore {
 		const rows =
 			upper === undefined
 				? this.sql
-						.exec(`SELECT token, df FROM search_terms WHERE fid = ? AND token >= ?;`, fid, prefix)
+						.exec(
+							`SELECT token, df FROM search_terms WHERE fid = ? AND token >= ?;`,
+							fid,
+							prefix,
+						)
 						.toArray()
 				: this.sql
 						.exec(
@@ -1218,7 +1244,11 @@ export class SqliteSearchStore {
 		if (fid === undefined) return [];
 		if (exact) {
 			const rows = this.sql
-				.exec(`SELECT token FROM search_terms WHERE fid = ? AND token = ? LIMIT 1;`, fid, token)
+				.exec(
+					`SELECT token FROM search_terms WHERE fid = ? AND token = ? LIMIT 1;`,
+					fid,
+					token,
+				)
 				.toArray();
 			return rows.map((row) => String(row.token));
 		}
@@ -1241,7 +1271,11 @@ export class SqliteSearchStore {
 		const upper = prefixUpperBound(token);
 		const rows = (
 			upper === undefined
-				? this.sql.exec(`SELECT token FROM search_terms WHERE fid = ? AND token >= ?;`, fid, token)
+				? this.sql.exec(
+						`SELECT token FROM search_terms WHERE fid = ? AND token >= ?;`,
+						fid,
+						token,
+					)
 				: this.sql.exec(
 						`SELECT token FROM search_terms WHERE fid = ? AND token >= ? AND token < ?;`,
 						fid,
@@ -1281,8 +1315,10 @@ export class SqliteSearchStore {
 			)
 			.toArray();
 		const capped = new Map<string, number>();
-		for (const row of this.sql
-			.exec(`SELECT terms FROM search_documents WHERE entity_type = ?;`, entity_type)) {
+		for (const row of this.sql.exec(
+			`SELECT terms FROM search_documents WHERE entity_type = ?;`,
+			entity_type,
+		)) {
 			for (const [field, words] of decodeTerms(row.terms)) {
 				if (words.size >= caps(field)) capped.set(field, (capped.get(field) ?? 0) + 1);
 			}
