@@ -195,6 +195,15 @@
 		/** Show password strength meter */
 		strength_indicator = false,
 
+		/**
+		 * An outside verdict for the strength meter, replacing its own score:
+		 * `level` 0–4 fills that many segments in the matching colour (1 is
+		 * red, 2 amber, 3–4 green) and `label` replaces the text beside them.
+		 * Use it when the app knows more than the meter can, e.g.
+		 * `{ level: 1, label: 'Found in a data breach' }`.
+		 */
+		strength = undefined as { level: number; label?: string } | undefined,
+
 		/* ---- Mask ---- */
 		/** Input mask pattern (#=digit, A=letter, *=any) */
 		mask = undefined as string | undefined,
@@ -496,9 +505,16 @@
 		return opts;
 	});
 
+	/** Whether the panel is on screen: open, and holding a spinner, an error
+	 *  or options. The field takes free text, so an empty result has nothing to
+	 *  offer and the panel stays out of the way (and out of the keyboard's way). */
+	const ac_shown = $derived(
+		has_autocomplete && ac_open && (ac_loading || ac_failed || ac_options.length > 0),
+	);
+
 	/** The highlighted option's id, only while that option is rendered in the open panel */
 	const ac_active_id = $derived(
-		has_autocomplete && ac_open && !ac_loading && !ac_failed && ac_options[ac_highlighted]
+		ac_shown && !ac_loading && !ac_failed && ac_options[ac_highlighted]
 			? `${id}-option-${ac_highlighted}`
 			: undefined,
 	);
@@ -507,6 +523,7 @@
 	const password_strength = $derived.by((): number => {
 		if (!strength_indicator || type !== 'password' || typeof value !== 'string' || !value)
 			return 0;
+		if (strength) return Math.max(0, Math.min(4, Math.round(strength.level)));
 		let score = 0;
 		if (value.length >= 8) score++;
 		if (value.length >= 12) score++;
@@ -518,7 +535,7 @@
 
 	const strength_label = $derived.by(() => {
 		const labels = ['', 'Weak', 'Fair', 'Strong', 'Very strong'];
-		return labels[password_strength] ?? '';
+		return strength?.label ?? labels[password_strength] ?? '';
 	});
 
 	const strength_color = $derived.by(() => {
@@ -649,14 +666,14 @@
 	/*  Autocomplete                                                       */
 	/* ------------------------------------------------------------------ */
 
-	/* Mirror `ac_open` onto the native popover element, and detect whether the
+	/* Mirror `ac_shown` onto the native popover element, and detect whether the
 	   browser flipped it above the field so the panel expands from the edge
 	   nearest the control (matching Select's panel behaviour). */
 	$effect(() => {
 		const el = dropdown_element;
 		if (!el) return;
 		const shown = el.matches(':popover-open');
-		if (ac_open && !shown) {
+		if (ac_shown && !shown) {
 			try {
 				el.showPopover();
 				/* Measure synchronously — showPopover() has already placed the
@@ -670,7 +687,7 @@
 			} catch {
 				/* not connected yet */
 			}
-		} else if (!ac_open && shown) {
+		} else if (!ac_shown && shown) {
 			try {
 				el.hidePopover();
 			} catch {
@@ -1039,10 +1056,10 @@
 	}
 
 	function handleChipKeyDown(e: KeyboardEvent) {
-		/* With the autocomplete panel open, navigation keys go to the panel and
+		/* With the autocomplete panel showing, navigation keys go to the panel and
 		   Enter picks the highlighted suggestion; text matching no suggestion
 		   falls back to a raw chip. */
-		if (has_autocomplete && ac_open) {
+		if (ac_shown) {
 			if (e.key === 'Enter') {
 				e.preventDefault();
 				const opt = ac_options[ac_highlighted];
@@ -1128,7 +1145,7 @@
 
 	/* ---- Autocomplete keyboard ---- */
 	function handleKeyDown(e: KeyboardEvent) {
-		if (!has_autocomplete || !ac_open) return;
+		if (!ac_shown) return;
 
 		switch (e.key) {
 			case 'ArrowDown': {
@@ -1159,8 +1176,11 @@
 				break;
 			}
 			case 'Enter': {
-				e.preventDefault();
-				if (ac_highlighted >= 0 && ac_highlighted < ac_options.length) {
+				// Only a highlighted suggestion takes Enter. With none (still
+				// loading, a failed load, every option disabled) it goes on to
+				// the form and any keydown listener around the field.
+				if (ac_active_id) {
+					e.preventDefault();
 					selectAutocompleteOption(ac_options[ac_highlighted]);
 				}
 				break;
@@ -1335,7 +1355,7 @@
 					value={chip_input_value}
 					autocomplete={has_autocomplete ? 'off' : undefined}
 					role={has_autocomplete ? 'combobox' : undefined}
-					aria-expanded={has_autocomplete ? ac_open : undefined}
+					aria-expanded={has_autocomplete ? ac_shown : undefined}
 					aria-autocomplete={has_autocomplete ? 'list' : undefined}
 					aria-controls={has_autocomplete ? `${id}-listbox` : undefined}
 					aria-activedescendant={ac_active_id}
@@ -1574,7 +1594,7 @@
 				{autocapitalize}
 				{spellcheck}
 				role={has_autocomplete ? 'combobox' : undefined}
-				aria-expanded={has_autocomplete ? ac_open : undefined}
+				aria-expanded={has_autocomplete ? ac_shown : undefined}
 				aria-autocomplete={has_autocomplete ? 'list' : undefined}
 				aria-controls={has_autocomplete ? `${id}-listbox` : undefined}
 				aria-activedescendant={ac_active_id}
@@ -1851,9 +1871,7 @@
 				<div class="status failed" role="alert">
 					Couldn't load suggestions. Keep typing to try again.
 				</div>
-			{:else if ac_options.length === 0}
-				<div class="status">No results</div>
-			{:else}
+			{:else if ac_options.length > 0}
 				<List role="none">
 					{#each ac_options as opt, i (opt.value)}
 						<ListItem
