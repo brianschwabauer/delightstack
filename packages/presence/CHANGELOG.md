@@ -1,5 +1,32 @@
 # @delightstack/presence
 
+## 2.1.0
+
+### Minor Changes
+
+- c169672: crdt: the ProseMirror undo plugin no longer frees its `UndoManager` when the editor reconfigures its plugins; it frees it when the view is destroyed or the state stops holding it. `applyUpdate()` refuses an update over `MAX_INLINE_BLOB_BYTES` with `update_too_large` (413) before importing it, and rebuilds the live document from storage if the log write fails (`update_not_persisted`). The `error` message gains an optional `op_id`: the client drops that update from its outbox instead of resending it forever. `CrdtClient.last_error` says why `sync_state` is `error`, and the error now clears once a document is synced again (a reset or a local storage failure stays until the document is purged or reopened). OPFS write failures are recorded as `write_error` and reported as `storage_write_failed` instead of being swallowed. `compact()` skips with `snapshot_too_large` when a snapshot it needs cannot fit in a SQLite row, instead of throwing on every run.
+
+  presence: the server pins each update's and reaction's `user.id` (and `name` / `image` when the session has `user_name` / `user_image`) to the websocket session, and scopes every presence id to its connection as `${ws_session_id}:${presence_id}`, so a client can only update or remove its own presence. A closing connection's presences are removed with one `presence:remove` carrying `ws_session_id`, which also works after the Durable Object hibernated. Deploy the server and client together: an older client shows its own scoped echo as a peer. Peers are pruned by when they were last heard from on the local clock, not by the sender's clock. Components use `@delightstack/styles` tokens instead of colour literals, pick black or white text for each user's colour, and show shadows in light mode only.
+
+  diff: `tokenizeWords` splits Thai, Lao, Khmer and Myanmar at word boundaries and keeps Korean words whole, using `Intl.Segmenter` when the runtime has it. Other scripts tokenize exactly as before. The performance test budgets now use the fastest of five runs against a 300 ms ceiling, and `diffLines` gained a scaling test.
+
+### Patch Changes
+
+- 6e97deb: utilities: `createDevRpcHandler(request, bindings, env)` now takes the worker env as a third argument and answers 404 unless `env.DEV` is `true` or `'true'`; pass `env` and set `DEV=true` in `.dev.vars` to keep the local RPC bridge working. `DelightError` no longer imports zod: it recognises Zod errors by shape, and `parseSchema` accepts any schema with a `parse` method (zod is no longer a dependency). `generateID` and `generateTimestampID` use `crypto.getRandomValues` with unbiased selection (falling back to `Math.random` only where the platform refuses it, such as a Cloudflare Worker's module scope), and timestamp IDs never sort before an earlier ID from the same process. The `tooltip` attachment now shows on keyboard focus (`:focus-visible`, including focus inside a wrapper host), hides on blur and Escape, describes its host with `aria-describedby` only while showing (on the single control inside a role-less wrapper), and names only an unnamed button or link with `aria-label`, so a labelled input keeps its label. `mutationObserver` observes children, attributes and text by default (it threw before), accepts `options`, and debounces for real. Also fixed: `hexToRgb` for `#rgb`/`#rgba`/`#rrggbbaa`, the OKLCH to RGB round trip, `parseUrl` keeping an explicit `http://`, `encodeWebsafeBase64` with non-Latin-1 text (now UTF-8; `decodeWebsafeBase64` falls back to one character per byte for data that isn't valid UTF-8, so binary and older Latin-1 values still decode), `ripple` on the Space key, `fitText` re-arming its observers, `truncateText` working on text instead of HTML, `onDragDropFile` calling `onDrag(true)` when the target changes, reading folders past 100 entries, and drawing its indicator with existing tokens.
+
+  styles: `global.css` no longer references the undefined `--link` variable.
+
+  components, presence: `.svelte` subpath exports now carry a `types` condition; components no longer lists a nonexistent `src/lib` in `files`.
+
+  images: drop the unused `zod` dependency.
+
+- Updated dependencies [04ea037]
+- Updated dependencies [09b2127]
+- Updated dependencies [6e97deb]
+  - @delightstack/auth@1.7.0
+  - @delightstack/websocket@2.3.0
+  - @delightstack/utilities@1.4.0
+
 ## 2.0.7
 
 ### Patch Changes
