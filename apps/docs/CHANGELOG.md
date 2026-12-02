@@ -1,5 +1,14 @@
 # @delightstack/docs
 
+## 0.0.46
+
+### Patch Changes
+
+- Updated dependencies [0ea3809]
+- Updated dependencies [0ea3809]
+  - @delightstack/components@2.5.0
+  - @delightstack/styles@1.4.1
+
 ## 0.0.45
 
 ### Patch Changes
