@@ -10,8 +10,8 @@ attachments, and DOM utilities.
 pnpm add @delightstack/utilities
 ```
 
-The reactive helpers and attachments use Svelte 5 runes, so `svelte` is an optional peer
-dependency (only required if you import those entry points).
+The reactive helpers and attachments use Svelte 5, and the package's single entry point re-exports
+them, so `svelte` (5.36 or later) is a required peer dependency.
 
 ## Error handling
 
@@ -46,7 +46,11 @@ generateTimestampID({ length: 14 }); // '0VSfwqYWk3PGsG'       — 8 time + 6 ra
 ```
 
 Because the timestamp prefix is always 8 characters, IDs of different lengths still sort
-chronologically against each other. Shortening an ID only trades away collision resistance: 12
+chronologically against each other. Within one process an ID never sorts before one generated
+earlier: when many IDs are made in the same millisecond (or Cloudflare's frozen request clock
+reports the same time), each takes the previous timestamp + 1, so the prefix can run slightly
+ahead of the clock until the burst ends. The random part, like `generateID()`, comes from
+`crypto.getRandomValues` with unbiased (rejection-sampled) character selection. Shortening an ID only trades away collision resistance: 12
 random base62 characters is roughly UUID-strength, 6 is not. `length` must be an integer of at
 least 10 — anything else throws a `DelightError` (400, `INVALID_ID_LENGTH`).
 

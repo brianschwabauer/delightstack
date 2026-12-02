@@ -94,7 +94,7 @@
 	body {
 		background-color: var(--color-bg);
 		color: var(--color-text);
-		accent-color: var(--color-bg-active, var(--link));
+		accent-color: var(--color-bg-active, var(--color-action));
 		caret-color: currentColor;
 		font-family: var(--font-serif);
 		font-size: var(--text-base);

@@ -31,7 +31,7 @@ const TOOLTIP_TRANSITION = `transform 150ms var(--ease-spring, ease), opacity 15
 /** Shows a tooltip message when the element is hovered/focused */
 export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 	return (parent: HTMLElement) => {
-		const oldDescribeBy = parent.getAttribute('aria-describedby');
+		const oldLabel = parent.getAttribute('aria-label');
 		let el: HTMLDivElement | undefined;
 		const message = (tooltipMessage || '').trim();
 		let destroyed = false;
@@ -64,6 +64,7 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			if (!el) return;
 			// `instant` (no fade) is used when a newer tooltip takes over; the normal
 			// path keeps the fade so leaving a tooltip for good still animates out.
+			unlinkDescription();
 			if (instant) el.style.transition = 'none';
 			el.style.transform = 'scale(.65)';
 			el.style.opacity = '0';
@@ -75,13 +76,14 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 		// Stable identity so showTooltip can recognize "the active tooltip is me".
 		const hideSelfInstantly = () => hideTooltip(true);
 
-		let pointerEntered = false;
 		let showTimer: ReturnType<typeof setTimeout>;
 		function delayShowTooltip(e: PointerEvent | FocusEvent) {
-			if (e.type !== 'focus') pointerEntered = true;
 			if ('pointerType' in e && e.pointerType === 'touch') return;
-			if (e.type === 'focus' && !pointerEntered) return;
+			// Keyboard focus only: a mouse click on a button also focuses it, but
+			// `:focus-visible` doesn't match then (and the pointer path covers it).
+			if (e.type === 'focusin' && !isFocusVisible(e.target)) return;
 			createTooltip();
+			linkDescription();
 			clearTimeout(showTimer);
 			clearTimeout(hideTimer);
 			// Keep the warm window alive while we're hovering this element.
@@ -94,8 +96,14 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 
 		let hideTimer: ReturnType<typeof setTimeout>;
 		function delayHideTooltip(e: PointerEvent | FocusEvent) {
-			if (e.type !== 'focus' && e.type !== 'blur') pointerEntered = false;
-			pointerEntered = false;
+			// Focus moving between elements inside the host is not a blur of the host
+			if (
+				e.type === 'focusout' &&
+				'relatedTarget' in e &&
+				e.relatedTarget instanceof Node &&
+				parent.contains(e.relatedTarget)
+			)
+				return;
 			clearTimeout(showTimer);
 			clearTimeout(hideTimer);
 			hideTimer = setTimeout(() => hideTooltip(), HIDE_DELAY);
@@ -106,7 +114,10 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			groupCooldownTimer = setTimeout(() => (groupWarm = false), GROUP_GRACE_PERIOD);
 		}
 		function onKeyDown(e: KeyboardEvent) {
-			if (e.key === 'Escape') hideTooltip();
+			if (e.key !== 'Escape') return;
+			// Also cancel a show that is still waiting out its delay
+			clearTimeout(showTimer);
+			hideTooltip();
 		}
 
 		function detectTransformOrigin() {
@@ -124,7 +135,6 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			el = document.createElement('div');
 			const id = generateID();
 			const anchorName = `--tooltip-anchor-${id}`;
-			parent.setAttribute('aria-describedby', id);
 			(parent.style as any).anchorName = anchorName;
 			el.id = id;
 			el.setAttribute('role', 'tooltip');
@@ -177,12 +187,53 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			requestAnimationFrame(() => detectTransformOrigin());
 		}
 
+		// An unnamed button or link (icon-only) takes the tooltip text as its
+		// name, set up front so assistive tech has it before the tooltip is ever
+		// shown. Only buttons and links: on a labelled input `aria-label` would
+		// override the label, and on a role-less element it isn't allowed.
+		let namedByTooltip = false;
+		function nameHostIfUnnamed() {
+			if (!isButtonOrLink(parent) || hasOwnName(parent)) return;
+			parent.setAttribute('aria-label', message);
+			namedByTooltip = true;
+		}
+
+		// Every other host is described by the tooltip, only while it is showing.
+		// The link is made as the show starts (not after the delay) so a screen
+		// reader announces it with the focus that triggered it.
+		let describedElement: HTMLElement | undefined;
+		function linkDescription() {
+			if (namedByTooltip || !el || describedElement) return;
+			const target = descriptionTarget(parent);
+			// An icon button already named with this exact text would hear it twice
+			if (target.getAttribute('aria-label')?.trim() === message) return;
+			const current = target.getAttribute('aria-describedby')?.trim();
+			target.setAttribute('aria-describedby', current ? `${current} ${el.id}` : el.id);
+			describedElement = target;
+		}
+		// Removes only this tooltip's id, so ids the component set on the element
+		// in the meantime survive.
+		function unlinkDescription() {
+			if (!describedElement || !el) return;
+			const id = el.id;
+			const rest = (describedElement.getAttribute('aria-describedby') ?? '')
+				.split(/\s+/)
+				.filter((token) => token && token !== id)
+				.join(' ');
+			if (rest) describedElement.setAttribute('aria-describedby', rest);
+			else describedElement.removeAttribute('aria-describedby');
+			describedElement = undefined;
+		}
+
 		function startListening() {
+			nameHostIfUnnamed();
 			parent.addEventListener('pointerenter', delayShowTooltip);
 			parent.addEventListener('pointerleave', delayHideTooltip);
-			parent.addEventListener('focus', delayShowTooltip);
-			parent.addEventListener('blur', delayHideTooltip);
-			parent.addEventListener('keyup', onKeyDown);
+			// focusin/focusout rather than focus/blur: several hosts are wrappers
+			// (a label, a field container) around the control that takes focus.
+			parent.addEventListener('focusin', delayShowTooltip);
+			parent.addEventListener('focusout', delayHideTooltip);
+			parent.addEventListener('keydown', onKeyDown);
 		}
 		function destroy() {
 			destroyed = true;
@@ -190,16 +241,79 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			if (hideActiveTooltip === hideSelfInstantly) hideActiveTooltip = undefined;
 			parent.removeEventListener('pointerenter', delayShowTooltip);
 			parent.removeEventListener('pointerleave', delayHideTooltip);
-			parent.removeEventListener('focus', delayShowTooltip);
-			parent.removeEventListener('blur', delayHideTooltip);
-			parent.removeEventListener('keyup', onKeyDown);
-			parent.setAttribute('aria-describedby', oldDescribeBy || '');
+			parent.removeEventListener('focusin', delayShowTooltip);
+			parent.removeEventListener('focusout', delayHideTooltip);
+			parent.removeEventListener('keydown', onKeyDown);
+			unlinkDescription();
+			if (namedByTooltip) restoreAttribute('aria-label', oldLabel);
 			(parent.style as any).anchorName = '';
 			if (el) el.remove();
 			if (el) el = undefined;
 		}
 
+		function restoreAttribute(name: string, value: string | null) {
+			if (value === null) parent.removeAttribute(name);
+			else parent.setAttribute(name, value);
+		}
+
 		if (message) startListening();
 		return () => destroy();
 	};
+}
+
+const FOCUSABLE =
+	'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex], [contenteditable]:not([contenteditable="false"])';
+
+function isButtonOrLink(element: HTMLElement) {
+	const role = element.getAttribute('role');
+	if (role) return role === 'button' || role === 'link';
+	return (
+		element.localName === 'button' ||
+		(element.localName === 'a' && element.hasAttribute('href'))
+	);
+}
+
+/** Whether the element already has an accessible name the tooltip must not replace */
+function hasOwnName(element: HTMLElement) {
+	if (element.textContent?.trim()) return true;
+	if (element.getAttribute('aria-label')?.trim()) return true;
+	if (element.getAttribute('aria-labelledby')?.trim()) return true;
+	if (element.getAttribute('title')?.trim()) return true;
+	for (const img of element.querySelectorAll('img[alt]')) {
+		if (img.getAttribute('alt')?.trim()) return true;
+	}
+	for (const svg of element.querySelectorAll('svg')) {
+		if (svg.getAttribute('aria-label')?.trim()) return true;
+		if (svg.querySelector(':scope > title')?.textContent?.trim()) return true;
+	}
+	return false;
+}
+
+/**
+ * A role-less wrapper (`div`/`span`) around a single focusable control passes
+ * the description to that control, since a screen reader only reads the
+ * description of the element that has focus.
+ */
+function descriptionTarget(host: HTMLElement): HTMLElement {
+	if (
+		(host.localName !== 'div' && host.localName !== 'span') ||
+		host.hasAttribute('role')
+	)
+		return host;
+	const controls = Array.from(host.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+		(control) =>
+			!control.closest('[aria-hidden="true"]') && !control.matches(':disabled'),
+	);
+	return controls.length === 1 ? controls[0] : host;
+}
+
+/** Whether the focused element shows a keyboard focus ring (`:focus-visible`) */
+function isFocusVisible(target: EventTarget | null) {
+	if (!(target instanceof Element)) return false;
+	try {
+		return target.matches(':focus-visible');
+	} catch {
+		// Engines without :focus-visible: treat any focus as keyboard focus
+		return true;
+	}
 }

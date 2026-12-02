@@ -113,7 +113,8 @@ export class AppWebsocketServer extends WebsocketServer {
 
 /**
  * Default fetch handler — bridges dev proxy HTTP requests to real Durable Objects.
- * In production this is unused (the SvelteKit worker is deployed separately).
+ * In production this is unused (the SvelteKit worker is deployed separately), and
+ * the RPC bridge answers 404 unless `DEV` is set (it is, in `.dev.vars`).
  */
 export default {
 	async fetch(request: Request, env: Env) {
@@ -191,11 +192,15 @@ export default {
 			}
 		}
 
-		return createDevRpcHandler(request, {
-			AUTH: env.AUTH,
-			DB: env.DB,
-			WS: env.WS,
-		});
+		return createDevRpcHandler(
+			request,
+			{
+				AUTH: env.AUTH,
+				DB: env.DB,
+				WS: env.WS,
+			},
+			env,
+		);
 	},
 };
 

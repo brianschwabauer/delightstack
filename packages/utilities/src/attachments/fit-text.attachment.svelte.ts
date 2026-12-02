@@ -294,6 +294,10 @@ export function fitText(options?: Partial<FitTextOptions>): Attachment<HTMLEleme
 		return () => {
 			resizeObserver?.disconnect();
 			mutationObserver?.disconnect();
+			// Cleared so the next run of this attachment (a reactive re-run, or the
+			// element being re-attached) creates and arms fresh observers.
+			resizeObserver = undefined;
+			mutationObserver = undefined;
 		};
 	};
 }

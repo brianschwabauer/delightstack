@@ -8,15 +8,21 @@ export interface TruncateTextOptions {
 	location?: 'start' | 'middle' | 'end';
 }
 
-/** Truncates the text in an element so it fits without wrapping. */
+/**
+ * Truncates the text in an element so it fits without wrapping.
+ * Works on the element's text content: any markup inside it is replaced by plain text.
+ */
 export function truncateText(
 	options?: Partial<TruncateTextOptions> | undefined,
 ): Attachment<HTMLElement> {
 	return (el: HTMLElement) => {
 		const parent = el.parentElement;
 		if (!parent) return;
-		const originalText = el.innerHTML;
-		if (el.ariaLabel === null) el.ariaLabel = originalText;
+		// Slicing text (not innerHTML) so a cut can never land inside a tag or an
+		// entity like `&amp;`, and so the aria-label gets plain text, not markup.
+		const originalText = el.textContent ?? '';
+		if (el.getAttribute('aria-label') === null)
+			el.setAttribute('aria-label', originalText);
 		const convertToNumber = (px: string) => {
 			if (!px.length) return 0;
 			return +px.slice(0, -2);
@@ -24,13 +30,13 @@ export function truncateText(
 		function truncate() {
 			if (options?.limit) {
 				if (options?.location === 'start') {
-					el.innerHTML = `...${originalText.slice(-options.limit)}`;
+					el.textContent = `...${originalText.slice(-options.limit)}`;
 				} else if (options?.location === 'end') {
-					el.innerHTML = `${originalText.slice(0, options.limit)}...`;
+					el.textContent = `${originalText.slice(0, options.limit)}...`;
 				} else {
 					const start = originalText.slice(0, options.limit / 2);
 					const end = originalText.slice(-options.limit / 2);
-					el.innerHTML = `${start}...${end}`;
+					el.textContent = `${start}...${end}`;
 				}
 				return;
 			}
@@ -45,16 +51,16 @@ export function truncateText(
 			for (let i = 0; i < originalText.length; i++) {
 				if (el.scrollWidth > parentWidth) {
 					if (options?.location === 'start') {
-						el.innerHTML = `...${originalText.slice(-originalText.length + i)}`;
+						el.textContent = `...${originalText.slice(-originalText.length + i)}`;
 					} else if (options?.location === 'end') {
-						el.innerHTML = `${originalText.slice(0, originalText.length - i)}...`;
+						el.textContent = `${originalText.slice(0, originalText.length - i)}...`;
 					} else {
 						const start = originalText.slice(0, originalText.length / 2 - i);
 						const end = originalText.slice(-(originalText.length / 2) + i);
-						el.innerHTML = `${start}...${end}`;
+						el.textContent = `${start}...${end}`;
 					}
 				} else {
-					el.innerHTML = originalText;
+					el.textContent = originalText;
 				}
 				if (el.scrollWidth <= parentWidth) break;
 			}

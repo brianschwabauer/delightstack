@@ -42,7 +42,7 @@ export function ripple(_options: Partial<RippleOptions> = {}): Attachment<HTMLEl
 	const handleStart = (e: PointerEvent) => (ripple = startRipple(e, options));
 	const handleStop = () => stopRipple(ripple);
 	const handleKeyboardStart = (e: KeyboardEvent) => {
-		if (e.key === 'Enter' || e.key === 'Space') {
+		if (e.key === 'Enter' || e.key === ' ') {
 			ripple = startRipple(e, { ...options, centered: true });
 			stopRipple(ripple);
 		}

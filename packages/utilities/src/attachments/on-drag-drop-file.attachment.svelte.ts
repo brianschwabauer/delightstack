@@ -58,6 +58,14 @@ let dragDropListeners: DragDropListener[] = [];
 let dragDropIndicator: HTMLElement | undefined;
 
 /**
+ * Indicator colours from @delightstack/styles tokens: the page text colour (high
+ * contrast with the page) and the page background (low contrast). The system
+ * colours keep it visible in apps that don't load the tokens.
+ */
+const INDICATOR_STRONG = 'var(--color-text, CanvasText)';
+const INDICATOR_WEAK = 'var(--color-bg, Canvas)';
+
+/**
  * Adds the given element as a drag & drop target for files
  * When a user drag & drops files onto the window, this will determine which drag & drop listener should handle the dropped files
  * The dropped files are then passed to the `onDrop` callback
@@ -129,13 +137,13 @@ function updateDragEffect() {
 		dragDropIndicator.className = 'drag-drop-indicator';
 		dragDropIndicator.style.position = 'fixed';
 		dragDropIndicator.style.zIndex = '999999';
-		dragDropIndicator.style.outline = '3px dashed rgba(var(--contrast-rgb-high) / 1)';
+		dragDropIndicator.style.outline = `3px dashed ${INDICATOR_STRONG}`;
 		dragDropIndicator.style.outlineOffset = '4px';
 		dragDropIndicator.style.pointerEvents = 'none';
 		dragDropIndicator.style.opacity = '0';
-		dragDropIndicator.style.backgroundColor = 'rgba(var(--contrast-rgb-high) / .5)';
+		dragDropIndicator.style.backgroundColor = `color-mix(in oklch, ${INDICATOR_STRONG} 50%, transparent)`;
 		dragDropIndicator.style.backdropFilter = 'blur(5px)';
-		dragDropIndicator.style.color = 'rgba(var(--contrast-rgb-low) / .8)';
+		dragDropIndicator.style.color = `color-mix(in oklch, ${INDICATOR_WEAK} 80%, transparent)`;
 		dragDropIndicator.style.display = 'flex';
 		dragDropIndicator.style.flexDirection = 'column';
 		dragDropIndicator.style.transition = 'opacity 150ms ease';
@@ -188,12 +196,12 @@ function updateDragEffect() {
 		listener.bounds.height >= window.innerHeight - 20
 	) {
 		dragDropIndicator.style.outlineOffset = '-16px';
-		dragDropIndicator.style.outlineColor = 'rgba(var(--contrast-rgb-low) / 1)';
+		dragDropIndicator.style.outlineColor = INDICATOR_WEAK;
 		dragDropIndicator.style.outlineWidth = '5px';
 		dragDropIndicator.style.borderRadius = '0px';
 	} else {
 		dragDropIndicator.style.outlineOffset = '4px';
-		dragDropIndicator.style.outlineColor = 'rgba(var(--contrast-rgb-high) / 1)';
+		dragDropIndicator.style.outlineColor = INDICATOR_STRONG;
 		dragDropIndicator.style.outlineWidth = '3px';
 		dragDropIndicator.style.borderRadius = `max(10px, ${listener.borderRadius})`;
 	}
@@ -322,8 +330,8 @@ function onDragOver(event: DragEvent) {
 	const activeListener = getActiveListener(event);
 	dragDropListeners.forEach((listener) => {
 		if (listener === activeListener) {
-			listener.isActive = true;
 			if (listener.onDrag && !listener.isActive) listener.onDrag(true);
+			listener.isActive = true;
 		} else {
 			if (listener.onDrag && listener.isActive) listener.onDrag(false);
 			listener.isActive = false;
@@ -420,7 +428,17 @@ async function getFolderFiles(
 		}
 		let files: File[] = [];
 		const dirReader = (folder as FileSystemDirectoryEntry).createReader();
-		dirReader.readEntries(async (entries) => {
+		// readEntries returns a directory in batches (100 at a time in Chromium);
+		// keep reading until it hands back an empty batch.
+		const readBatch = () =>
+			new Promise<FileSystemEntry[]>((done) =>
+				dirReader.readEntries(done, () => done([])),
+			);
+		(async () => {
+			const entries: FileSystemEntry[] = [];
+			for (let batch = await readBatch(); batch.length; batch = await readBatch()) {
+				entries.push(...batch);
+			}
 			if (!entries.length) return resolve([]);
 			for (const entry of entries) {
 				if (!entry) continue;
@@ -437,6 +455,6 @@ async function getFolderFiles(
 				}
 			}
 			resolve(files);
-		});
+		})();
 	});
 }

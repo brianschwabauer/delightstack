@@ -128,16 +128,21 @@ export function rgbSringToHex(rgb: string): string {
 	return rgbToHex(r / 255, g / 255, b / 255);
 }
 
-/** Converts a color hex string to an RGB color */
+/**
+ * Converts a color hex string (`#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, with or
+ * without the `#`) to an RGB color. Alpha is only set when the hex string has one.
+ */
 export function hexToRgb(hex: string): RGB {
-	let rgb = hex.replace('#', '');
-	if (hex.length === 3) {
-		rgb = `${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}`;
+	let rgb = (hex || '').trim().replace(/^#/, '');
+	if (rgb.length === 3 || rgb.length === 4) {
+		rgb = [...rgb].map((char) => char + char).join('');
 	}
 	const r = (parseInt(rgb.slice(0, 2), 16) || 0) / 255;
 	const g = (parseInt(rgb.slice(2, 4), 16) || 0) / 255;
 	const b = (parseInt(rgb.slice(4, 6), 16) || 0) / 255;
-	return { r, g, b };
+	if (rgb.length !== 8) return { r, g, b };
+	const a = (parseInt(rgb.slice(6, 8), 16) || 0) / 255;
+	return { r, g, b, a };
 }
 
 /** Converts the given hue, saturation, and lightness into RGB colors */
@@ -236,18 +241,12 @@ export function lchToRgb(
 		: typeof val1 === 'number'
 			? ([val1, val!, val3!] as [number, number, number])
 			: ([val1.l, val1.c, val1.h] as [number, number, number]);
-	// convert an array of CIE LCH values
-	// to CIE Lab, and then to XYZ,
-	// adapt from D50 to D65,
-	// then convert XYZ to linear-light sRGB
-	// and finally to gamma corrected sRGB
-	// for in-gamut colors, components are in the 0.0 to 1.0 range
-	// out of gamut colors may have negative components
-	// or components greater than 1.0
-	// so check for that :)
-	const [r, g, b] = linearRgbToGammaRgb(
-		xyzToLinearRgb(D50_to_D65(labToXyz(lchToLab(lch)))),
-	);
+	// OKLCH -> OKLab -> XYZ (D65) -> linear-light sRGB -> gamma corrected sRGB.
+	// OKLab is defined against D65, the same white as sRGB, so no chromatic
+	// adaptation belongs in this chain (rgbToLch applies none either).
+	// In-gamut colors land in 0.0-1.0; out of gamut colors may have negative
+	// components or components greater than 1.0.
+	const [r, g, b] = linearRgbToGammaRgb(xyzToLinearRgb(labToXyz(lchToLab(lch))));
 	return { r, g, b };
 }
 
@@ -425,32 +424,4 @@ function multiplyMatrices(A: any[][], B: any[]) {
 	}
 
 	return product;
-}
-
-//Rec. 2020-related functions
-
-function D50_to_D65(XYZ: [number, number, number]) {
-	// Bradford chromatic adaptation from D50 to D65
-	const M = [
-		[0.9554734527042182, -0.023098536874261423, 0.0632593086610217],
-		[-0.028369706963208136, 1.0099954580058226, 0.021041398966943008],
-		[0.012314001688319899, -0.020507696433477912, 1.3303659366080753],
-	];
-
-	return multiplyMatrices(M, XYZ) as [number, number, number];
-}
-
-function D65_to_D50(XYZ: [number, number, number]) {
-	// Bradford chromatic adaptation from D65 to D50
-	// The matrix below is the result of three operations:
-	// - convert from XYZ to retinal cone domain
-	// - scale components from one reference white to another
-	// - convert back to XYZ
-	// http://www.brucelindbloom.com/index.html?Eqn_ChromAdapt.html
-	const M = [
-		[1.0479298208405488, 0.022946793341019088, -0.05019222954313557],
-		[0.029627815688159344, 0.990434484573249, -0.01707382502938514],
-		[-0.009243058152591178, 0.015055144896577895, 0.7518742899580008],
-	];
-	return multiplyMatrices(M, XYZ) as [number, number, number];
 }

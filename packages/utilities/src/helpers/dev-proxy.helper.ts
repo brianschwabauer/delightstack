@@ -101,23 +101,28 @@ export function createDevHandle(options?: DevHandleOptions) {
 // ---------------------------------------------------------------------------
 
 /**
- * Default fetch handler for the server worker that bridges HTTP requests
- * from the dev proxy to real Durable Object instances.
+ * Dev-only fetch handler for the server worker: bridges HTTP requests from the
+ * dev proxy (`createDevHandle`) to real Durable Object instances, calling any
+ * method on any listed binding with no authentication. It answers 404 to every
+ * request unless the worker's env has `DEV` set to `true` (or the string
+ * `'true'`, as a wrangler var or `.dev.vars` entry gives it), so set `DEV` only
+ * in local development, never in a deployed environment.
  *
  * @example
  * ```ts
  * import { createDevRpcHandler } from '@delightstack/utilities';
  *
+ * // .dev.vars: DEV=true
  * export default {
  *   async fetch(request: Request, env: Env) {
- *     return createDevRpcHandler(request, { AUTH: env.AUTH, DB: env.DB });
+ *     return createDevRpcHandler(request, { AUTH: env.AUTH, DB: env.DB }, env);
  *   }
  * };
  * ```
  */
 export async function createDevRpcHandler(
 	request: Request,
-	env: Record<
+	bindings: Record<
 		string,
 		{
 			idFromName(n: string): unknown;
@@ -125,13 +130,18 @@ export async function createDevRpcHandler(
 			get(id: unknown): unknown;
 		}
 	>,
+	env: { DEV?: unknown },
 ): Promise<Response> {
+	if (env?.DEV !== true && env?.DEV !== 'true') {
+		return new Response('Not found', { status: 404 });
+	}
+
 	const url = new URL(request.url);
 
 	if (url.pathname.startsWith('/__rpc/') && request.method === 'POST') {
 		const segments = url.pathname.slice('/__rpc/'.length).split('/');
 		const [binding, id_type, id] = segments;
-		return routeToStub(env, binding, id_type, id, request);
+		return routeToStub(bindings, binding, id_type, id, request);
 	}
 
 	return new Response('Not found', { status: 404 });
@@ -151,7 +161,7 @@ async function routeToStub(
 	id: string,
 	request: Request,
 ): Promise<Response> {
-	const namespace = env[binding];
+	const namespace = Object.hasOwn(env, binding) ? env[binding] : undefined;
 	if (!namespace) {
 		return new Response(
 			JSON.stringify({ message: `Binding "${binding}" not found`, status: 404 }),

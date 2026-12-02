@@ -1,5 +1,3 @@
-import { ZodError, ZodType } from 'zod/v4';
-
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -26,6 +24,33 @@ export interface DelightErrorOptions {
 	detail?: string;
 	errors?: DelightErrorData[];
 	cause?: unknown;
+}
+
+/** The parts of a Zod error that `DelightError.from` reads */
+interface ZodLikeError {
+	name: 'ZodError';
+	issues: { path: PropertyKey[]; message: string; code?: string }[];
+}
+
+/**
+ * Structural check for a Zod validation error. Matching on shape instead of
+ * `instanceof ZodError` keeps zod out of every bundle that imports DelightError,
+ * and also recognises errors thrown by a different copy of zod.
+ */
+function isZodError(error: unknown): error is ZodLikeError {
+	if (typeof error !== 'object' || error === null) return false;
+	const candidate = error as { name?: unknown; issues?: unknown };
+	return (
+		candidate.name === 'ZodError' &&
+		Array.isArray(candidate.issues) &&
+		candidate.issues.every(
+			(issue: unknown) =>
+				typeof issue === 'object' &&
+				issue !== null &&
+				Array.isArray((issue as { path?: unknown }).path) &&
+				typeof (issue as { message?: unknown }).message === 'string',
+		)
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -107,12 +132,12 @@ export class DelightError extends Error {
 		const cause: unknown = error;
 
 		try {
-			if (error instanceof ZodError) {
+			if (isZodError(error)) {
 				error.issues.forEach((issue) => {
 					errors.push({
 						status: 400,
 						detail: issue.code,
-						message: `Invalid value for '${issue.path.join('.')}'. ${issue.message}.`,
+						message: `Invalid value for '${issue.path.map(String).join('.')}'. ${issue.message}.`,
 					});
 				});
 				message = errors[0]?.message;
@@ -250,8 +275,11 @@ export class DelightError extends Error {
 // Schema parsing helper
 // ---------------------------------------------------------------------------
 
-/** Parses data against a Zod schema and rethrows with better formatting */
-export function parseSchema<T extends ZodType>(schema: T, value: unknown): T['_output'] {
+/**
+ * Parses data against a Zod schema (or anything with a compatible `parse`
+ * method) and rethrows validation errors as a 400 DelightError
+ */
+export function parseSchema<T>(schema: { parse(value: unknown): T }, value: unknown): T {
 	try {
 		return schema.parse(value);
 	} catch (error: unknown) {
