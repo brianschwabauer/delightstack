@@ -23,6 +23,7 @@ export type AuthErrorCode =
 	| 'passkey_taken'
 	| 'passkey_not_found'
 	| 'csrf_failed'
+	| 'org_state_key_protected'
 	| 'unknown';
 
 /**

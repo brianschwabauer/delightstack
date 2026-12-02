@@ -75,6 +75,9 @@ export class AuthDatabaseServer extends BaseAuth {
 }
 ```
 
+The DO's `POST /rpc` endpoint, which the dev proxy uses to reach it from `vite dev`, only answers
+when the worker's `DEV` var is `true` or `"true"` (e.g. `DEV=true` in `.dev.vars`).
+
 ## 3. Wire the SvelteKit handle
 
 ```typescript
@@ -91,8 +94,10 @@ export const handle = createAuthHandle({
 });
 ```
 
-The handle extracts and auto-refreshes the JWT, resolves the active org, populates `event.locals`,
-serves `/api/auth/*` routes, and enforces CSRF on mutations.
+The handle extracts and auto-refreshes the JWT, resolves the active org, populates `event.locals`
+(including `locals.is_org_admin`: whether the session token grants `org_admin_permission` in the
+active org; being the owner alone doesn't count), serves `/api/auth/*` routes, and enforces CSRF on
+mutations.
 
 ## 4. Guard routes
 
@@ -142,7 +147,7 @@ await auth.transferOrgOwnership(org_id, new_owner_user_id);
 
 // Other org management (see the README for the full list)
 await auth.updateOrg(org_id, { name: 'Renamed' }); // admins or the owner
-await auth.updateOrgUserPermission(org_id, user_id, permission); // admins
+await auth.updateOrgUserPermission(org_id, user_id, permission); // admins; existing members only
 await auth.removeOrgUser(org_id, user_id); // admins; members may remove themselves
 await auth.deleteOrg(org_id); // owner only
 ```
@@ -150,6 +155,16 @@ await auth.deleteOrg(org_id); // owner only
 On transfer, the new owner is granted the admin permission (and org membership if needed).
 The previous owner keeps their existing permissions — demote or remove them afterwards if
 that's what your app wants.
+
+People join an org through an invitation. An `invitation_id` on any sign-in or sign-up only adds
+the user when the invitation is still valid (not expired, redemptions left, and sent to an address
+the user has verified, if it was sent to one); otherwise they're signed in without joining.
+The JSON response then carries `invitation_redeemed: false`: call `auth.invitation.accept(id)`
+once the address is verified.
+
+The per-org state cookie is signed, so server code can trust it. `PATCH /org/:id/state` therefore
+refuses `customer_id`, `billing_*` keys, and anything in the `org_state_protected_keys` config
+option (403, `org_state_key_protected`); set those from the server with `locals.setOrgState()`.
 
 <Aside>
 The full README covers the OAuth 2.0 server, invitations, preferences cookies, and every hook —

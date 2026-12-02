@@ -19,6 +19,10 @@ interface FakeCtxOptions {
 	auth?: Record<string, unknown>;
 	/** The active org (locals.org_id). Defaults to the first entry of `orgs`. */
 	org_id?: string;
+	/** Request cookies */
+	cookies?: Record<string, string>;
+	/** Extra config fields */
+	config?: Record<string, unknown>;
 }
 
 function makeCtx(options: FakeCtxOptions = {}): RouteCtx {
@@ -42,11 +46,21 @@ function makeCtx(options: FakeCtxOptions = {}): RouteCtx {
 				exp: 9999999999,
 			}
 		: null;
+	const cookies = { ...options.cookies };
 	return {
 		event: {
 			request: { json: async () => options.body ?? {} },
 			url: new URL('https://app.example.com/api/auth'),
 			params: options.params ?? {},
+			cookies: {
+				get: (name: string) => cookies[name],
+				set: (name: string, value: string) => {
+					cookies[name] = value;
+				},
+				delete: (name: string) => {
+					delete cookies[name];
+				},
+			},
 		},
 		config: {
 			permissions: PERMISSIONS,
@@ -54,12 +68,22 @@ function makeCtx(options: FakeCtxOptions = {}): RouteCtx {
 			base_path: '/api/auth',
 			secret: 'x'.repeat(64),
 			issuer: 'test',
+			cookies: {
+				org_state_prefix: 'auth-org-',
+				path: '/',
+				http_only: true,
+				secure: true,
+				same_site: 'lax',
+			},
+			...options.config,
 		},
 		auth: options.auth ?? {},
 		locals: {
 			session,
 			user: session ? { id: uid, name: 'Test', email: 'test@example.com' } : null,
 			org_id: options.org_id ?? Object.keys(options.orgs ?? {})[0] ?? null,
+			org_state: {},
+			setOrgState: vi.fn(),
 		},
 		meta: {},
 	} as unknown as RouteCtx;
@@ -73,6 +97,47 @@ async function callRoute(method: string, path: string, options: FakeCtxOptions =
 	const body =
 		response.status === 204 ? null : ((await response.json()) as Record<string, unknown>);
 	return { response, body };
+}
+
+interface OauthCtxOptions extends FakeCtxOptions {
+	oauth: Record<string, unknown>;
+	applySession?: unknown;
+}
+
+/** Builds the ctx for a GET OAuth route at `path` (with its query string) */
+function oauthCtx(path: string, options: OauthCtxOptions) {
+	const match = matchRoute('GET', path.split('?')[0]);
+	if (!match) throw new Error(`No route for GET ${path}`);
+	const ctx = makeCtx({ ...options, params: match.params });
+	(ctx.event as unknown as { url: URL }).url = new URL(
+		`https://app.example.com/api/auth${path}`,
+	);
+	(ctx.config as unknown as { oauth: unknown }).oauth = options.oauth;
+	(ctx as unknown as { applySession: unknown }).applySession =
+		options.applySession ?? vi.fn(async () => {});
+	return { match, ctx };
+}
+
+/** Starts an OAuth flow: returns the signed state sent to the provider and the cookie nonce */
+async function startOauth(path: string, options: OauthCtxOptions) {
+	const { match, ctx } = oauthCtx(path, options);
+	const response = await match.handler(ctx);
+	const state = new URL(response.headers.get('location')!).searchParams.get('state')!;
+	const set_cookie = response.headers.get('set-cookie') ?? '';
+	const nonce = set_cookie.match(/auth-oauth-state=([^;]*)/)?.[1] ?? '';
+	return { response, state, nonce, set_cookie };
+}
+
+/** Calls an OAuth callback route as the provider's redirect would */
+async function callOauthCallback(path: string, options: OauthCtxOptions) {
+	const { match, ctx } = oauthCtx(path, options);
+	return match.handler(ctx);
+}
+
+/** Reads the payload of a signed OAuth state (without checking it) */
+function decodeState(state: string): Record<string, unknown> {
+	const payload = state.slice(0, state.lastIndexOf('.'));
+	return JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')));
 }
 
 describe('matchRoute', () => {
@@ -764,6 +829,13 @@ describe('GET /signin/:vendor/callback', () => {
 		return `${encode({ alg: 'RS256' })}.${encode(claims)}.signature`;
 	}
 
+	const google = {
+		client_id: 'id',
+		client_secret: 'secret',
+		authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth',
+		access_token_url: 'https://oauth2.googleapis.com/token',
+	};
+
 	async function callCallback() {
 		vi.stubGlobal(
 			'fetch',
@@ -781,7 +853,7 @@ describe('GET /signin/:vendor/callback', () => {
 			),
 		);
 
-		const match = matchRoute('GET', '/signin/google/callback')!;
+		const started = await startOauth('/signin/google', { uid: null, oauth: { google } });
 		const applySession = vi.fn(async () => {});
 		const signInWithOauth = vi.fn(async () => ({
 			type: 'signin',
@@ -789,31 +861,16 @@ describe('GET /signin/:vendor/callback', () => {
 			decoded_jwt: { uid: 'user_1' },
 			user_id: 'user_1',
 		}));
-		const ctx = {
-			event: {
-				url: new URL('https://app.example.com/api/auth/signin/google/callback?code=abc'),
-				params: { vendor: 'google' },
-				request: { json: async () => ({}) },
+		const response = await callOauthCallback(
+			`/signin/google/callback?code=abc&state=${started.state}`,
+			{
+				uid: null,
+				oauth: { google },
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: { signInWithOauth },
+				applySession,
 			},
-			config: {
-				base_path: '/api/auth',
-				secret: 'x'.repeat(64),
-				oauth: {
-					google: {
-						client_id: 'id',
-						client_secret: 'secret',
-						authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth',
-						access_token_url: 'https://oauth2.googleapis.com/token',
-					},
-				},
-			},
-			auth: { signInWithOauth },
-			locals: { session: null, user: null },
-			meta: {},
-			applySession,
-		} as unknown as RouteCtx;
-
-		const response = await match.handler(ctx);
+		);
 		vi.unstubAllGlobals();
 		return { response, applySession, signInWithOauth };
 	}
@@ -1040,9 +1097,15 @@ describe('OAuth providers with sign_in: false', () => {
 			vi.fn(async () => Response.json({ access_token: 'at', expires_in: 3600 })),
 		);
 		const connectOauthAccount = vi.fn(async () => ({}));
-		const response = await get('/oauth/crm/callback?code=abc', {
-			connectOauthAccount,
-		});
+		const started = await startOauth('/oauth/crm', { oauth: { crm } });
+		const response = await callOauthCallback(
+			`/oauth/crm/callback?code=abc&state=${started.state}`,
+			{
+				oauth: { crm },
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: { connectOauthAccount },
+			},
+		);
 		expect(response.status).toBe(302);
 		expect(connectOauthAccount).toHaveBeenCalledOnce();
 		const [token, uid] = connectOauthAccount.mock.calls[0] as unknown as [
@@ -1052,5 +1115,655 @@ describe('OAuth providers with sign_in: false', () => {
 		expect(token.vendor).toBe('crm');
 		expect(token.access_token).toBe('at');
 		expect(uid).toBe('user_1');
+	});
+});
+
+describe('OAuth state is bound to the browser that started the flow', () => {
+	const google = {
+		client_id: 'cid',
+		client_secret: 'secret',
+		authorization_url: 'https://accounts.example.com/auth',
+		access_token_url: 'https://accounts.example.com/token',
+	};
+
+	/** A token endpoint answering with an id_token for one provider account */
+	function stubProvider() {
+		const encode = (value: unknown) =>
+			btoa(JSON.stringify(value))
+				.replace(/\+/g, '-')
+				.replace(/\//g, '_')
+				.replace(/=+$/, '');
+		const fetchMock = vi.fn(async () =>
+			Response.json({
+				access_token: 'access',
+				expires_in: 3600,
+				id_token: `${encode({ alg: 'RS256' })}.${encode({
+					sub: 'attacker-google-id',
+					email: 'attacker@example.com',
+					email_verified: true,
+				})}.sig`,
+			}),
+		);
+		vi.stubGlobal('fetch', fetchMock);
+		return fetchMock;
+	}
+
+	function signInStub() {
+		return vi.fn(async () => ({
+			type: 'signin',
+			jwt: 'session.jwt.value',
+			decoded_jwt: { uid: 'user_1' },
+			user_id: 'user_1',
+		}));
+	}
+
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('sets a short-lived HttpOnly cookie whose nonce is inside the signed state', async () => {
+		const started = await startOauth('/signin/google', { uid: null, oauth: { google } });
+		expect(started.response.status).toBe(302);
+		expect(started.nonce).toMatch(/^[0-9a-f]{64}$/);
+		expect(started.set_cookie).toContain('Path=/');
+		expect(started.set_cookie).toContain('Max-Age=600');
+		expect(started.set_cookie).toContain('HttpOnly');
+		expect(started.set_cookie).toContain('Secure');
+		expect(started.set_cookie).toContain('SameSite=Lax');
+		expect(decodeState(started.state)).toMatchObject({
+			nonce: started.nonce,
+			intent: 'signin',
+		});
+		const again = await startOauth('/signin/google', { uid: null, oauth: { google } });
+		expect(again.nonce).not.toBe(started.nonce);
+	});
+
+	it('follows the cookie config, so the flow works on a plain-http dev origin', async () => {
+		stubProvider();
+		const cookies = {
+			org_state_prefix: 'auth-org-',
+			path: '/app',
+			http_only: true,
+			secure: false,
+			same_site: 'lax',
+		};
+		const started = await startOauth('/signin/google', {
+			uid: null,
+			oauth: { google },
+			config: { cookies },
+		});
+		expect(started.set_cookie).toContain('Path=/app');
+		expect(started.set_cookie).not.toContain('Secure');
+		expect(started.set_cookie).toContain('HttpOnly');
+		expect(started.set_cookie).toContain('SameSite=Lax');
+
+		const callback = await callOauthCallback(
+			`/signin/google/callback?code=abc&state=${started.state}`,
+			{
+				uid: null,
+				oauth: { google },
+				config: { cookies },
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: { signInWithOauth: signInStub() },
+			},
+		);
+		expect(callback.status).toBe(302);
+		const cleared = callback.headers.get('set-cookie') ?? '';
+		expect(cleared).toMatch(/auth-oauth-state=; Path=\/app; Max-Age=0/);
+		expect(cleared).not.toContain('Secure');
+	});
+
+	it('rejects a callback without state, before exchanging the code', async () => {
+		const fetchMock = stubProvider();
+		const signInWithOauth = signInStub();
+		const response = await callOauthCallback('/signin/google/callback?code=abc', {
+			uid: null,
+			oauth: { google },
+			cookies: { 'auth-oauth-state': 'whatever' },
+			auth: { signInWithOauth },
+		});
+		expect(response.status).toBe(400);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(signInWithOauth).not.toHaveBeenCalled();
+	});
+
+	it('rejects a callback opened in a browser that did not start the flow', async () => {
+		const fetchMock = stubProvider();
+		const signInWithOauth = signInStub();
+		const started = await startOauth('/signin/google', { uid: null, oauth: { google } });
+		const path = `/signin/google/callback?code=abc&state=${started.state}`;
+
+		const no_cookie = await callOauthCallback(path, {
+			oauth: { google },
+			auth: { signInWithOauth },
+		});
+		expect(no_cookie.status).toBe(400);
+
+		const other_cookie = await callOauthCallback(path, {
+			oauth: { google },
+			cookies: { 'auth-oauth-state': 'f'.repeat(64) },
+			auth: { signInWithOauth },
+		});
+		expect(other_cookie.status).toBe(400);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(signInWithOauth).not.toHaveBeenCalled();
+	});
+
+	it('rejects a tampered state', async () => {
+		stubProvider();
+		const started = await startOauth('/signin/google', { uid: null, oauth: { google } });
+		const [, signature] = started.state.split('.');
+		const payload = btoa(
+			JSON.stringify({ nonce: started.nonce, intent: 'connect', uid: 'user_1' }),
+		).replace(/=+$/, '');
+		const forged = `${payload}.${signature}`;
+		const response = await callOauthCallback(
+			`/signin/google/callback?code=abc&state=${forged}`,
+			{
+				oauth: { google },
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: { signInWithOauth: signInStub() },
+			},
+		);
+		expect(response.status).toBe(400);
+	});
+
+	it('clears the state cookie on the callback, whether it succeeds or not', async () => {
+		stubProvider();
+		const started = await startOauth('/signin/google', { uid: null, oauth: { google } });
+		const ok = await callOauthCallback(
+			`/signin/google/callback?code=abc&state=${started.state}`,
+			{
+				uid: null,
+				oauth: { google },
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: { signInWithOauth: signInStub() },
+			},
+		);
+		expect(ok.status).toBe(302);
+		expect(ok.headers.get('set-cookie')).toMatch(/auth-oauth-state=; Path=\/; Max-Age=0/);
+
+		const failed = await callOauthCallback('/signin/google/callback?code=abc', {
+			oauth: { google },
+			auth: { signInWithOauth: signInStub() },
+		});
+		expect(failed.status).toBe(400);
+		expect(failed.headers.get('set-cookie')).toMatch(
+			/auth-oauth-state=; Path=\/; Max-Age=0/,
+		);
+	});
+
+	it('never links a sign-in flow to whoever is signed in when the callback opens', async () => {
+		stubProvider();
+		const signInWithOauth = signInStub();
+		// Started signed out (an attacker's own flow), finished in a signed-in browser
+		const started = await startOauth('/signin/google', { uid: null, oauth: { google } });
+		await callOauthCallback(`/signin/google/callback?code=abc&state=${started.state}`, {
+			uid: 'victim',
+			oauth: { google },
+			cookies: { 'auth-oauth-state': started.nonce },
+			auth: { signInWithOauth },
+		});
+		expect(signInWithOauth).toHaveBeenCalledOnce();
+		const [, data] = signInWithOauth.mock.calls[0] as unknown as [
+			unknown,
+			{ connect_user_id?: string },
+		];
+		expect(data.connect_user_id).toBeUndefined();
+	});
+
+	it('links when the same signed-in user started the flow, and only them', async () => {
+		stubProvider();
+		const started = await startOauth('/signin/google', {
+			uid: 'user_1',
+			oauth: { google },
+		});
+		expect(decodeState(started.state)).toMatchObject({
+			intent: 'connect',
+			uid: 'user_1',
+		});
+
+		const same = signInStub();
+		await callOauthCallback(`/signin/google/callback?code=abc&state=${started.state}`, {
+			uid: 'user_1',
+			oauth: { google },
+			cookies: { 'auth-oauth-state': started.nonce },
+			auth: { signInWithOauth: same },
+		});
+		const [, same_data] = same.mock.calls[0] as unknown as [
+			unknown,
+			{ connect_user_id?: string },
+		];
+		expect(same_data.connect_user_id).toBe('user_1');
+
+		const other = signInStub();
+		await callOauthCallback(`/signin/google/callback?code=abc&state=${started.state}`, {
+			uid: 'user_2',
+			oauth: { google },
+			cookies: { 'auth-oauth-state': started.nonce },
+			auth: { signInWithOauth: other },
+		});
+		const [, other_data] = other.mock.calls[0] as unknown as [
+			unknown,
+			{ connect_user_id?: string },
+		];
+		expect(other_data.connect_user_id).toBeUndefined();
+	});
+
+	it('refuses a connect callback for a different user than the one who started it', async () => {
+		const fetchMock = stubProvider();
+		const connectOauthAccount = vi.fn(async () => ({}));
+		const started = await startOauth('/oauth/google', {
+			uid: 'attacker',
+			oauth: { google },
+		});
+		expect(decodeState(started.state)).toMatchObject({
+			intent: 'connect',
+			uid: 'attacker',
+		});
+		const response = await callOauthCallback(
+			`/oauth/google/callback?code=abc&state=${started.state}`,
+			{
+				uid: 'victim',
+				oauth: { google },
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: { connectOauthAccount },
+			},
+		);
+		expect(response.status).toBe(400);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(connectOauthAccount).not.toHaveBeenCalled();
+	});
+
+	it('refuses a connect callback without state', async () => {
+		const connectOauthAccount = vi.fn(async () => ({}));
+		const response = await callOauthCallback('/oauth/google/callback?code=abc', {
+			oauth: { google },
+			auth: { connectOauthAccount },
+		});
+		expect(response.status).toBe(400);
+		expect(connectOauthAccount).not.toHaveBeenCalled();
+	});
+});
+
+describe('OAuth application routes pass the caller for the ownership check', () => {
+	it.each([
+		['GET', '/oauth/application/app_1', 'getOauthApplication', ['app_1', 'user_1']],
+		['DELETE', '/oauth/application/app_1', 'deleteOauthApplication', ['app_1', 'user_1']],
+		[
+			'POST',
+			'/oauth/application/app_1/secret',
+			'createOauthApplicationSecret',
+			['app_1', 'user_1'],
+		],
+		[
+			'DELETE',
+			'/oauth/application/app_1/secret/sec_1',
+			'deleteOauthApplicationSecret',
+			['app_1', 'sec_1', 'user_1'],
+		],
+	])('%s %s', async (method, path, auth_method, args) => {
+		const stub = vi.fn(async () => ({}));
+		const { response } = await callRoute(method, path, { auth: { [auth_method]: stub } });
+		expect(response.status).toBeLessThan(300);
+		expect(stub).toHaveBeenCalledWith(...args);
+	});
+
+	it('PATCH /oauth/application/:id', async () => {
+		const updateOauthApplication = vi.fn(async () => ({}));
+		const { response } = await callRoute('PATCH', '/oauth/application/app_1', {
+			body: { name: 'New' },
+			auth: { updateOauthApplication },
+		});
+		expect(response.status).toBe(200);
+		expect(updateOauthApplication).toHaveBeenCalledWith(
+			'app_1',
+			{ name: 'New' },
+			'user_1',
+		);
+	});
+
+	it("answers someone else's application with the DO's 404", async () => {
+		const getOauthApplication = vi.fn(async () => {
+			throw { status: 404, message: 'OAuth application not found' };
+		});
+		const { response } = await callRoute('GET', '/oauth/application/app_1', {
+			auth: { getOauthApplication },
+		});
+		expect(response.status).toBe(404);
+	});
+
+	it('keeps client secrets off the consent screen', async () => {
+		const match = matchRoute('GET', '/oauth/authorize')!;
+		const ctx = makeCtx({
+			auth: {
+				getOauthApplication: vi.fn(async () => ({
+					id: 'app_1',
+					name: 'App',
+					client_secrets: [{ id: 'sec_1', created_at: 1 }],
+				})),
+			},
+		});
+		(ctx.event as unknown as { url: URL }).url = new URL(
+			'https://app.example.com/api/auth/oauth/authorize?client_id=app_1',
+		);
+		const response = await match.handler(ctx);
+		const body = (await response.json()) as {
+			application: { client_secrets: unknown[] };
+		};
+		expect(body.application.client_secrets).toEqual([]);
+	});
+});
+
+describe('invitation list', () => {
+	it('needs an org admin', async () => {
+		const listInvitations = vi.fn(async () => ({ list: [], count: 0, hasMore: false }));
+		const getOrg = vi.fn(async () => ({ id: 'org_1', owner_id: 'owner_1' }));
+		const denied = await callRoute('GET', '/invitation', {
+			orgs: { org_1: 0b0011 },
+			auth: { listInvitations, getOrg },
+		});
+		expect(denied.response.status).toBe(403);
+		expect(listInvitations).not.toHaveBeenCalled();
+
+		const allowed = await callRoute('GET', '/invitation', {
+			orgs: { org_1: 0b0111 },
+			auth: { listInvitations, getOrg },
+		});
+		expect(allowed.response.status).toBe(200);
+		expect(listInvitations).toHaveBeenCalledWith('org_1');
+	});
+});
+
+describe('routes pass the caller for ownership checks', () => {
+	it('DELETE /session/:id', async () => {
+		const revokeSession = vi.fn(async () => {});
+		const { response } = await callRoute('DELETE', '/session/us_other', {
+			auth: { revokeSession },
+		});
+		expect(response.status).toBe(204);
+		expect(revokeSession).toHaveBeenCalledWith('us_other', 'user_1');
+	});
+
+	it("DELETE /session/:id answers 404 for someone else's session", async () => {
+		const revokeSession = vi.fn(async () => {
+			throw { status: 404, message: 'User Session not found' };
+		});
+		const { response } = await callRoute('DELETE', '/session/us_other', {
+			auth: { revokeSession },
+		});
+		expect(response.status).toBe(404);
+	});
+
+	it('DELETE /oauth/account/:id', async () => {
+		const token = { id: 'ot_1', vendor: 'google' };
+		const disconnectOauthAccount = vi.fn(async () => {});
+		const { response } = await callRoute('DELETE', '/oauth/account/ot_1', {
+			auth: { getOauthToken: vi.fn(async () => token), disconnectOauthAccount },
+		});
+		expect(response.status).toBe(204);
+		expect(disconnectOauthAccount).toHaveBeenCalledWith(token, 'user_1');
+	});
+});
+
+describe('password reset request', () => {
+	it('answers an unknown address exactly like a known one, without sending mail', async () => {
+		const match = matchRoute('POST', '/password/reset')!;
+		const ctx = makeCtx({
+			uid: null,
+			body: { email: 'nobody@example.com' },
+			auth: { createPasswordResetToken: vi.fn(async () => null) },
+		});
+		const sendEmail = vi.fn(async () => {});
+		(ctx.config as unknown as { email: unknown }).email = { sendEmail };
+		const response = await match.handler(ctx);
+		expect(response.status).toBe(204);
+		expect(sendEmail).not.toHaveBeenCalled();
+	});
+
+	it('emails the link when the account exists', async () => {
+		const match = matchRoute('POST', '/password/reset')!;
+		const ctx = makeCtx({
+			uid: null,
+			body: { email: 'someone@example.com' },
+			auth: { createPasswordResetToken: vi.fn(async () => ({ jwt: 'reset.jwt' })) },
+		});
+		const sendEmail = vi.fn(async () => {});
+		(ctx.config as unknown as { email: unknown }).email = { sendEmail };
+		const response = await match.handler(ctx);
+		expect(response.status).toBe(204);
+		expect(sendEmail).toHaveBeenCalledWith(
+			expect.objectContaining({ to: 'someone@example.com', type: 'password-reset' }),
+		);
+	});
+});
+
+describe('error codes', () => {
+	it('keeps a code the thrower set instead of guessing from the message', async () => {
+		const { response, body } = await callRoute('DELETE', '/user/signin-method/ua_1', {
+			auth: { revokeSignInMethod: vi.fn() },
+		});
+		expect(response.status).toBe(400);
+		expect(body!.code).toBe('signin_method_in_use');
+	});
+
+	it('keeps a code thrown by the auth server', async () => {
+		const { body } = await callRoute('GET', '/user', {
+			auth: {
+				getUser: vi.fn(async () => {
+					throw {
+						status: 400,
+						message: 'Incorrect email or password',
+						code: 'custom_code',
+					};
+				}),
+			},
+		});
+		expect(body!.code).toBe('custom_code');
+	});
+
+	it('still guesses a code when none was set', async () => {
+		const { body } = await callRoute('GET', '/user', {
+			auth: {
+				getUser: vi.fn(async () => {
+					throw { status: 401, message: 'Incorrect email or password' };
+				}),
+			},
+		});
+		expect(body!.code).toBe('invalid_credentials');
+	});
+});
+
+describe('PATCH /org/:id/state protects server-owned keys', () => {
+	it.each(['customer_id', 'billing_plan_ids', 'billing_anything'])(
+		'refuses %s for the current org',
+		async (key) => {
+			const match = matchRoute('PATCH', '/org/org_1/state')!;
+			const ctx = makeCtx({
+				orgs: { org_1: 0b0011 },
+				params: match.params,
+				body: { theme: 'dark', [key]: 'x' },
+			});
+			const response = await match.handler(ctx);
+			expect(response.status).toBe(403);
+			expect(((await response.json()) as { code: string }).code).toBe(
+				'org_state_key_protected',
+			);
+			expect(ctx.locals.setOrgState).not.toHaveBeenCalled();
+		},
+	);
+
+	it('refuses removing a protected key too', async () => {
+		const { response } = await callRoute('PATCH', '/org/org_1/state', {
+			orgs: { org_1: 0b0011 },
+			body: { customer_id: null },
+		});
+		expect(response.status).toBe(403);
+	});
+
+	it('refuses protected keys for another org the caller belongs to', async () => {
+		const { response, body } = await callRoute('PATCH', '/org/org_2/state', {
+			orgs: { org_1: 0b0011, org_2: 0b0011 },
+			org_id: 'org_1',
+			body: { billing_plan_ids: ['pro'] },
+		});
+		expect(response.status).toBe(403);
+		expect(body!.code).toBe('org_state_key_protected');
+	});
+
+	it('refuses keys the app added with org_state_protected_keys', async () => {
+		const { response } = await callRoute('PATCH', '/org/org_1/state', {
+			orgs: { org_1: 0b0011 },
+			body: { seats: 100 },
+			config: { org_state_protected_keys: ['seats'] },
+		});
+		expect(response.status).toBe(403);
+	});
+
+	it('still writes ordinary keys', async () => {
+		const match = matchRoute('PATCH', '/org/org_1/state')!;
+		const ctx = makeCtx({
+			orgs: { org_1: 0b0011 },
+			params: match.params,
+			body: { theme: 'dark', billing: 'not-a-prefix-match' },
+		});
+		const response = await match.handler(ctx);
+		expect(response.status).toBe(200);
+		expect(ctx.locals.setOrgState).toHaveBeenCalledWith({
+			theme: 'dark',
+			billing: 'not-a-prefix-match',
+		});
+	});
+});
+
+describe('org validation', () => {
+	const ADMIN = 0b0111;
+	const auth = () => ({
+		getOrg: vi.fn(async () => ({ id: 'org_1', owner_id: 'owner_1' })),
+		updateUserPermission: vi.fn(async () => {}),
+		updateOrg: vi.fn(async () => ({})),
+		createOrg: vi.fn(async () => ({})),
+		refreshSession: vi.fn(async () => ({ jwt: 'j', decoded_jwt: {} })),
+	});
+
+	it.each([-1, 1.5, '3'])('rejects permission %s', async (permission) => {
+		const stubs = auth();
+		const { response } = await callRoute('PATCH', '/org/org_1/user/user_2', {
+			orgs: { org_1: ADMIN },
+			body: { permission },
+			auth: stubs,
+		});
+		expect(response.status).toBe(400);
+		expect(stubs.updateUserPermission).not.toHaveBeenCalled();
+	});
+
+	it('answers 404 when the user is not a member', async () => {
+		const stubs = auth();
+		stubs.updateUserPermission.mockImplementation(async () => {
+			throw { status: 404, message: 'User is not a member of this organization' };
+		});
+		const { response } = await callRoute('PATCH', '/org/org_1/user/user_9', {
+			orgs: { org_1: ADMIN },
+			body: { permission: 1 },
+			auth: stubs,
+		});
+		expect(response.status).toBe(404);
+	});
+
+	it('caps org names at 100 characters', async () => {
+		const stubs = auth();
+		const created = await callRoute('POST', '/org', {
+			body: { name: 'x'.repeat(101) },
+			auth: stubs,
+		});
+		expect(created.response.status).toBe(400);
+		expect(stubs.createOrg).not.toHaveBeenCalled();
+
+		const renamed = await callRoute('PATCH', '/org/org_1', {
+			orgs: { org_1: ADMIN },
+			body: { name: 'x'.repeat(101) },
+			auth: stubs,
+		});
+		expect(renamed.response.status).toBe(400);
+		expect(stubs.updateOrg).not.toHaveBeenCalled();
+
+		const ok = await callRoute('POST', '/org', {
+			body: { name: 'x'.repeat(100) },
+			auth: stubs,
+		});
+		expect(ok.response.status).toBe(201);
+	});
+
+	it('caps user names at 100 characters', async () => {
+		const updateUser = vi.fn(async () => ({}));
+		const { response } = await callRoute('PATCH', '/user', {
+			body: { name: 'x'.repeat(101) },
+			auth: { updateUser },
+		});
+		expect(response.status).toBe(400);
+		expect(updateUser).not.toHaveBeenCalled();
+	});
+
+	it('rejects a negative invitation permission', async () => {
+		const createInvitation = vi.fn(async () => ({}));
+		const { response } = await callRoute('POST', '/invitation', {
+			orgs: { org_1: ADMIN },
+			body: { permission: -1 },
+			auth: { ...auth(), createInvitation },
+		});
+		expect(response.status).toBe(400);
+		expect(createInvitation).not.toHaveBeenCalled();
+	});
+});
+
+describe('sign-in and sign-up report whether an invitation was redeemed', () => {
+	function result(invitation_redeemed?: boolean) {
+		return vi.fn(async () => ({
+			type: 'signin',
+			jwt: 'session.jwt.value',
+			decoded_jwt: { uid: 'user_1' },
+			user_id: 'user_1',
+			user_session_id: 'us_1',
+			invitation_redeemed,
+		}));
+	}
+
+	it('passes invitation_redeemed through on sign-up and sign-in', async () => {
+		const signup = await callRoute('POST', '/signup/email', {
+			uid: null,
+			body: {
+				name: 'New',
+				email: 'new@example.com',
+				password: 'correct horse battery staple',
+				invitation_id: 'inv_1',
+			},
+			auth: { signUpWithEmail: result(false) },
+		});
+		expect(signup.body).toMatchObject({ invitation_redeemed: false });
+
+		const signin = await callRoute('POST', '/signin/email', {
+			uid: null,
+			body: {
+				email: 'new@example.com',
+				password: 'correct horse battery staple',
+				invitation_id: 'inv_1',
+			},
+			auth: { signInWithEmail: result(true) },
+		});
+		expect(signin.body).toMatchObject({ invitation_redeemed: true });
+
+		const code = await callRoute('POST', '/signin/email/code', {
+			uid: null,
+			body: { email: 'new@example.com', code: 'ABC123', invitation_id: 'inv_1' },
+			auth: { signInWithEmailCode: result(false) },
+		});
+		expect(code.body).toMatchObject({ invitation_redeemed: false });
+	});
+
+	it('leaves the field out when no invitation was sent', async () => {
+		const { body } = await callRoute('POST', '/signin/email', {
+			uid: null,
+			body: { email: 'new@example.com', password: 'correct horse battery staple' },
+			auth: { signInWithEmail: result(undefined) },
+		});
+		expect(body).not.toHaveProperty('invitation_redeemed');
 	});
 });

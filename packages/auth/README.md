@@ -112,6 +112,8 @@ export class AuthDO extends AuthDatabaseServer {
 }
 ```
 
+The Durable Object's `fetch` serves `POST /rpc`, which the dev proxy (`createDevRpcHandler` in `@delightstack/utilities`) uses to call its methods from `vite dev`. It answers only when the worker's `DEV` var is `true` or `"true"` (for example `DEV=true` in `.dev.vars`); anywhere else it answers 404.
+
 ### 3. Wire into SvelteKit
 
 ```typescript
@@ -202,6 +204,7 @@ export const load = ({ data }) => ({
 | `email.link`                | `boolean`                                           | `true`                             | Include a magic link in sign-in / verification emails                    |
 | `email.code`                | `boolean`                                           | `false`                            | Include a one-time code in sign-in / verification emails                 |
 | `org_admin_permission`      | `string`                                            | `'org:admin'`                      | Permission that marks a user as org admin for the org API routes        |
+| `org_state_protected_keys`  | `string[]`                                          | `[]`                               | More org state keys `PATCH /org/:id/state` refuses (on top of `customer_id` and `billing_*`) |
 | `hooks`                     | `{ onSignIn, onSignUp, onSignOut, ... }`            | —                                  | Lifecycle hooks                                                          |
 
 ## API Routes
@@ -246,7 +249,7 @@ verified method can't be removed).
 | `GET`    | `/session`         | Get current session info  |
 | `POST`   | `/session/refresh` | Refresh the session token |
 | `GET`    | `/session/list`    | List all active sessions  |
-| `DELETE` | `/session/:id`     | Revoke a specific session |
+| `DELETE` | `/session/:id`     | Revoke one of your own sessions (anyone else's answers 404) |
 
 ### Password
 
@@ -256,6 +259,10 @@ verified method can't be removed).
 | `POST`  | `/password/reset/confirm` | Confirm password reset with token |
 | `PATCH` | `/password`               | Change password (authenticated)   |
 | `POST`  | `/password/check`         | Check password strength           |
+
+`POST /password/reset` answers 204 whether or not the address has an account, so the form can't be used to find out who has one. Changing or resetting a password signs out every other session of the user, whichever method it signed in with.
+
+The first time an account's address is proven (an emailed sign-in link or code, a password reset, or an OAuth provider with a verified matching email), and nothing on the account was verified before, anything set up on it so far is removed: its password, any passkey or other unconfirmed sign-in method, and every session. Anyone could have signed up with that address before its owner did, so none of it is trusted.
 
 ### Email
 
@@ -291,11 +298,17 @@ verified method can't be removed).
 | `PATCH`  | `/org/:id`               | Update an organization                   | Admins; owner only for `owner_id`  |
 | `DELETE` | `/org/:id`               | Delete an organization                   | Owner only                         |
 | `GET`    | `/org/:id/user`          | List organization users                  | Org members                        |
-| `PATCH`  | `/org/:id/user/:user_id` | Update a user's permissions              | Admins                             |
+| `PATCH`  | `/org/:id/user/:user_id` | Update a member's permissions (404 for non-members) | Admins                  |
 | `DELETE` | `/org/:id/user/:user_id` | Remove a user from the org               | Admins (members can remove selves) |
 | `PATCH`  | `/org/:id/state`         | Update per-org state (cookie-only cache) | Org members                        |
 
 "Admins" means users whose permission bitmask includes `org_admin_permission` (default `'org:admin'`) — the org owner always qualifies, even without the permission bit.
+
+On the server, `locals.is_org_admin` is `true` when the signed-in user's session token grants `org_admin_permission` in the current org (`locals.org_id`), and `false` otherwise (including with no org). It is `undefined` when `org_admin_permission` is not one of the configured `permissions`, since nobody can hold a permission the app doesn't define. It is the permission bit only: the token doesn't carry the org's owner, so unlike the routes above it doesn't count ownership. An owner gets the admin bit when they create the org or receive it by transfer, so an owner reads `false` only after their own permission was changed to drop it. Where ownership must count, compare `auth.getOrg(org_id).owner_id` with the user.
+
+Org and user names are capped at 100 characters. `permission` values must be non-negative integers. People join an org through an invitation (or by creating it), so `PATCH /org/:id/user/:user_id` only changes an existing membership.
+
+`PATCH /org/:id/state` refuses `customer_id`, every key starting with `billing_`, and any key listed in `org_state_protected_keys` (403, code `org_state_key_protected`). The org state cookie is signed, so server code trusts what's in it; keys the server writes and relies on (like a billing plan) must not be client-writable. Server code can still set any key with `locals.setOrgState()`.
 
 #### Transferring org ownership
 
@@ -316,12 +329,16 @@ On transfer, the new owner is granted the org admin permission — and added to 
 
 | Method   | Path                     | Description                      |
 | -------- | ------------------------ | -------------------------------- |
-| `GET`    | `/invitation`            | List invitations for current org |
+| `GET`    | `/invitation`            | List invitations for current org (admins) |
 | `POST`   | `/invitation`            | Create an invitation             |
 | `GET`    | `/invitation/:id`        | Get invitation details           |
 | `PATCH`  | `/invitation/:id`        | Update an invitation             |
 | `DELETE` | `/invitation/:id`        | Delete an invitation             |
 | `POST`   | `/invitation/:id/accept` | Accept an invitation             |
+
+An `invitation_id` passed to any sign-in or sign-up (email, code, magic link, passkey, OAuth) goes through the same checks as accepting it: the invitation must exist, not be expired, have redemptions left, and, if it was sent to an email address, match an address the user has verified (or proves in that same request, like the address an emailed code was sent to). Each redemption is logged. A user who is already a member is left as they are, without using up a redemption or changing their permission. An invitation that fails these checks doesn't fail the sign-in: the user is signed in without joining. A new email/password sign-up hasn't proven its address yet, so it only joins through an invitation that isn't bound to an email.
+
+The JSON response of a sign-in or sign-up that was sent an `invitation_id` (`POST /signin/email`, `/signin/email/code`, `/signin/passkey`, `/signup/email` and `GET /signin/email/verify`) carries `invitation_redeemed`: `true` when the user is now in the invitation's org, `false` when it was skipped. On `false`, call `POST /invitation/:id/accept` (`auth.invitation.accept(id)`) once the address is verified. OAuth callbacks redirect instead of answering JSON, so they don't report it.
 
 ### OAuth — Account Linking
 
@@ -347,6 +364,8 @@ On transfer, the new owner is granted the org admin permission — and added to 
 | `POST`   | `/oauth/application/:id/secret`            | Generate a client secret                     |
 | `DELETE` | `/oauth/application/:id/secret/:secret_id` | Delete a client secret                       |
 | `POST`   | `/oauth/application/:id/revoke`            | Revoke an authorized application             |
+
+The `/oauth/application/:id` routes (and their secrets) only answer the application's admins: anyone else gets a 404, exactly as for an id that doesn't exist. The Durable Object methods behind them take the caller's `user_id` and do the check themselves.
 
 ## Client
 
@@ -646,6 +665,8 @@ Each provider takes:
 
 **Account linking flow:** `GET /oauth/:vendor` connects an additional OAuth account to an already-authenticated user. The callback at `GET /oauth/:vendor/callback` links the account.
 
+**Each flow is bound to the browser that started it.** Starting a flow sets a 10-minute `auth-oauth-state` cookie (`HttpOnly; Secure; SameSite=Lax; Path=/`) holding a random nonce, and the same nonce goes into the signed `state` sent to the provider. A callback with no `state`, a tampered one, or a nonce that doesn't match the cookie answers 400 before the code is exchanged, and every callback clears the cookie. The `state` also records whether the flow links an account and, if so, which user started it: a callback only links the provider account to the signed-in user who started that flow. Starting `GET /signin/:vendor` while signed in links the account to that user (add `?prompt=select_account` to show the provider's account chooser); started signed out, it only ever signs in.
+
 ## Lifecycle Hooks
 
 Hooks fire after successful auth operations:
@@ -860,11 +881,13 @@ auth.deleteUser(user_id);
 auth.createOrg({ id, name, owner_id, ... });
 auth.getOrg(org_id);
 auth.listOrgUsers(org_id);
-auth.updateUserPermission(org_id, user_id, encoded_permission);
+auth.updateUserPermission(user_id, org_id, encoded_permission); // members only, 404 otherwise
+auth.addOrgUser(org_id, user_id, encoded_permission); // server code only (seeds, SSO auto-join); 409 if already a member
 
 // Sessions
 auth.listSessions(user_id);
 auth.revokeSession(session_id);
+auth.revokeSession(session_id, user_id); // 404 unless the session is this user's
 auth.revokeUserSessions(user_id);
 
 // Invitations
@@ -873,6 +896,7 @@ auth.acceptInvitation(invitation_id, user_id);
 auth.listInvitations(org_id);
 
 // Password
+await auth.createPasswordResetToken(email, meta); // null when no account has that email
 await auth.resetPassword(token, new_password, meta);
 await auth.checkPasswordStrength(password);
 
@@ -882,7 +906,16 @@ await auth.verifyEmail(token, meta);
 // Preferences
 auth.getUserPreferences(user_id);
 auth.setUserPreferences(user_id, { theme: 'dark' });
+
+// OAuth applications: user_id must be one of the app's admins, or these answer 404
+auth.getOauthApplication(app_id, user_id);
+auth.updateOauthApplication(app_id, updates, user_id);
+auth.deleteOauthApplication(app_id, user_id);
+await auth.createOauthApplicationSecret(app_id, user_id);
+auth.deleteOauthApplicationSecret(app_id, secret_id, user_id);
 ```
+
+Rate limits are kept per client address (`meta.ip_address`). IPv6 clients are counted per /64 prefix, since one client usually holds the whole /64. Calls without an address all share one bucket with the usual allowance, so pass `meta.ip_address` from server code that calls these methods for a user.
 
 ## Exports
 

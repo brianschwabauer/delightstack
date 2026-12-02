@@ -2,7 +2,11 @@ import type { Handle, RequestEvent } from '@sveltejs/kit';
 import type { AuthConfig, ResolvedAuthConfig } from './auth.config.js';
 import type { AuthDatabaseServer } from './auth.db.server.js';
 import type { AuthClientData } from '../client/auth.client.svelte.js';
-import type { SessionToken, UserSessionMeta } from '../types/index.js';
+import {
+	decodePermissions,
+	type SessionToken,
+	type UserSessionMeta,
+} from '../types/index.js';
 import { DelightError } from '@delightstack/utilities';
 import { decodeJwt, extractJwtRefreshToken } from './jwt.server.js';
 import { matchRoute } from './auth.routes.js';
@@ -78,6 +82,21 @@ export interface AuthLocals {
 	} | null;
 
 	/**
+	 * Whether the signed-in user's session token grants `org_admin_permission` in the
+	 * current org (`org_id`). False with no session, no org, or no membership claim.
+	 *
+	 * It is the permission bit only. The auth routes also let the org's owner through,
+	 * but the token doesn't carry the owner, so an owner whose admin bit was taken away
+	 * reads `false` here. Owners get the bit when they create the org or receive it by
+	 * transfer, so this only matters after their permission was changed. Check
+	 * `auth.getOrg(org_id).owner_id` when ownership must count.
+	 *
+	 * `undefined` when `org_admin_permission` is not one of the configured
+	 * `permissions`: the app has no admin permission, so nobody could ever hold it.
+	 */
+	is_org_admin: boolean | undefined;
+
+	/**
 	 * Global user preferences (from signed preferences cookie).
 	 * Persists across signouts and is synced to the user DB for cross-device access.
 	 */
@@ -140,6 +159,19 @@ function extractMeta(event: RequestEvent): UserSessionMeta {
 		timezone: cf?.timezone || undefined,
 		user_agent,
 	};
+}
+
+/**
+ * The `typ` claim of a JWT, read without verifying it. Only call it on a token whose
+ * signature already checked out (decodeJwt reports expiry only after the signature).
+ */
+function readJwtType(jwt: string): unknown {
+	try {
+		const payload = jwt.split('.')[1].replace(/_/g, '/').replace(/-/g, '+');
+		return (JSON.parse(atob(payload)) as { typ?: unknown }).typ;
+	} catch {
+		return undefined;
+	}
 }
 
 /** Verify CSRF by checking Origin/Referer headers */
@@ -272,7 +304,9 @@ export function createAuthHandle<Config extends AuthConfig>(
 				}
 			} catch (error: unknown) {
 				const apiErr = DelightError.is(error) ? error : DelightError.from(error);
-				if (apiErr.detail === 'auth/expired' && jwt) {
+				// Only a session token refreshes into a session. The other signed tokens
+				// (sign-in links, resets, verifications) expire for good
+				if (apiErr.detail === 'auth/expired' && jwt && readJwtType(jwt) === 'auth') {
 					try {
 						const jti = extractJwtRefreshToken(jwt);
 						const refreshed = await getAuth().refreshSession(jti, meta);
@@ -342,6 +376,18 @@ export function createAuthHandle<Config extends AuthConfig>(
 						entitlements: org_token.e,
 					}
 				: null;
+		// Same rule as the org routes' admin check: the admin permission bit in the token.
+		// Left undefined when the app defines no such permission, so code that only
+		// restricts known non-admins (the billing routes) doesn't lock every member out.
+		const is_org_admin = !(config.permissions as readonly string[]).includes(
+			config.org_admin_permission,
+		)
+			? undefined
+			: org
+				? decodePermissions(config.permissions, org.permissions).includes(
+						config.org_admin_permission,
+					)
+				: false;
 
 		// 12. Build setState closures
 		const setPreferences = (updates: Record<string, unknown>) => {
@@ -375,6 +421,7 @@ export function createAuthHandle<Config extends AuthConfig>(
 			user,
 			org_id,
 			org,
+			is_org_admin,
 			preferences,
 			org_state,
 			setPreferences,

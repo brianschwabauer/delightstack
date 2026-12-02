@@ -7,6 +7,7 @@ import type { UserSessionMeta } from '../types/index.js';
 import { resolveErrorCode } from '../types/error.type.js';
 import {
 	decodePermissions,
+	EncodedPermission,
 	EmailPasswordSignIn,
 	EmailCodeSignIn,
 	EmailSignUp,
@@ -67,6 +68,97 @@ async function verifyOauthState(
 	}
 }
 
+/**
+ * The cookie that binds an OAuth flow to the browser that started it. The flow's signed
+ * `state` carries the same nonce, so a callback URL started in someone else's browser
+ * (and opened in this one) is rejected instead of signing in or linking here.
+ */
+const OAUTH_STATE_COOKIE = 'auth-oauth-state';
+/** How long an OAuth flow has to come back to the callback, in seconds */
+const OAUTH_STATE_MAX_AGE = 60 * 10;
+
+/** The signed OAuth `state` payload */
+interface OauthState {
+	/** Matches the `auth-oauth-state` cookie of the browser that started the flow */
+	nonce?: string;
+	/** `connect` links the provider account to `uid`; `signin` never links to anyone */
+	intent?: 'signin' | 'connect';
+	/** The signed-in user who started a `connect` flow */
+	uid?: string;
+	redirect?: string;
+	invitation_id?: string;
+	signup?: { name?: string; org_name?: string };
+	capabilities?: string[];
+}
+
+/** A random hex nonce for the OAuth state cookie */
+function generateOauthNonce(): string {
+	const bytes = new Uint8Array(32);
+	crypto.getRandomValues(bytes);
+	return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * The Set-Cookie attributes for the OAuth state cookie. Path and Secure follow
+ * `config.cookies` like every other auth cookie, so the flow works on a plain-http dev
+ * origin. HttpOnly and SameSite=Lax are fixed: scripts never need the nonce, and the
+ * provider's redirect back is a cross-site navigation that drops SameSite=Strict cookies.
+ */
+function oauthStateCookieAttributes(config: ResolvedAuthConfig, max_age: number): string {
+	const parts = [`Path=${config.cookies.path}`, `Max-Age=${max_age}`, 'HttpOnly'];
+	if (config.cookies.secure) parts.push('Secure');
+	parts.push('SameSite=Lax');
+	return parts.join('; ');
+}
+
+/** Redirects to the provider and sets the cookie that binds the flow to this browser */
+function oauthStartRedirect(
+	url: string,
+	nonce: string,
+	config: ResolvedAuthConfig,
+): Response {
+	const response = redirect(url);
+	response.headers.append(
+		'Set-Cookie',
+		`${OAUTH_STATE_COOKIE}=${nonce}; ${oauthStateCookieAttributes(config, OAUTH_STATE_MAX_AGE)}`,
+	);
+	return response;
+}
+
+/** Clears the OAuth state cookie on a callback response, whatever the outcome */
+function clearOauthStateCookie(response: Response, config: ResolvedAuthConfig): Response {
+	response.headers.append(
+		'Set-Cookie',
+		`${OAUTH_STATE_COOKIE}=; ${oauthStateCookieAttributes(config, 0)}`,
+	);
+	return response;
+}
+
+/**
+ * Reads and checks the callback's `state`: it must be present, carry a valid signature,
+ * and hold the nonce in this browser's state cookie. Throws a 400 otherwise.
+ */
+async function readOauthCallbackState(ctx: AuthRouteContext): Promise<OauthState> {
+	const state_raw = ctx.event.url.searchParams.get('state');
+	if (!state_raw) {
+		throw new DelightError({ message: 'OAuth state is required', status: 400 });
+	}
+	const verified = (await verifyOauthState(
+		state_raw,
+		ctx.config.secret,
+	)) as OauthState | null;
+	const cookie_nonce = ctx.event.cookies?.get(OAUTH_STATE_COOKIE);
+	if (
+		!verified ||
+		typeof verified.nonce !== 'string' ||
+		!cookie_nonce ||
+		cookie_nonce !== verified.nonce
+	) {
+		throw new DelightError({ message: 'Invalid OAuth state', status: 400 });
+	}
+	return verified;
+}
+
 /** Context passed to each auth route handler */
 interface AuthRouteContext {
 	event: RequestEvent;
@@ -93,7 +185,9 @@ async function handleRoute(
 		return await fn();
 	} catch (error) {
 		const err = DelightError.from(error);
-		const code = resolveErrorCode({ detail: err.detail, message: err.message });
+		// A code the thrower set explicitly wins over one guessed from the message
+		const code =
+			err.code ?? resolveErrorCode({ detail: err.detail, message: err.message });
 		return json(
 			{
 				code,
@@ -262,6 +356,7 @@ const signInEmail: AuthRouteHandler = (ctx) =>
 			jwt: result.jwt,
 			decoded_jwt: result.decoded_jwt,
 			org_id: result.org_id,
+			invitation_redeemed: result.invitation_redeemed,
 		});
 	});
 
@@ -318,6 +413,7 @@ const signInEmailCode: AuthRouteHandler = (ctx) =>
 			jwt: result.jwt,
 			decoded_jwt: result.decoded_jwt,
 			org_id: result.org_id,
+			invitation_redeemed: result.invitation_redeemed,
 		});
 	});
 
@@ -357,6 +453,7 @@ const signInEmailVerify: AuthRouteHandler = (ctx) =>
 			jwt: result.jwt,
 			decoded_jwt: result.decoded_jwt,
 			redirect: redirect_to,
+			invitation_redeemed: result.invitation_redeemed,
 		});
 	});
 
@@ -408,7 +505,11 @@ const signUpEmail: AuthRouteHandler = (ctx) =>
 			});
 		}
 
-		return json({ jwt: result.jwt, decoded_jwt: result.decoded_jwt });
+		return json({
+			jwt: result.jwt,
+			decoded_jwt: result.decoded_jwt,
+			invitation_redeemed: result.invitation_redeemed,
+		});
 	});
 
 /** The OpenID Connect `prompt` values the sign-in route passes through to the provider. */
@@ -442,15 +543,23 @@ const signInOauth: AuthRouteHandler = (ctx) =>
 		const signup_name = ctx.event.url.searchParams.get('name') || undefined;
 		const signup_org_name = ctx.event.url.searchParams.get('org_name') || undefined;
 
+		// Signing in while already signed in links the provider account to this user
+		// (the "add another Google account" flow). That's decided here, where the user is
+		// known to have started it, and never from whoever opens the callback
+		const nonce = generateOauthNonce();
+		const uid = ctx.locals.user?.id;
 		const state = await signOauthState(
 			{
+				nonce,
+				intent: uid ? 'connect' : 'signin',
+				uid,
 				redirect: redirect_to,
 				invitation_id,
 				signup:
 					signup_name || signup_org_name
 						? { name: signup_name, org_name: signup_org_name }
 						: undefined,
-			},
+			} satisfies OauthState,
 			ctx.config.secret,
 		);
 
@@ -470,10 +579,17 @@ const signInOauth: AuthRouteHandler = (ctx) =>
 		const prompt = ctx.event.url.searchParams.get('prompt');
 		if (prompt && OAUTH_PROMPTS.has(prompt)) params.set('prompt', prompt);
 
-		return redirect(`${oauth_config.authorization_url}?${params}`);
+		return oauthStartRedirect(
+			`${oauth_config.authorization_url}?${params}`,
+			nonce,
+			ctx.config,
+		);
 	});
 
-const signInOauthCallback: AuthRouteHandler = (ctx) =>
+const signInOauthCallback: AuthRouteHandler = async (ctx) =>
+	clearOauthStateCookie(await signInOauthCallbackRoute(ctx), ctx.config);
+
+const signInOauthCallbackRoute: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		const vendor = ctx.event.params.vendor;
 		if (!vendor)
@@ -488,18 +604,13 @@ const signInOauthCallback: AuthRouteHandler = (ctx) =>
 				status: 400,
 			});
 
-		const state_raw = ctx.event.url.searchParams.get('state');
-		let state: {
-			redirect?: string;
-			invitation_id?: string;
-			signup?: { name?: string; org_name?: string };
-		} = {};
-		if (state_raw) {
-			const verified = await verifyOauthState(state_raw, ctx.config.secret);
-			if (!verified)
-				throw new DelightError({ message: 'Invalid OAuth state', status: 400 });
-			state = verified as typeof state;
-		}
+		// Checked before the code is exchanged: a callback this browser didn't start goes nowhere
+		const state = await readOauthCallbackState(ctx);
+		// Only link when this same user started a linking flow
+		const connect_user_id =
+			state.intent === 'connect' && state.uid && state.uid === ctx.locals.user?.id
+				? state.uid
+				: undefined;
 
 		const callback_url = `${ctx.event.url.origin}${ctx.config.base_path}/signin/${vendor}/callback`;
 
@@ -523,7 +634,7 @@ const signInOauthCallback: AuthRouteHandler = (ctx) =>
 			{ ...oauth_token, vendor, capabilities: [] },
 			{
 				invitation_id: state.invitation_id,
-				connect_user_id: ctx.locals.user?.id,
+				connect_user_id,
 			},
 			ctx.meta,
 		)) as AuthOperationResult;
@@ -615,6 +726,7 @@ const signInPasskey: AuthRouteHandler = (ctx) =>
 			jwt: result.jwt,
 			decoded_jwt: result.decoded_jwt,
 			org_id: result.org_id,
+			invitation_redeemed: result.invitation_redeemed,
 		});
 	});
 
@@ -753,7 +865,8 @@ const sessionRevoke: AuthRouteHandler = (ctx) =>
 		requireAuth(ctx.locals);
 		const id = ctx.event.params.id;
 		if (!id) throw new DelightError({ message: 'Session ID is required', status: 400 });
-		await ctx.auth.revokeSession(id);
+		// Only the caller's own sessions: someone else's id answers 404
+		await ctx.auth.revokeSession(id, ctx.locals.session!.uid);
 		return noContent();
 	});
 
@@ -769,7 +882,8 @@ const passwordReset: AuthRouteHandler = (ctx) =>
 		);
 		const result = await ctx.auth.createPasswordResetToken(body.email, ctx.meta);
 
-		if (ctx.config.email?.sendEmail) {
+		// No account for that address: answer exactly as if the email went out
+		if (result && ctx.config.email?.sendEmail) {
 			const base_url = ctx.config.email.base_url || ctx.event.url.origin;
 			const link = `${base_url}${ctx.config.base_path}/password/reset/confirm?token=${result.jwt}`;
 			await ctx.config.email.sendEmail({
@@ -1038,6 +1152,15 @@ const preferencesUpdate: AuthRouteHandler = (ctx) =>
 		return json(ctx.locals.preferences);
 	});
 
+/**
+ * Org state keys the client-facing route never writes: `customer_id`, every `billing_*`
+ * key, and whatever the app lists in `org_state_protected_keys`.
+ */
+function isProtectedOrgStateKey(config: ResolvedAuthConfig, key: string): boolean {
+	if (key === 'customer_id' || key.startsWith('billing_')) return true;
+	return config.org_state_protected_keys?.includes(key) ?? false;
+}
+
 const orgStateUpdate: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
@@ -1058,6 +1181,19 @@ const orgStateUpdate: AuthRouteHandler = (ctx) =>
 			});
 		}
 		const updates = body as Record<string, unknown>;
+		// The org state cookie is signed, so server code trusts what's in it (billing keeps
+		// the org's customer and plans there). A member writing those keys could grant
+		// themselves a plan, so only server code (`locals.setOrgState`) may set them
+		const protected_key = Object.keys(updates).find((key) =>
+			isProtectedOrgStateKey(ctx.config, key),
+		);
+		if (protected_key) {
+			throw new DelightError({
+				message: `The org state key "${protected_key}" can only be set by the server`,
+				status: 403,
+				code: 'org_state_key_protected',
+			});
+		}
 
 		// If this is the current org, use the locals setter (handler will flush)
 		if (id === ctx.locals.org_id) {
@@ -1097,7 +1233,7 @@ const orgCreate: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
 		const body = parseSchema(
-			z.object({ name: z.string() }),
+			z.object({ name: z.string().max(100) }),
 			await ctx.event.request.json(),
 		);
 		const org_id = generateID();
@@ -1164,7 +1300,10 @@ const orgUpdate: AuthRouteHandler = (ctx) =>
 		if (!id)
 			throw new DelightError({ message: 'Organization ID is required', status: 400 });
 		const body = parseSchema(
-			z.object({ name: z.string().optional(), owner_id: z.string().optional() }),
+			z.object({
+				name: z.string().max(100).optional(),
+				owner_id: z.string().optional(),
+			}),
 			await ctx.event.request.json(),
 		);
 		const org = (await ctx.auth.getOrg(id)) as { owner_id: string };
@@ -1216,7 +1355,7 @@ const orgUpdateUserPermission: AuthRouteHandler = (ctx) =>
 		if (!user_id) throw new DelightError({ message: 'User ID is required', status: 400 });
 		await requireOrgAdmin(ctx, org_id);
 		const body = parseSchema(
-			z.object({ permission: z.union([z.number(), z.array(z.string())]) }),
+			z.object({ permission: z.union([EncodedPermission, z.array(z.string())]) }),
 			await ctx.event.request.json(),
 		);
 		await ctx.auth.updateUserPermission(user_id, org_id, body.permission);
@@ -1247,6 +1386,8 @@ const orgRemoveUser: AuthRouteHandler = (ctx) =>
 const invitationList: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireOrg(ctx.locals);
+		// Invitation ids are redeemable links, so only the people who manage them see them
+		await requireOrgAdmin(ctx, ctx.locals.org_id!);
 		const result = await ctx.auth.listInvitations(ctx.locals.org_id!);
 		return json(result);
 	});
@@ -1269,7 +1410,7 @@ const invitationCreate: AuthRouteHandler = (ctx) =>
 		const body = parseSchema(
 			z.object({
 				email: z.email().optional(),
-				permission: z.number(),
+				permission: EncodedPermission,
 				max_redemptions: z.number().optional(),
 				expires_at: z.number().optional(),
 			}),
@@ -1311,7 +1452,7 @@ const invitationUpdate: AuthRouteHandler = (ctx) =>
 		await requireInvitationInOrg(ctx, id);
 		const body = parseSchema(
 			z.object({
-				permission: z.number().optional(),
+				permission: EncodedPermission.optional(),
 				max_redemptions: z.number().optional(),
 			}),
 			await ctx.event.request.json(),
@@ -1381,12 +1522,15 @@ const oauthConnect: AuthRouteHandler = (ctx) =>
 		const redirect_to = safeRedirect(ctx.event.url.searchParams.get('redirect'));
 		const capabilities = ctx.event.url.searchParams.get('capabilities')?.split(',') || [];
 
+		const nonce = generateOauthNonce();
 		const state = await signOauthState(
 			{
+				nonce,
+				intent: 'connect',
+				uid: ctx.locals.session!.uid,
 				redirect: redirect_to,
-				connect: true,
 				capabilities,
-			},
+			} satisfies OauthState,
 			ctx.config.secret,
 		);
 
@@ -1401,10 +1545,17 @@ const oauthConnect: AuthRouteHandler = (ctx) =>
 			state,
 		});
 
-		return redirect(`${oauth_config.authorization_url}?${params}`);
+		return oauthStartRedirect(
+			`${oauth_config.authorization_url}?${params}`,
+			nonce,
+			ctx.config,
+		);
 	});
 
-const oauthConnectCallback: AuthRouteHandler = (ctx) =>
+const oauthConnectCallback: AuthRouteHandler = async (ctx) =>
+	clearOauthStateCookie(await oauthConnectCallbackRoute(ctx), ctx.config);
+
+const oauthConnectCallbackRoute: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
 		const vendor = ctx.event.params.vendor;
@@ -1425,13 +1576,11 @@ const oauthConnectCallback: AuthRouteHandler = (ctx) =>
 				status: 400,
 			});
 
-		const state_raw = ctx.event.url.searchParams.get('state');
-		let state: { redirect?: string; capabilities?: string[] } = {};
-		if (state_raw) {
-			const verified = await verifyOauthState(state_raw, ctx.config.secret);
-			if (!verified)
-				throw new DelightError({ message: 'Invalid OAuth state', status: 400 });
-			state = verified as typeof state;
+		// Checked before the code is exchanged: the account only links to the user who
+		// started this flow, in the browser it was started in
+		const state = await readOauthCallbackState(ctx);
+		if (state.intent !== 'connect' || state.uid !== ctx.locals.session!.uid) {
+			throw new DelightError({ message: 'Invalid OAuth state', status: 400 });
 		}
 
 		const callback_url = `${ctx.event.url.origin}${ctx.config.base_path}/oauth/${vendor}/callback`;
@@ -1478,7 +1627,8 @@ const oauthDisconnectAccount: AuthRouteHandler = (ctx) =>
 		if (!id)
 			throw new DelightError({ message: 'OAuth account ID is required', status: 400 });
 		const token = (await ctx.auth.getOauthToken(id)) as OauthToken;
-		await ctx.auth.disconnectOauthAccount(token);
+		// Only an account the caller was granted: anyone else's answers 404
+		await ctx.auth.disconnectOauthAccount(token, ctx.locals.session!.uid);
 		return noContent();
 	});
 
@@ -1522,7 +1672,8 @@ const oauthAppGet: AuthRouteHandler = (ctx) =>
 		const id = ctx.event.params.id;
 		if (!id)
 			throw new DelightError({ message: 'Application ID is required', status: 400 });
-		const app = await ctx.auth.getOauthApplication(id);
+		// Only the application's admins: anyone else's id answers 404
+		const app = await ctx.auth.getOauthApplication(id, ctx.locals.session!.uid);
 		return json(app);
 	});
 
@@ -1545,7 +1696,7 @@ const oauthAppUpdate: AuthRouteHandler = (ctx) =>
 			}),
 			await ctx.event.request.json(),
 		);
-		const app = await ctx.auth.updateOauthApplication(id, body);
+		const app = await ctx.auth.updateOauthApplication(id, body, ctx.locals.session!.uid);
 		return json(app);
 	});
 
@@ -1555,7 +1706,7 @@ const oauthAppDelete: AuthRouteHandler = (ctx) =>
 		const id = ctx.event.params.id;
 		if (!id)
 			throw new DelightError({ message: 'Application ID is required', status: 400 });
-		await ctx.auth.deleteOauthApplication(id);
+		await ctx.auth.deleteOauthApplication(id, ctx.locals.session!.uid);
 		return noContent();
 	});
 
@@ -1565,7 +1716,10 @@ const oauthAppCreateSecret: AuthRouteHandler = (ctx) =>
 		const id = ctx.event.params.id;
 		if (!id)
 			throw new DelightError({ message: 'Application ID is required', status: 400 });
-		const result = await ctx.auth.createOauthApplicationSecret(id);
+		const result = await ctx.auth.createOauthApplicationSecret(
+			id,
+			ctx.locals.session!.uid,
+		);
 		return json(result, 201);
 	});
 
@@ -1578,7 +1732,11 @@ const oauthAppDeleteSecret: AuthRouteHandler = (ctx) =>
 			throw new DelightError({ message: 'Application ID is required', status: 400 });
 		if (!secret_id)
 			throw new DelightError({ message: 'Secret ID is required', status: 400 });
-		await ctx.auth.deleteOauthApplicationSecret(app_id, secret_id);
+		await ctx.auth.deleteOauthApplicationSecret(
+			app_id,
+			secret_id,
+			ctx.locals.session!.uid,
+		);
 		return noContent();
 	});
 
@@ -1601,7 +1759,9 @@ const oauthAuthorizeGet: AuthRouteHandler = (ctx) =>
 			throw new DelightError({ message: 'client_id is required', status: 400 });
 		const app = await ctx.auth.getOauthApplication(client_id);
 		return json({
-			application: app,
+			// The consent screen is for anyone signing in, not the app's admins, so the
+			// list of client secrets stays with GET /oauth/application/:id
+			application: { ...app, client_secrets: [] },
 			user: ctx.locals.user,
 		});
 	});

@@ -111,6 +111,41 @@ async function hashEmailCode(user_session_id: string, code: string): Promise<str
 		.join('');
 }
 
+/**
+ * The rate limit bucket shared by every request that arrives without a client address.
+ * It gets the normal budget: on a platform that never provides an address every request
+ * lands here, and a smaller budget would let one client lock everyone out sooner.
+ */
+const NO_IP_RATE_LIMIT_KEY = 'no-ip';
+
+/**
+ * The rate limit bucket for a client address. An IPv6 client usually controls a whole
+ * /64 and can rotate through it freely, so IPv6 addresses are keyed by their /64 prefix.
+ */
+function rateLimitIpKey(raw_ip: string | undefined): string {
+	const ip = (raw_ip || '').trim().toLowerCase();
+	if (!ip) return NO_IP_RATE_LIMIT_KEY;
+	if (!ip.includes(':')) return ip;
+	// Drop a zone id (fe80::1%eth0) and read an IPv4-mapped address as plain IPv4
+	const address = ip.split('%')[0];
+	const mapped = address.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+	if (mapped) return mapped[1];
+	const [head, tail] = address.split('::');
+	const head_groups = head ? head.split(':') : [];
+	const tail_groups = tail ? tail.split(':') : [];
+	const missing = tail === undefined ? 0 : 8 - head_groups.length - tail_groups.length;
+	const groups = [
+		...head_groups,
+		...Array<string>(Math.max(missing, 0)).fill('0'),
+		...tail_groups,
+	];
+	const prefix = groups
+		.slice(0, 4)
+		.map((group) => (parseInt(group, 16) || 0).toString(16))
+		.join(':');
+	return `${prefix}::/64`;
+}
+
 export interface AuthOperationResult<Type = SessionToken['typ']> {
 	user_id: string;
 	user_auth_id: string;
@@ -125,10 +160,17 @@ export interface AuthOperationResult<Type = SessionToken['typ']> {
 		| 'other';
 	jwt: string;
 	org_id?: string;
+	/**
+	 * Set only when the request carried an `invitation_id`: `true` when the user is now in
+	 * the invitation's org, `false` when it was skipped (expired, used up, or bound to an
+	 * address this account hasn't proven yet)
+	 */
+	invitation_redeemed?: boolean;
 }
 
 interface Env {
-	DEV: boolean;
+	/** Wrangler vars arrive as strings, so `'true'` counts as on (and `'false'` as off) */
+	DEV?: boolean | string;
 }
 
 export interface AuthDatabaseServerOptions {
@@ -255,11 +297,16 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		this.initializeDB();
 	}
 
-	/** The fetch event handler that should only be called in protected environments */
+	/**
+	 * Dev-only RPC bridge (`POST /rpc` with `{ method, args }`) for the dev proxy in
+	 * `@delightstack/utilities`. It can call any method, `__dangerouslyRunSql__` included,
+	 * so it answers 404 unless the worker's `DEV` var is explicitly on.
+	 */
 	async fetch(input: string | URL | Request, init?: RequestInit) {
+		const dev = this.env?.DEV === true || this.env?.DEV === 'true';
 		const url = input instanceof Request ? new URL(input.url) : new URL(input);
 		const method = input instanceof Request ? input.method : init?.method || 'GET';
-		if (url.pathname === '/rpc' && method === 'POST') {
+		if (dev && url.pathname === '/rpc' && method === 'POST') {
 			const body = (await (input instanceof Request ? input.json() : init?.body)) as {
 				method?: string;
 				args?: unknown[];
@@ -335,7 +382,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		const ip_address = meta.ip_address;
 
 		// Limit the number of requests that can be made to this endpoint
-		const is_allowed = this.rateLimit([ip_address || '', 'signin_attempt'], {
+		const is_allowed = this.rateLimit(ip_address, 'signin_attempt', {
 			max_tokens: 5,
 			refill_every_seconds: 10,
 		});
@@ -364,47 +411,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			});
 		}
 
-		// Check if the user was invited to an existing organization
-		let org_id: string | undefined;
-		let permission: number | undefined;
-		if (invitation_id) {
-			const invitation = this.sql
-				.setError(`Could not find invitation`)
-				.get('org_invitation', invitation_id);
-			permission = invitation.permission;
-			org_id = invitation.org_id;
-		}
-		if (org_id && permission) {
-			const [existing_permission] = this.sql.list('org_user', {
-				limit: 1,
-				where: {
-					and: [
-						{ key: 'org_id', is: '=', value: org_id },
-						{ key: 'user_id', is: '=', value: user_auth.user_id },
-					],
-				},
-			});
-			if (existing_permission) {
-				const existing_permissions = decodePermissions(
-					this.options.permissions,
-					existing_permission.permission,
-				);
-				const new_permissions = decodePermissions(this.options.permissions, permission);
-				const all_permissions = encodePermissions(
-					this.options.permissions,
-					Array.from(new Set([...existing_permissions, ...new_permissions])),
-				);
-				this.sql.update('org_user', existing_permission.id, {
-					permission: all_permissions,
-				});
-			} else {
-				this.sql.insert('org_user', null, {
-					org_id,
-					user_id: user_auth.user_id,
-					permission,
-				});
-			}
-		}
+		// A password proves nothing about the address, so an email-bound invitation only
+		// matches an address the account has already verified
+		const { invitation_redeemed } = this.tryRedeemInvitation(
+			invitation_id,
+			user_auth.user_id,
+		);
 
 		const user_session_id = generateID();
 		const { jwt, decoded_jwt } = await this.createSessionToken({
@@ -429,6 +441,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			user_auth_id: user_auth.id,
 			user_session_id,
 			type: 'signin',
+			invitation_redeemed,
 		} satisfies AuthOperationResult;
 	}
 
@@ -478,7 +491,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		const { email, code, invitation_id } = parseSchema(EmailCodeSignIn, unsafe_data);
 
 		// Limit the number of guesses that can be made from one address
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'email_code_signin'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'email_code_signin', {
 			max_tokens: 5,
 			refill_every_seconds: 10,
 		});
@@ -568,47 +581,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			.setError(`Could not find email sign in method`)
 			.get('user_auth', user_auth_id);
 
-		// Check if the user was invited to an existing organization
-		let org_id: string | undefined;
-		let permission: number | undefined;
-		if (invitation_id) {
-			const invitation = this.sql
-				.setError(`Could not find invitation`)
-				.get('org_invitation', invitation_id);
-			permission = invitation.permission;
-			org_id = invitation.org_id;
-		}
-		if (org_id && permission) {
-			const [existing_permission] = this.sql.list('org_user', {
-				limit: 1,
-				where: {
-					and: [
-						{ key: 'org_id', is: '=', value: org_id },
-						{ key: 'user_id', is: '=', value: user_auth.user_id },
-					],
-				},
-			});
-			if (existing_permission) {
-				const existing_permissions = decodePermissions(
-					this.options.permissions,
-					existing_permission.permission,
-				);
-				const new_permissions = decodePermissions(this.options.permissions, permission);
-				const all_permissions = encodePermissions(
-					this.options.permissions,
-					Array.from(new Set([...existing_permissions, ...new_permissions])),
-				);
-				this.sql.update('org_user', existing_permission.id, {
-					permission: all_permissions,
-				});
-			} else {
-				this.sql.insert('org_user', null, {
-					org_id,
-					user_id: user_auth.user_id,
-					permission,
-				});
-			}
-		}
+		// Redeeming the link or code proves this address, so it can match an email-bound invitation
+		const { invitation_redeemed } = this.tryRedeemInvitation(
+			invitation_id,
+			user_auth.user_id,
+			{ proven_email: user_auth.email },
+		);
 
 		// Create a new session token for the user because we encode the email verification status in the token
 		const new_session_id = generateID();
@@ -625,8 +603,16 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			this.sql.setError(used_error, 400).get('user_session', user_session_id);
 			// Mark the user as verified if they haven't been verified yet
 			// They can be verified if they clicked the email link (meaning they own the email)
-			if (!user_auth.verified_at) {
-				this.sql.update('user_auth', user_auth_id, { verified_at: Date.now() });
+			const proving = this.sql.get('user_auth', user_auth_id);
+			if (!proving.verified_at) {
+				// First proof the account's owner holds this address: anything set up on it
+				// before (a password, a passkey, other sessions) could have been set by
+				// whoever typed the address first, so it goes (see wipeUnprovenSignIns)
+				if (!this.hasVerifiedSignIn(user_id)) {
+					this.wipeUnprovenSignIns(user_id, user_auth_id);
+				} else {
+					this.sql.update('user_auth', user_auth_id, { verified_at: Date.now() });
+				}
 			}
 			// Delete every outstanding sign-in code/link for this method, not just the one
 			// redeemed. Otherwise a superseded code would resurrect as the "newest" valid
@@ -661,6 +647,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			user_auth_id: user_auth_id,
 			user_session_id: new_session_id,
 			type: 'signin',
+			invitation_redeemed,
 		} satisfies AuthOperationResult;
 	}
 
@@ -678,7 +665,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		if (user.password) await this.checkPasswordStrength(user.password);
 
 		// Limit the number of requests that can be made to this endpoint
-		const is_allowed = this.rateLimit([ip_address || '', 'signup_attempt'], {
+		const is_allowed = this.rateLimit(ip_address, 'signup_attempt', {
 			max_tokens: 3,
 			refill_every_seconds: 10,
 		});
@@ -694,45 +681,14 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			email,
 			ip_address: ip_address,
 		});
-		let org_id: string | undefined;
-		let org: AuthDatabaseSchema['org'] | undefined;
-		let permission: number | undefined;
-
-		// Check if the user was invited to an existing organization
-		if (user.invitation_id) {
-			const invitation = this.sql
-				.setError(`Could not find invitation`)
-				.get('org_invitation', user.invitation_id);
-			permission = invitation.permission;
-			org_id = invitation.org_id;
-			org = this.sql.setError(`Could not find organization`).get('org', org_id);
-		}
-
-		// Hash the password and create a session token
 		const passwordHash = !user.password
 			? undefined
 			: await this.hashPassword(user.password);
-		const { jwt, decoded_jwt } = await this.createSessionToken({
-			user_auth_id,
-			user_id,
-			user_session_id,
-			org:
-				org_id && org && permission
-					? {
-							[org_id]: {
-								p: permission,
-								n: org.name,
-								...(org.db_id ? { d: org.db_id } : {}),
-								...(org.plan != null ? { e: org.plan } : {}),
-							},
-						}
-					: undefined,
-			name: user.name,
-			email,
-			verified: false,
-		});
 
-		// Save the user data in the database
+		// Save the user before issuing the token: the token's org claim is read from the
+		// memberships, and an invitation is redeemed through the same checks as everywhere
+		// else. The address is unproven here, so an email-bound invitation won't match it
+		let invitation_redeemed: boolean | undefined;
 		this.sql.transaction(() => {
 			this.sql.insert('user', user_id, {
 				name: user.name,
@@ -744,6 +700,25 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				email,
 				password_hash: passwordHash,
 			});
+			({ invitation_redeemed } = this.tryRedeemInvitation(user.invitation_id, user_id));
+		});
+
+		// Signing the token is async, so it can't share the transaction above. If it or the
+		// session insert fails, remove what that transaction wrote: otherwise the address
+		// stays taken by an account nobody ever got a session for
+		let jwt: string;
+		let decoded_jwt: Awaited<
+			ReturnType<AuthDatabaseServer['createSessionToken']>
+		>['decoded_jwt'];
+		try {
+			({ jwt, decoded_jwt } = await this.createSessionToken({
+				user_auth_id,
+				user_id,
+				user_session_id,
+				name: user.name,
+				email,
+				verified: false,
+			}));
 			this.sql.insert('user_session', user_session_id, {
 				user_id,
 				user_auth_id,
@@ -752,14 +727,21 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				expires_at: decoded_jwt.exp * 1000,
 				json: JSON.stringify(meta),
 			});
-			if (org_id && permission) {
-				this.sql.insert('org_user', null, {
-					org_id,
-					user_id,
-					permission,
-				});
-			}
-		});
+		} catch (error) {
+			this.sql.transaction(() => {
+				this.sql
+					.list('org_invitation_log', {
+						where: { key: 'invitee_id', is: '=', value: user_id },
+					})
+					.forEach((row) => this.sql.delete('org_invitation_log', row.id));
+				this.sql
+					.list('org_user', { where: { key: 'user_id', is: '=', value: user_id } })
+					.forEach((row) => this.sql.delete('org_user', row.id));
+				this.sql.delete('user_auth', user_auth_id);
+				this.sql.delete('user', user_id);
+			});
+			throw error;
+		}
 		return {
 			user_id,
 			user_auth_id,
@@ -767,6 +749,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			decoded_jwt,
 			jwt,
 			type: 'signup',
+			invitation_redeemed,
 		} satisfies AuthOperationResult;
 	}
 
@@ -793,7 +776,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		if (password) await this.checkPasswordStrength(password);
 
 		// Limit the number of requests that can be made to this endpoint
-		const is_allowed = this.rateLimit([ip_address || '', 'create_email_sign_in'], {
+		const is_allowed = this.rateLimit(ip_address, 'create_email_sign_in', {
 			max_tokens: 3,
 			refill_every_seconds: 10,
 		});
@@ -855,6 +838,11 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		const session = this.sql
 			.setError(`Can't refresh a revoked session`)
 			.get('user_session', user_session_id);
+		// Only a sign-in session refreshes. The one-time rows (sign-in links, resets,
+		// verifications, email adds) share the table and must never become one
+		if (session.type !== 'auth') {
+			throw new DelightError({ message: `Can't refresh a revoked session`, status: 404 });
+		}
 		const new_session = await this.createSessionToken({
 			user_auth_id: session.user_auth_id,
 			user_id: session.user_id,
@@ -1090,45 +1078,6 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			}
 		}
 
-		let org_id: string | undefined;
-		let permission: number | undefined;
-
-		// Check if the user was invited to an existing organization
-		if (data.invitation_id) {
-			const invitation = this.sql
-				.setError(`Could not find invitation`)
-				.get('org_invitation', data.invitation_id);
-			permission = invitation.permission;
-			org_id = invitation.org_id;
-			this.sql.get('org', org_id); // this will throw if the org doesn't exist
-
-			// Check if the user already has permission to the organization
-			// If so, merge their current permissions with the new ones
-			if (user_id) {
-				const [existing_permission] = this.sql.list('org_user', {
-					limit: 1,
-					where: {
-						and: [
-							{ key: 'org_id', is: '=', value: org_id },
-							{ key: 'user_id', is: '=', value: user_id },
-						],
-					},
-				});
-				if (existing_permission) {
-					const existing_permissions = decodePermissions(
-						this.options.permissions,
-						existing_permission.permission,
-					);
-					const new_permissions = decodePermissions(this.options.permissions, permission);
-					const all_permissions = encodePermissions(
-						this.options.permissions,
-						Array.from(new Set([...existing_permissions, ...new_permissions])),
-					);
-					permission = all_permissions;
-				}
-			}
-		}
-
 		// Check if the existing user exists and hasn't been deleted
 		if (user_id) {
 			const user = this.sql
@@ -1153,16 +1102,13 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			type = 'signup';
 		}
 
-		// The user was invited to an existing organization, so add them to the organization
-		// This needs to be done here before the 'createSessionToken' call,
-		// so that the org permission data is available in the token
-		if (org_id && permission) {
-			this.sql.insert('org_user', null, {
-				org_id,
-				user_id,
-				permission,
-			});
-		}
+		// Redeem an invitation before 'createSessionToken', so the membership lands in the
+		// token. The provider verified this address, so it can match an email-bound invitation
+		const { org_id, invitation_redeemed } = this.tryRedeemInvitation(
+			data.invitation_id,
+			user_id,
+			{ proven_email: email },
+		);
 
 		const user_auth_id = user_auth?.id || generateID();
 		const user_session_id = generateID();
@@ -1248,6 +1194,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			user_auth_id,
 			user_session_id,
 			org_id,
+			invitation_redeemed,
 			decoded_jwt,
 			jwt,
 			type: type || 'signin',
@@ -1475,15 +1422,22 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 
 		this.sql.transaction(() => {
 			if (changed_password) {
-				const revoke_sessions = this.sql.list('user_session', {
-					where: {
-						and: [
-							{ key: 'id', is: '!=', value: user_session.id },
-							{ key: 'user_auth_id', is: '=', value: user_auth.id },
-						],
-					},
-				});
-				// Revoke all the user's sessions
+				// Sign out every other device, whichever method it signed in with: a
+				// password change is how someone locks out whoever learned the old one.
+				// Pending links and codes for this method go too
+				const revoke_sessions = this.sql
+					.list('user_session', {
+						select: ['id', 'type', 'user_auth_id'],
+						where: {
+							and: [
+								{ key: 'id', is: '!=', value: user_session.id },
+								{ key: 'user_id', is: '=', value: user_id },
+							],
+						},
+					})
+					.filter(
+						(session) => session.type === 'auth' || session.user_auth_id === user_auth.id,
+					);
 				revoke_sessions.forEach((session) => {
 					this.sql.delete('user_session', session.id);
 				});
@@ -1520,7 +1474,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		rp: PasskeyRelyingParty,
 		meta: UserSessionMeta,
 	) {
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'passkey_options'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'passkey_options', {
 			max_tokens: 10,
 			refill_every_seconds: 10,
 		});
@@ -1670,7 +1624,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		rp: PasskeyRelyingParty,
 		meta: UserSessionMeta,
 	) {
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'passkey_options'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'passkey_options', {
 			max_tokens: 10,
 			refill_every_seconds: 10,
 		});
@@ -1701,7 +1655,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		meta: UserSessionMeta,
 	) {
 		const response = parseSchema(PasskeyAuthenticationResponse, unsafe_response);
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'passkey_signin'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'passkey_signin', {
 			max_tokens: 5,
 			refill_every_seconds: 10,
 		});
@@ -1770,47 +1724,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			throw new DelightError({ message: 'Passkey could not be verified', status: 401 });
 		}
 
-		// Check if the user was invited to an existing organization
-		let org_id: string | undefined;
-		let permission: number | undefined;
-		if (data.invitation_id) {
-			const invitation = this.sql
-				.setError(`Could not find invitation`)
-				.get('org_invitation', data.invitation_id);
-			permission = invitation.permission;
-			org_id = invitation.org_id;
-		}
-		if (org_id && permission) {
-			const [existing_permission] = this.sql.list('org_user', {
-				limit: 1,
-				where: {
-					and: [
-						{ key: 'org_id', is: '=', value: org_id },
-						{ key: 'user_id', is: '=', value: passkey.user_id },
-					],
-				},
-			});
-			if (existing_permission) {
-				const existing_permissions = decodePermissions(
-					this.options.permissions,
-					existing_permission.permission,
-				);
-				const new_permissions = decodePermissions(this.options.permissions, permission);
-				const all_permissions = encodePermissions(
-					this.options.permissions,
-					Array.from(new Set([...existing_permissions, ...new_permissions])),
-				);
-				this.sql.update('org_user', existing_permission.id, {
-					permission: all_permissions,
-				});
-			} else {
-				this.sql.insert('org_user', null, {
-					org_id,
-					user_id: passkey.user_id,
-					permission,
-				});
-			}
-		}
+		// A passkey proves the account, not an address: an email-bound invitation only
+		// matches an address the account has already verified
+		const { org_id, invitation_redeemed } = this.tryRedeemInvitation(
+			data.invitation_id,
+			passkey.user_id,
+		);
 
 		const user_session_id = generateID();
 		const { jwt, decoded_jwt } = await this.createSessionToken({
@@ -1841,6 +1760,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			user_auth_id: passkey.user_auth_id,
 			user_session_id,
 			org_id,
+			invitation_redeemed,
 			type: 'signin',
 		} satisfies AuthOperationResult;
 	}
@@ -1959,7 +1879,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				status: 401,
 			});
 		}
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'add_email_signin'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'add_email_signin', {
 			max_tokens: 5,
 			refill_every_seconds: 60,
 		});
@@ -2019,7 +1939,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		meta: UserSessionMeta,
 	) {
 		const code = (raw_code || '').trim().toLowerCase();
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'email_code_verify'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'email_code_verify', {
 			max_tokens: 5,
 			refill_every_seconds: 10,
 		});
@@ -2317,8 +2237,30 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		return this.convertOauthTokenFromDB(new_token);
 	}
 
-	/** Removes an oauth account/token from all user's accounts */
-	disconnectOauthAccount(oauth_token: OauthToken) {
+	/**
+	 * Removes an oauth account/token from all user's accounts.
+	 * Pass `owner_user_id` whenever the token came from a request: a token the user wasn't
+	 * granted directly (an `oauth_token_permission` row with their `user_id`) answers 404,
+	 * exactly like one that doesn't exist.
+	 */
+	disconnectOauthAccount(oauth_token: OauthToken, owner_user_id?: string) {
+		if (owner_user_id !== undefined) {
+			const [owned] = owner_user_id
+				? this.sql.list('oauth_token_permission', {
+						limit: 1,
+						select: ['id'],
+						where: {
+							and: [
+								{ key: 'oauth_token_id', is: '=', value: oauth_token.id },
+								{ key: 'user_id', is: '=', value: owner_user_id },
+							],
+						},
+					})
+				: [];
+			if (!owned) {
+				throw new DelightError({ message: 'Oauth Token not found', status: 404 });
+			}
+		}
 		const [user_auth] = this.sql.list('user_auth', {
 			select: ['id'],
 			limit: 1,
@@ -2525,6 +2467,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	 * Use '0' or an empty array to remove the user from the organization
 	 * If a number is provided, it is treated as an encoded permission integer
 	 * If an array of permission strings is provided, it is encoded before being used
+	 * The user must already be a member: anyone else answers 404 (people join through invitations)
 	 */
 	updateUserPermission(
 		user_id: string,
@@ -2535,6 +2478,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			typeof encodedOrDecodedPermission === 'number'
 				? encodedOrDecodedPermission
 				: encodePermissions(this.options.permissions, encodedOrDecodedPermission);
+		if (!Number.isInteger(permission) || permission < 0) {
+			throw new DelightError({
+				message: 'Permission must be a non-negative integer',
+				status: 400,
+			});
+		}
 		const decoded = decodePermissions(this.options.permissions, permission);
 		if (decoded.includes('superadmin:read') || decoded.includes('superadmin:write')) {
 			throw new DelightError({
@@ -2556,15 +2505,13 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			current_org_user?.permission || 0,
 		);
 
-		// Check if the user doesn't belong to the org yet
+		// Only an existing membership changes here. People join an org through an
+		// invitation (or by creating it), never by having a permission set on them
 		if (!current_org_user) {
-			if (!permission) return;
-			this.sql.insert('org_user', null, {
-				org_id,
-				user_id,
-				permission,
+			throw new DelightError({
+				message: 'User is not a member of this organization',
+				status: 404,
 			});
-			return;
 		}
 		if (permission === current_org_user.permission) return;
 
@@ -2609,6 +2556,74 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		this.sql.delete('org_user', current_org_user.id);
 	}
 
+	/**
+	 * Adds a user to an organization with the given permission, for trusted server code
+	 * (seed scripts, SSO auto-join). No auth route calls this: people join through an
+	 * invitation. Takes an encoded permission integer or an array of permission strings.
+	 * @throws 400 for an empty or invalid permission, 404 for a missing or deleted user or
+	 * org, 409 when the user is already a member
+	 */
+	addOrgUser(
+		org_id: string,
+		user_id: string,
+		encodedOrDecodedPermission: number | string[],
+	) {
+		const permission =
+			typeof encodedOrDecodedPermission === 'number'
+				? encodedOrDecodedPermission
+				: encodePermissions(this.options.permissions, encodedOrDecodedPermission);
+		if (!Number.isInteger(permission) || permission <= 0) {
+			throw new DelightError({
+				message: 'Permission must be a positive integer',
+				status: 400,
+			});
+		}
+		const decoded = decodePermissions(this.options.permissions, permission);
+		if (decoded.includes('superadmin:read') || decoded.includes('superadmin:write')) {
+			throw new DelightError({
+				message: `You cannot assign superadmin permissions to a user`,
+				status: 400,
+			});
+		}
+		const [org] = this.sql.list('org', {
+			limit: 1,
+			select: ['id', 'deleted_at'],
+			where: { key: 'id', is: '=', value: org_id },
+		});
+		if (!org || org.deleted_at) {
+			throw new DelightError({ message: 'Organization not found', status: 404 });
+		}
+		const [user] = this.sql.list('user', {
+			limit: 1,
+			select: ['id', 'deleted_at'],
+			where: { key: 'id', is: '=', value: user_id },
+		});
+		if (!user || user.deleted_at) {
+			throw new DelightError({ message: 'User not found', status: 404 });
+		}
+		const [current_org_user] = this.sql.list('org_user', {
+			limit: 1,
+			where: {
+				and: [
+					{ key: 'user_id', is: '=', value: user_id },
+					{ key: 'org_id', is: '=', value: org_id },
+				],
+			},
+		});
+		if (current_org_user?.permission) {
+			throw new DelightError({
+				message: 'User is already a member of this organization',
+				status: 409,
+			});
+		}
+		// A lingering permission-0 row is not a membership; reuse it rather than add a second
+		if (current_org_user) {
+			this.sql.update('org_user', current_org_user.id, { permission });
+			return;
+		}
+		this.sql.insert('org_user', null, { org_id, user_id, permission });
+	}
+
 	/** Deletes the user data with the given ID */
 	deleteUser(id: string) {
 		this.sql
@@ -2624,8 +2639,15 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 
 	/** Marks the user as deleted so no further actions can be taken on the account while their data is deleted */
 	markUserDeleted(user_id: string, undeleted = false) {
-		this.sql.update('user', user_id, {
-			deleted_at: undeleted ? (null as unknown as undefined) : Date.now(),
+		this.sql.transaction(() => {
+			this.sql.update('user', user_id, {
+				deleted_at: undeleted ? (null as unknown as undefined) : Date.now(),
+			});
+			// A deleted account keeps nothing signed in, and no pending link or code
+			// can be redeemed against it while its data is removed
+			if (!undeleted) {
+				this.sql.run((sql) => sql`DELETE FROM user_session WHERE user_id = ${user_id}`);
+			}
 		});
 	}
 
@@ -2661,7 +2683,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		}
 
 		// Limit the number of requests that can be made to this endpoint
-		const is_allowed = this.rateLimit([ip_address || '', 'email_availability_check'], {
+		const is_allowed = this.rateLimit(ip_address, 'email_availability_check', {
 			max_tokens: 10,
 			refill_every_seconds: 10,
 		});
@@ -2772,7 +2794,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		}
 
 		// Limit how often sign-in emails can be requested from one address
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'create_email_signin'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'create_email_signin', {
 			max_tokens: 5,
 			refill_every_seconds: 30,
 		});
@@ -2889,7 +2911,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		const code = (raw_code || '').trim().toLowerCase();
 
 		// Limit the number of guesses that can be made from one address
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'email_code_verify'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'email_code_verify', {
 			max_tokens: 5,
 			refill_every_seconds: 10,
 		});
@@ -3080,7 +3102,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		ip_address?: string;
 	}) {
 		// Limit the number of requests that can be made to this endpoint
-		const is_allowed = this.rateLimit([ip_address || '', 'check_email_and_password'], {
+		const is_allowed = this.rateLimit(ip_address, 'check_email_and_password', {
 			max_tokens: 5,
 			refill_every_seconds: 10,
 		});
@@ -3114,10 +3136,14 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		await this.verifyPasswordHash(password, user_auth.password_hash);
 	}
 
-	/** Creates a password reset JWT that can be sent to the user so they can visit the link and reset their password */
+	/**
+	 * Creates a password reset JWT that can be sent to the user so they can visit the link and reset their password.
+	 * An address with no email sign-in answers null rather than throwing, so the reset
+	 * form answers the same either way and can't be used to find out who has an account.
+	 */
 	async createPasswordResetToken(email: string, meta: UserSessionMeta) {
 		// Limit the number of requests that can be made to this endpoint
-		const is_allowed = this.rateLimit([meta.ip_address || '', 'create_password_reset'], {
+		const is_allowed = this.rateLimit(meta.ip_address, 'create_password_reset', {
 			max_tokens: 2,
 			refill_every_seconds: 60,
 		});
@@ -3133,12 +3159,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		// Any email sign-in, with a password or not: a reset is also how an address
 		// that signs in by code (or was added later) gets its first password
 		const user_auth = this.findEmailSignIn(formatted_email);
-		if (!user_auth) {
-			throw new DelightError({
-				message: `Account with provided email doesn't exist or is using an oauth vendor to sign in`,
-				status: 400,
-			});
-		}
+		if (!user_auth) return null;
 		const user_id = user_auth.user_id;
 		const user_auth_id = user_auth.id;
 		let jwt: Awaited<ReturnType<typeof generateJwt>>;
@@ -3270,17 +3291,29 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			this.sql
 				.setError(`Reset password link has already been used`)
 				.get('user_session', user_session_id);
-			const user_sessions = this.sql.list('user_session', {
-				where: { key: 'user_auth_id', is: '=', value: user_auth_id },
-			});
-			// Revoke all the user's sessions
+			// The reset link proves the address. If nothing on the account was proven
+			// before, whatever was set up on it so far could have been set by anyone who
+			// typed this address first, so it goes (see wipeUnprovenSignIns)
+			const proving = this.sql.get('user_auth', user_auth_id);
+			if (!proving.verified_at && !this.hasVerifiedSignIn(user_id)) {
+				this.wipeUnprovenSignIns(user_id, user_auth_id);
+			}
+			// Sign out every device, and drop this method's pending links and codes
+			const user_sessions = this.sql
+				.list('user_session', {
+					select: ['id', 'type', 'user_auth_id'],
+					where: { key: 'user_id', is: '=', value: user_id },
+				})
+				.filter(
+					(session) => session.type === 'auth' || session.user_auth_id === user_auth_id,
+				);
 			user_sessions.forEach((session) => {
 				this.sql.delete('user_session', session.id);
 			});
 			// Update the user's password hash
 			this.sql.update('user_auth', user_auth_id, {
 				password_hash: hash,
-				verified_at: user_auth.verified_at || Date.now(),
+				verified_at: proving.verified_at || Date.now(),
 			});
 			// Create a new session for the user
 			this.sql.insert('user_session', new_session_id, {
@@ -3398,9 +3431,30 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		});
 	}
 
-	/** Revokes the session(s) with the given id(s) */
-	revokeSession(session_ids: string | string[]) {
+	/**
+	 * Revokes the session(s) with the given id(s).
+	 * Pass `owner_user_id` whenever the id came from a request: a session that belongs to
+	 * someone else (or doesn't exist) then answers 404 and nothing is revoked.
+	 */
+	revokeSession(session_ids: string | string[], owner_user_id?: string) {
 		const ids = Array.isArray(session_ids) ? session_ids : [session_ids];
+		if (owner_user_id !== undefined) {
+			for (const session_id of ids) {
+				const [owned] = this.sql.list('user_session', {
+					limit: 1,
+					select: ['id'],
+					where: {
+						and: [
+							{ key: 'id', is: '=', value: session_id },
+							{ key: 'user_id', is: '=', value: owner_user_id },
+						],
+					},
+				});
+				if (!owned) {
+					throw new DelightError({ message: 'User Session not found', status: 404 });
+				}
+			}
+		}
 		// A session that's already gone is already revoked. Its row disappears when it's
 		// revoked from another device or by a password change while the browser's jwt is
 		// still valid, so signing out with that jwt must not fail on the missing row.
@@ -3625,16 +3679,10 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		// Check if the user exists
 		const user = this.sql.setError(`User not found`).get('user', user_id);
 
-		// Check if the invitation exists and has not expired
+		// Check if the invitation exists
 		const invitation = this.sql
 			.setError(`Invitation not found`)
 			.get('org_invitation', id);
-		if ((invitation.expires_at || Infinity) < Date.now()) {
-			throw new DelightError({
-				message: 'Invitation has been deleted or is expired',
-				status: 400,
-			});
-		}
 
 		// Check if the user already belongs to the org
 		const [org_user] = this.sql.list('org_user', {
@@ -3646,12 +3694,59 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				],
 			},
 		});
-		if (org_user) {
+		if (org_user?.permission) {
 			throw new DelightError({
 				message: 'User already belongs to the organization',
 				status: 400,
 			});
 		}
+
+		this.redeemInvitation(id, user.id);
+	}
+
+	/**
+	 * The one place an invitation is checked and redeemed, for `acceptInvitation` and
+	 * every sign-in or sign-up that carries an `invitation_id`. The invitation must exist,
+	 * not be expired, have redemptions left, and point at a live org. An email-bound
+	 * invitation only matches one of the user's verified addresses, or `proven_email`
+	 * (an address the current request itself proved, like a redeemed sign-in link).
+	 * A user who is already a member is left as they are: no redemption is used and
+	 * their permission is never changed. Otherwise they join with the invitation's
+	 * permission and the redemption is logged.
+	 * @throws when the invitation can't be redeemed by this user
+	 * @returns the id of the org the user now belongs to
+	 */
+	private redeemInvitation(
+		invitation_id: string,
+		user_id: string,
+		options?: { proven_email?: string },
+	): string {
+		const invitation = this.sql
+			.setError(`Invitation not found`, 404)
+			.get('org_invitation', invitation_id);
+		const expired = () =>
+			new DelightError({
+				message: 'Invitation has been deleted or is expired',
+				status: 400,
+			});
+		if ((invitation.expires_at || Infinity) < Date.now()) throw expired();
+		const [org] = this.sql.list('org', {
+			limit: 1,
+			select: ['id', 'deleted_at'],
+			where: { key: 'id', is: '=', value: invitation.org_id },
+		});
+		if (!org || org.deleted_at) throw expired();
+
+		const [org_user] = this.sql.list('org_user', {
+			limit: 1,
+			where: {
+				and: [
+					{ key: 'user_id', is: '=', value: user_id },
+					{ key: 'org_id', is: '=', value: invitation.org_id },
+				],
+			},
+		});
+		if (org_user?.permission) return invitation.org_id;
 
 		// Check if the invitation has reached its maximum number of redemptions
 		const max_redemptions = invitation.max_redemptions || -1;
@@ -3659,7 +3754,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		if (max_redemptions > 0) {
 			const redemptions = this.sql.list('org_invitation_log', {
 				limit: 1000,
-				where: { key: 'invitation_id', is: '=', value: id },
+				where: { key: 'invitation_id', is: '=', value: invitation_id },
 			});
 			no_redemptions_left = redemptions.length >= max_redemptions;
 		}
@@ -3670,39 +3765,81 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			});
 		}
 
-		// Check if the user has a valid auth method
-		const user_auths = this.sql.list('user_auth', {
-			where: { key: 'user_id', is: '=', value: user.id },
-		});
-		const user_auth = user_auths.find((auth) => {
-			return !invitation.email || auth.email === invitation.email;
-		});
-		if (!user_auth) {
+		// Only addresses the user has proven count: anyone can type an address into a
+		// sign-up form, so an unverified one says nothing about who was invited
+		const verified_emails = this.sql
+			.list('user_auth', {
+				limit: 100,
+				select: ['email'],
+				where: {
+					and: [
+						{ key: 'user_id', is: '=', value: user_id },
+						{ key: 'verified_at', is: '!=', value: null },
+					],
+				},
+			})
+			.map((auth) => auth.email.trim().toLowerCase());
+		const proven_email = options?.proven_email?.trim().toLowerCase();
+		if (proven_email) verified_emails.push(proven_email);
+		const invited_email = invitation.email?.trim().toLowerCase();
+		if (invited_email && !verified_emails.includes(invited_email)) {
 			throw new DelightError({
 				message:
 					'The email used to sign in does not match the email that was invited to join this organization. Please sign in/up with the email that was invited to join this organization',
 				status: 400,
 			});
 		}
-
-		// Accept the invitation
-		this.sql.transaction(() => {
-			this.sql.insert('org_user', null, {
-				org_id: invitation.org_id,
-				user_id: user.id,
-				permission: invitation.permission,
+		if (!invitation.permission) {
+			throw new DelightError({
+				message: 'Invitation does not grant any permissions',
+				status: 400,
 			});
+		}
+
+		this.sql.transaction(() => {
+			if (org_user) {
+				this.sql.update('org_user', org_user.id, { permission: invitation.permission });
+			} else {
+				this.sql.insert('org_user', null, {
+					org_id: invitation.org_id,
+					user_id,
+					permission: invitation.permission,
+				});
+			}
 			this.sql.insert('org_invitation_log', undefined, {
-				invitation_id: id,
-				invitee_id: user.id,
+				invitation_id,
+				invitee_id: user_id,
 				inviter_id: invitation.user_id,
 				permission: invitation.permission,
 				created_at: invitation.updated_at,
 				updated_at: Date.now(),
 				org_id: invitation.org_id,
-				email: user_auth.email,
+				email: invited_email || verified_emails[0] || this.getPrimaryEmail(user_id) || '',
 			});
 		});
+		return invitation.org_id;
+	}
+
+	/**
+	 * `redeemInvitation` for sign-in and sign-up: an invitation that can't be redeemed
+	 * (expired, used up, for another address) never fails the sign-in itself. The user
+	 * is signed in without joining, and can still accept a valid invitation later.
+	 * @returns the id of the org the user now belongs to, if any, and whether the
+	 * invitation put them there (`invitation_redeemed` is left out when no invitation
+	 * was given, so a response only carries it when the request did)
+	 */
+	private tryRedeemInvitation(
+		invitation_id: string | undefined,
+		user_id: string,
+		options?: { proven_email?: string },
+	): { org_id?: string; invitation_redeemed?: boolean } {
+		if (!invitation_id) return {};
+		try {
+			const org_id = this.redeemInvitation(invitation_id, user_id, options);
+			return { org_id, invitation_redeemed: true };
+		} catch {
+			return { invitation_redeemed: false };
+		}
 	}
 
 	/**
@@ -3832,8 +3969,8 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	 * Creates a new application secret and returns the secret.
 	 * After this point, the secret will no longer be retrievable, so it's on application developers to store it securely.
 	 */
-	async createOauthApplicationSecret(application_id: string) {
-		// Ensure the application exists
+	async createOauthApplicationSecret(application_id: string, user_id: string) {
+		this.requireOauthApplicationUser(application_id, user_id);
 		const existing_application = this.sql
 			.setError(`OAuth application not found`)
 			.get('oauth_application', application_id);
@@ -3876,8 +4013,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	 * Deletes an application secret for the application with the given id and the first 10 characters of the hashed version of the oauth secret
 	 * We only need the first 10 characters of the hash to identify the secret, so the client doesn't need to store the full hash.
 	 */
-	deleteOauthApplicationSecret(application_id: string, secret_id: string) {
-		// Ensure the application exists
+	deleteOauthApplicationSecret(
+		application_id: string,
+		secret_id: string,
+		user_id: string,
+	) {
+		this.requireOauthApplicationUser(application_id, user_id);
 		const existing_application = this.sql
 			.setError(`OAuth application not found`)
 			.get('oauth_application', application_id);
@@ -3947,10 +4088,10 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		});
 	}
 
-	/** Updates an OAuth application with the given information */
+	/** Updates an OAuth application with the given information. Only one of its admins (`user_id`) may */
 	updateOauthApplication(
 		id: string,
-		updates?: {
+		updates: {
 			/** The publicily visible name of the application. Must be unique */
 			name?: string;
 			/** The URL to the logo to display on the oauth application consent page */
@@ -3968,7 +4109,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			/** The default redirect url when not specified in the query params */
 			default_redirect_url?: string;
 		},
+		user_id: string,
 	): OauthApplication {
+		this.requireOauthApplicationUser(id, user_id);
 		if (!updates) {
 			throw new DelightError({ message: 'No updates provided', status: 400 });
 		}
@@ -4067,8 +4210,13 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		} satisfies OauthApplication;
 	}
 
-	/** Gets the oauth application with the given id */
-	getOauthApplication(id: string): OauthApplication {
+	/**
+	 * Gets the oauth application with the given id.
+	 * Pass `user_id` whenever the id came from a request to manage the application: anyone
+	 * who isn't one of its admins then gets a 404, exactly like for an id that doesn't exist.
+	 */
+	getOauthApplication(id: string, user_id?: string): OauthApplication {
+		if (user_id !== undefined) this.requireOauthApplicationUser(id, user_id);
 		const oauth_application = this.sql.get('oauth_application', id);
 		const json = JSON.parse(oauth_application.json || '{}') as Record<string, any>;
 		delete oauth_application.json;
@@ -4086,9 +4234,33 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		};
 	}
 
-	/** Deletes the oauth application with the given id and revokes all oauth application tokens */
-	deleteOauthApplication(id: string) {
+	/** Deletes the oauth application with the given id and revokes all oauth application tokens. Only one of its admins (`user_id`) may */
+	deleteOauthApplication(id: string, user_id: string) {
+		this.requireOauthApplicationUser(id, user_id);
 		this.sql.delete('oauth_application', id);
+	}
+
+	/**
+	 * Throws a 404 unless the user is one of the application's admins (has an
+	 * `oauth_application_user` row). Someone else's application answers exactly like one
+	 * that doesn't exist, so ids can't be probed.
+	 */
+	private requireOauthApplicationUser(application_id: string, user_id: string) {
+		const [admin] = user_id
+			? this.sql.list('oauth_application_user', {
+					limit: 1,
+					select: ['id'],
+					where: {
+						and: [
+							{ key: 'oauth_application_id', is: '=', value: application_id },
+							{ key: 'user_id', is: '=', value: user_id },
+						],
+					},
+				})
+			: [];
+		if (!admin) {
+			throw new DelightError({ message: 'OAuth application not found', status: 404 });
+		}
 	}
 
 	/**
@@ -4537,17 +4709,21 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		}
 	>();
 
+	/** When the rate limit buckets were last swept for stale entries */
+	private last_rate_limit_sweep = 0;
+
 	/**
-	 * Rate limits the given key by the given options
-	 * Returns true if the request with the given key & options is allowed to proceed
-	 * Returns false if the requst is rate limited
+	 * Rate limits an action per client address.
+	 * Returns true if the request is allowed to proceed, false if it is rate limited.
 	 */
 	private rateLimit(
-		keyOrKeys: string | string[],
+		ip_address: string | undefined,
+		action: string,
 		options?: { max_tokens?: number; refill_every_seconds?: number },
 	) {
+		const ip_key = rateLimitIpKey(ip_address);
 		// Join with a separator so ['a','bc'] and ['ab','c'] can't collide on the same bucket
-		const key = Array.isArray(keyOrKeys) ? keyOrKeys.join(':') : keyOrKeys;
+		const key = `${ip_key}:${action}`;
 		let bucket = this.rateLimitedKeys.get(key) ?? null;
 		const now = Date.now();
 		const max_tokens = options?.max_tokens ?? 10;
@@ -4573,13 +4749,15 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		if (allowed) bucket.count -= 1;
 		this.rateLimitedKeys.set(key, bucket);
 
-		// Remove all really old buckets from memory
-		// This shouldn't be necessary, but it helps keep memory usage down
-		// We don't control when the DurableObject will be evicted from memory
-		// so we need to clean up the old buckets in case the Durable Object is alive for a really long time
-		for (const [key, bucket] of this.rateLimitedKeys.entries()) {
-			if (bucket.last_refill < now - 1000 * 60 * 10) {
-				this.rateLimitedKeys.delete(key);
+		// Drop buckets untouched for 10 minutes so a long-lived Durable Object doesn't
+		// grow without bound. Sweeping on every call would make each request scan every
+		// bucket, so it runs at most once a minute
+		if (now - this.last_rate_limit_sweep >= 1000 * 60) {
+			this.last_rate_limit_sweep = now;
+			for (const [key, bucket] of this.rateLimitedKeys.entries()) {
+				if (bucket.last_refill < now - 1000 * 60 * 10) {
+					this.rateLimitedKeys.delete(key);
+				}
 			}
 		}
 		return allowed;

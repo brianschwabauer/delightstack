@@ -327,11 +327,14 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			org_id?: string;
+			/** Sent only with an `invitation_id`; see `signUp.email` */
+			invitation_redeemed?: boolean;
 		}> => {
 			const result = await this.post<{
 				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 				org_id?: string;
+				invitation_redeemed?: boolean;
 			}>('/signin/email/code', data);
 			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
@@ -359,6 +362,8 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			org_id?: string;
+			/** Sent only with an `invitation_id`; see `signUp.email` */
+			invitation_redeemed?: boolean;
 		}> => {
 			const optionsJSON = await this.post<PublicKeyCredentialRequestOptionsJSON>(
 				'/signin/passkey/options',
@@ -372,6 +377,7 @@ export class AuthClient<P extends string = string, E extends string = string> {
 				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 				org_id?: string;
+				invitation_redeemed?: boolean;
 			}>('/signin/passkey', { response, invitation_id: options?.invitation_id });
 			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
@@ -421,10 +427,20 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			password?: string;
 			org_name?: string;
 			invitation_id?: string;
-		}): Promise<{ jwt: string; decoded_jwt: SessionToken<'auth'> }> => {
+		}): Promise<{
+			jwt: string;
+			decoded_jwt: SessionToken<'auth'>;
+			/**
+			 * Sent only with an `invitation_id`. `false` means the invitation was skipped
+			 * (expired, used up, or bound to an address not yet verified): once the address
+			 * is verified, call `POST /invitation/:id/accept` to join.
+			 */
+			invitation_redeemed?: boolean;
+		}> => {
 			const result = await this.post<{
 				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
+				invitation_redeemed?: boolean;
 			}>('/signup/email', data);
 			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;

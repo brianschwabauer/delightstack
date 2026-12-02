@@ -73,6 +73,16 @@ export interface AuthConfig<
 	 */
 	allow_query_token?: boolean;
 
+	/**
+	 * More org state keys that `PATCH /org/:id/state` refuses to write (403,
+	 * `org_state_key_protected`). `customer_id` and every key starting with `billing_`
+	 * are always protected. Server code can still set any key with `locals.setOrgState`.
+	 * List keys the server writes and later trusts, since the signed cookie makes
+	 * whatever a client wrote there look server-issued.
+	 * @default []
+	 */
+	org_state_protected_keys?: string[];
+
 	/** Cookie configuration */
 	cookies?: {
 		/** Session cookie name @default 'auth-session' */

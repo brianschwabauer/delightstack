@@ -28,6 +28,7 @@ function makeLocals(overrides: Partial<AuthLocals> = {}): AuthLocals {
 		user: null,
 		org_id: null,
 		org: null,
+		is_org_admin: false,
 		preferences: {},
 		org_state: {},
 		setPreferences: vi.fn(),

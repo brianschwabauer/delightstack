@@ -200,7 +200,7 @@ export type EmailCodeSignIn = z.infer<typeof EmailCodeSignIn>;
 /** The data needed on signup */
 export const EmailSignUp = z.object({
 	/** The name of the person signing up */
-	name: z.string(),
+	name: z.string().max(100),
 	/** The email of the account */
 	email: z.email().toLowerCase(),
 	/** The url to the user's profile image */
@@ -234,7 +234,10 @@ export const UpdateUser = User.pick({
 	name: true,
 })
 	.partial()
-	.extend({ image: z.string().nullable().optional() });
+	.extend({
+		name: z.string().max(100).optional(),
+		image: z.string().nullable().optional(),
+	});
 export type UpdateUser = z.infer<typeof UpdateUser>;
 
 /** Additional metadata information attached to every request from a user */

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { RequestEvent } from '@sveltejs/kit';
 import { createAuthHandle, type AuthServer } from './auth.handler.js';
 import { generateJwt } from './jwt.server.js';
@@ -160,4 +160,154 @@ describe('createAuthHandle meta.ip_address', () => {
 		expect(await ipFor(() => null)).toBeUndefined();
 		expect(await ipFor(() => '')).toBeUndefined();
 	});
+});
+
+describe('createAuthHandle locals.is_org_admin', () => {
+	const secret = 'a'.repeat(64);
+	// org:read = 1, org:admin = 2
+	const handle = createAuthHandle({
+		config: {
+			secret,
+			issuer: 'test',
+			permissions: ['org:read', 'org:admin'] as const,
+			oauth_scopes: ['profile'] as const,
+		},
+		getAuthServer: () => ({}) as unknown as AuthServer,
+	});
+
+	// No admin permission among the app's permissions
+	const handle_without_admin = createAuthHandle({
+		config: {
+			secret,
+			issuer: 'test',
+			permissions: ['org:read', 'org:write'] as const,
+			oauth_scopes: ['profile'] as const,
+		},
+		getAuthServer: () => ({}) as unknown as AuthServer,
+	});
+
+	async function isOrgAdmin(
+		org: Record<string, { p: number; n: string }> | null,
+		url: string,
+		use_handle = handle,
+	) {
+		const event = makeEvent(url);
+		if (org) {
+			const { jwt } = await generateJwt<'auth'>(secret, {
+				typ: 'auth',
+				iss: 'test',
+				sub: 'auth_1',
+				uid: 'user_1',
+				jti: 'session_1',
+				name: 'Ada',
+				email: 'ada@example.test',
+				verified: true,
+				org,
+			});
+			(event.cookies as { get: (name: string) => string | undefined }).get = (name) =>
+				name === 'auth-session' ? jwt : undefined;
+		}
+		await use_handle({
+			event,
+			resolve: () => new Response('ok'),
+		} as unknown as HandleInput);
+		return (event.locals as unknown as { is_org_admin: boolean | undefined })
+			.is_org_admin;
+	}
+
+	it('is true for an admin of the current org', async () => {
+		expect(
+			await isOrgAdmin(
+				{ org_1: { p: 0b11, n: 'One' } },
+				'https://app.example.test/?org=org_1',
+			),
+		).toBe(true);
+	});
+
+	it('is false for a plain member', async () => {
+		expect(
+			await isOrgAdmin(
+				{ org_1: { p: 0b01, n: 'One' } },
+				'https://app.example.test/?org=org_1',
+			),
+		).toBe(false);
+	});
+
+	it('follows the current org, not any org', async () => {
+		expect(
+			await isOrgAdmin(
+				{ org_1: { p: 0b11, n: 'One' }, org_2: { p: 0b01, n: 'Two' } },
+				'https://app.example.test/?org=org_2',
+			),
+		).toBe(false);
+	});
+
+	it('is false with no org and with no session', async () => {
+		expect(
+			await isOrgAdmin(
+				{ org_1: { p: 0b11, n: 'One' }, org_2: { p: 0b11, n: 'Two' } },
+				'https://app.example.test/',
+			),
+		).toBe(false);
+		expect(await isOrgAdmin(null, 'https://app.example.test/?org=org_1')).toBe(false);
+	});
+
+	it('is undefined when the app has no admin permission', async () => {
+		expect(
+			await isOrgAdmin(
+				{ org_1: { p: 0b11, n: 'One' } },
+				'https://app.example.test/?org=org_1',
+				handle_without_admin,
+			),
+		).toBeUndefined();
+	});
+});
+
+describe('createAuthHandle refreshes only session tokens', () => {
+	const secret = 'a'.repeat(64);
+
+	async function refreshCalls(typ: string) {
+		const iat = Math.floor(Date.now() / 1000) - 60 * 60 * 3;
+		const { jwt } = await generateJwt(secret, {
+			typ,
+			iss: 'test',
+			sub: 'auth_1',
+			uid: 'user_1',
+			jti: 'session_1',
+			name: 'Ada',
+			email: 'ada@example.test',
+			verified: true,
+			org: {},
+			iat,
+			exp: iat + 60,
+		} as Parameters<typeof generateJwt>[1]);
+		const refreshSession = vi.fn(async () => {
+			throw new Error('not reached in this test');
+		});
+		const handle = createAuthHandle({
+			config: {
+				secret,
+				issuer: 'test',
+				permissions: ['read'] as const,
+				oauth_scopes: ['profile'] as const,
+			},
+			getAuthServer: () => ({ refreshSession }) as unknown as AuthServer,
+		});
+		const event = makeEvent('https://app.example.test/page', {
+			headers: { authorization: `Bearer ${jwt}` },
+		});
+		await handle({ event, resolve: () => new Response('ok') } as unknown as HandleInput);
+		return refreshSession.mock.calls.length;
+	}
+
+	it('tries to refresh an expired auth token', async () => {
+		expect(await refreshCalls('auth')).toBe(1);
+	});
+
+	it.each(['email_signin', 'password_reset', 'email_verification'])(
+		'never refreshes an expired %s token',
+		async (typ) => {
+			expect(await refreshCalls(typ)).toBe(0);
+		},
+	);
 });
