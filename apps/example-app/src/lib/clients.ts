@@ -54,6 +54,9 @@ export async function createClients(options: {
 	const db = new DatabaseClient({
 		tables,
 		db_name: `delightstack:${auth.org_id}`,
+		// Names the org on every request, so a tab on another org (same
+		// cookies) does not pull this tab's requests into its org.
+		headers: auth.org_id ? { 'Org-ID': auth.org_id } : undefined,
 		fetch,
 		hooks: ws.databaseHooks(),
 		entities,

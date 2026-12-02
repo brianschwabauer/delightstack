@@ -26,7 +26,9 @@
 	// Connect WebSocket when dashboard mounts (db is initialized in +layout.ts).
 	$effect(() => {
 		if (auth.org_id) {
-			ws.connect(auth.org_id);
+			// A WebSocket cannot send headers: name the org in the query, which
+			// the default auth resolver reads as `?org=`.
+			ws.connect(auth.org_id, { query: { org: auth.org_id } });
 			return () => ws.disconnect();
 		}
 	});
