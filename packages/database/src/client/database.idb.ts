@@ -62,6 +62,25 @@ export function idbGet<T>(
 		const request = tx.objectStore(store).get(key);
 		request.onsuccess = () => resolve(request.result as T | undefined);
 		request.onerror = () => reject(request.error);
+		tx.onabort = () => reject(tx.error ?? request.error);
+	});
+}
+
+/**
+ * Settle a write transaction: resolve once it COMMITS, reject when it aborts.
+ *
+ * A request's `success` only means the request ran — the transaction can still
+ * abort afterwards (quota, a constraint, a versionchange close), and a caller
+ * that resolved early would believe a write landed that never did. An abort
+ * fires no request error at all once every request has succeeded, so without
+ * `onabort` the promise would never settle.
+ */
+function committed(tx: IDBTransaction): Promise<void> {
+	return new Promise((resolve, reject) => {
+		tx.oncomplete = () => resolve();
+		tx.onerror = () => reject(tx.error);
+		tx.onabort = () =>
+			reject(tx.error ?? new DOMException('Transaction aborted', 'AbortError'));
 	});
 }
 
@@ -72,12 +91,34 @@ export function idbPut(
 	key: string,
 	value: unknown,
 ): Promise<void> {
-	return new Promise((resolve, reject) => {
-		const tx = db.transaction(store, 'readwrite');
-		const request = tx.objectStore(store).put(value, key);
-		request.onsuccess = () => resolve();
-		request.onerror = () => reject(request.error);
-	});
+	const tx = db.transaction(store, 'readwrite');
+	tx.objectStore(store).put(value, key);
+	return committed(tx);
+}
+
+/**
+ * Put only when the key already holds a row, in one transaction so the check
+ * and the write cannot be split by another writer. Resolves whether it wrote.
+ *
+ * The entity cache holds rows this client has read. A change pushed from
+ * elsewhere refreshes such a row, but must not plant rows nobody asked for.
+ */
+export function idbPutIfPresent(
+	db: IDBDatabase,
+	store: IDBStoreName,
+	key: string,
+	value: unknown,
+): Promise<boolean> {
+	const tx = db.transaction(store, 'readwrite');
+	const object_store = tx.objectStore(store);
+	let wrote = false;
+	const request = object_store.getKey(key);
+	request.onsuccess = () => {
+		if (request.result === undefined) return;
+		object_store.put(value, key);
+		wrote = true;
+	};
+	return committed(tx).then(() => wrote);
 }
 
 /** Generic delete from an object store. */
@@ -86,12 +127,9 @@ export function idbDelete(
 	store: IDBStoreName,
 	key: string,
 ): Promise<void> {
-	return new Promise((resolve, reject) => {
-		const tx = db.transaction(store, 'readwrite');
-		const request = tx.objectStore(store).delete(key);
-		request.onsuccess = () => resolve();
-		request.onerror = () => reject(request.error);
-	});
+	const tx = db.transaction(store, 'readwrite');
+	tx.objectStore(store).delete(key);
+	return committed(tx);
 }
 
 /** Delete all entries whose key starts with the given prefix (e.g. `person/`). */
@@ -100,13 +138,9 @@ export function idbDeleteByPrefix(
 	store: IDBStoreName,
 	prefix: string,
 ): Promise<void> {
-	return new Promise((resolve, reject) => {
-		const tx = db.transaction(store, 'readwrite');
-		const range = IDBKeyRange.bound(prefix, prefix + '\uffff');
-		const request = tx.objectStore(store).delete(range);
-		request.onsuccess = () => resolve();
-		request.onerror = () => reject(request.error);
-	});
+	const tx = db.transaction(store, 'readwrite');
+	tx.objectStore(store).delete(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+	return committed(tx);
 }
 
 /** Batch multiple put/delete operations in a single transaction. */
@@ -124,19 +158,16 @@ export function idbBatch(
 	// Collect unique stores needed for this batch
 	const stores = [...new Set(ops.map((op) => op.store))];
 
-	return new Promise((resolve, reject) => {
-		const tx = db.transaction(stores, 'readwrite');
-		for (const op of ops) {
-			const store = tx.objectStore(op.store);
-			if (op.type === 'put') {
-				store.put(op.value, op.key);
-			} else {
-				store.delete(op.key);
-			}
+	const tx = db.transaction(stores, 'readwrite');
+	for (const op of ops) {
+		const store = tx.objectStore(op.store);
+		if (op.type === 'put') {
+			store.put(op.value, op.key);
+		} else {
+			store.delete(op.key);
 		}
-		tx.oncomplete = () => resolve();
-		tx.onerror = () => reject(tx.error);
-	});
+	}
+	return committed(tx);
 }
 
 /**
@@ -145,14 +176,33 @@ export function idbBatch(
  * `deleteDatabase` blocks while other connections are open — callers must
  * close their own connection first, and peer connections are released through
  * the `versionchange` event the deletion fires on them (the worker's
- * `#attachVersionChange` handler closes on it). `onblocked` is therefore not
- * terminal here: the promise keeps waiting for the peers to let go.
+ * `#attachVersionChange` handler closes on it).
+ *
+ * With `blocked_timeout_ms`, a delete that reports `blocked` resolves after
+ * that long anyway: a peer that never lets go (another tab that is not
+ * listening) must not hang the caller. The request itself stays queued, so the
+ * database still goes as soon as the last connection closes. Without it,
+ * `onblocked` is not terminal and the promise waits for the peers.
  */
-export function deleteDatabase(db_name: string, factory?: IDBFactory): Promise<void> {
+export function deleteDatabase(
+	db_name: string,
+	factory?: IDBFactory,
+	blocked_timeout_ms?: number,
+): Promise<void> {
 	return new Promise((resolve, reject) => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const settle = (fn: () => void) => {
+			clearTimeout(timer);
+			fn();
+		};
 		const request = (factory ?? indexedDB).deleteDatabase(db_name);
-		request.onsuccess = () => resolve();
-		request.onerror = () => reject(request.error);
+		request.onsuccess = () => settle(resolve);
+		request.onerror = () => settle(() => reject(request.error));
+		if (blocked_timeout_ms !== undefined) {
+			request.onblocked = () => {
+				timer ??= setTimeout(resolve, blocked_timeout_ms);
+			};
+		}
 	});
 }
 
@@ -161,7 +211,7 @@ export function deleteDatabase(db_name: string, factory?: IDBFactory): Promise<v
  * database another tab still holds open blocks forever (that tab has no reason
  * to release it — it is not the one signing out), and sign-out must not hang.
  */
-const SIBLING_DELETE_TIMEOUT_MS = 2000;
+export const SIBLING_DELETE_TIMEOUT_MS = 2000;
 
 /**
  * Delete the databases named by `select`, except `current` — best effort.

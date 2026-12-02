@@ -11,6 +11,8 @@ export {
 	type HandleStatus,
 	type DatabaseStatus,
 	type ListOptions,
+	type CreateInput,
+	type UpdatePatch,
 } from './database.client.svelte.js';
 
 export { type WorkerSearchResult } from './database.worker.js';

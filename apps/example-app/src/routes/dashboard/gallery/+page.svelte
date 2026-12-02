@@ -53,6 +53,10 @@
 			// Search docs type their primary key as `DocumentID | undefined`
 			// (string | number); the image helpers and Gallery items want strings.
 			const props = toImageProps({ ...image, id: String(image.id ?? '') });
+			// The list document types every field as the union of all field
+			// value types, so narrow the two string fields before using them.
+			const file_name = typeof image.file_name === 'string' ? image.file_name : '';
+			const caption = typeof image.caption === 'string' ? image.caption : '';
 			return {
 				id: image.id == null ? undefined : String(image.id),
 				src: props.srcset || props.src,
@@ -60,8 +64,8 @@
 				alt: props.alt,
 				width: props.width,
 				height: props.height,
-				name: image.file_name?.replace(/\.[^.]+$/, '') || 'Untitled photo',
-				caption: image.caption || undefined,
+				name: file_name.replace(/\.[^.]+$/, '') || 'Untitled photo',
+				caption: caption || undefined,
 				type: 'image' as const,
 				// First row above the fold gets eager loading + high fetch priority.
 				priority: index < 6,

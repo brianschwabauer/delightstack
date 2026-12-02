@@ -408,3 +408,52 @@ describe('Outbox scheduling', () => {
 		expect(h.sent.length).toBe(0);
 	});
 });
+
+describe('Outbox authentication pause', () => {
+	it('holds every row on a 401 until resume(), without counting an attempt', async () => {
+		const h = await createHarness();
+		await h.outbox.enqueue(row({ op_id: 'a', id: 'i1' }));
+		await h.outbox.enqueue(row({ op_id: 'b', id: 'i2' }));
+		h.reply(() => ({ ok: false, retry: false, paused: 'auth', status: 401 }));
+
+		await h.outbox.drain();
+		expect(h.outbox.paused).toBe(true);
+		expect(h.outbox.snapshot()).toMatchObject({
+			pending_count: 2,
+			failed: [],
+			sync_state: 'unauthorized',
+		});
+		expect((await h.outbox.pending())[0].attempts).toBe(0);
+
+		// Neither the idle tick nor a plain drain sends anything while paused.
+		const sent = h.sent.length;
+		await h.outbox.drain();
+		await h.clock.advance(120_000);
+		expect(h.sent.length).toBe(sent);
+
+		h.reply(() => ({ ok: true }));
+		await h.outbox.resume();
+		expect(h.outbox.snapshot()).toMatchObject({ pending_count: 0, sync_state: 'synced' });
+	});
+
+	it('uses retry_after_ms instead of the computed backoff', async () => {
+		const h = await createHarness();
+		await h.outbox.enqueue(row({ op_id: 'a' }));
+		h.reply(() => ({ ok: false, retry: true, retry_after_ms: 90_000 }));
+		await h.outbox.drain();
+
+		const [queued] = await h.outbox.pending();
+		expect(queued.next_attempt_at - h.clock.now).toBe(90_000);
+		expect(h.outbox.snapshot().failed).toEqual([]);
+	});
+
+	it('caps retry_after_ms at 5 minutes', async () => {
+		const h = await createHarness();
+		await h.outbox.enqueue(row({ op_id: 'a' }));
+		h.reply(() => ({ ok: false, retry: true, retry_after_ms: 86_400_000 }));
+		await h.outbox.drain();
+
+		const [queued] = await h.outbox.pending();
+		expect(queued.next_attempt_at - h.clock.now).toBe(300_000);
+	});
+});

@@ -4,12 +4,23 @@ import { createSubscriber, SvelteMap } from 'svelte/reactivity';
 import { untrack } from 'svelte';
 import { deepEqual } from 'fast-equals';
 import type { Database } from '../schema/schema.js';
+import type { CreateInput } from '../schema/table.js';
 import type { DatabaseClientHooks } from '../contract.js';
-import type { DatabaseWorker, WorkerSearchResult } from './database.worker.js';
+import type {
+	DatabaseWorker,
+	EntityChangeBatch,
+	WorkerSearchResult,
+} from './database.worker.js';
 import { encodeSearchQuery } from '../search-query.js';
 import type { SearchQueryInput, ValidSearchQuery } from '../search-query.js';
 import { DelightError } from '@delightstack/utilities';
-import { getWorker, resetWorker, isWorkerShared } from './database.worker.init.js';
+import {
+	acquireWorker,
+	getWorker,
+	releaseWorker,
+	isWorkerShared,
+	workerHolders,
+} from './database.worker.init.js';
 import { deleteSiblingDatabases } from './database.idb.js';
 import type { FailedOperation, OutboxSnapshot, SyncState } from './database.outbox.js';
 
@@ -120,10 +131,41 @@ export interface DatabaseClientConfig<T extends TableMap = TableMap> {
 	onMutationFailed?: (operation: FailedOperation) => void;
 }
 
-type EntityInput<T extends Database.Table> = Omit<
-	Database.Entity<T>,
-	'id' | 'created_at' | 'updated_at'
->;
+/** Fields the server owns: never sent on a create, never patchable. */
+type ManagedKey = 'id' | 'created_at' | 'updated_at';
+
+/** Top-level fields of `T` declared `.readonly()` (the primary key among them). */
+type ReadonlyKeys<T extends Database.Table> = {
+	[K in keyof T['_']]: T['_'][K] extends { _: { readonly: true } } ? K : never;
+}[keyof T['_']];
+
+// Defined with the schema types so `DatabaseServer`'s stub types can share it
+// without depending on this Svelte module.
+export type { CreateInput };
+
+/**
+ * A patch value: plain objects may be partial at any depth (the server
+ * deep-merges them into the stored row); arrays and binary values replace
+ * whole.
+ */
+type DeepPartial<V> = V extends readonly unknown[] | Uint8Array | ArrayBuffer | Date
+	? V
+	: V extends object
+		? { [K in keyof V]?: DeepPartial<V[K]> }
+		: V;
+
+/**
+ * What `db.update()` accepts: any subset of the writable fields, nested
+ * objects included. `id`, `created_at`, `updated_at` and `.readonly()`
+ * fields are typed `never` — the server owns them.
+ */
+export type UpdatePatch<T extends Database.Table> = {
+	[K in Exclude<keyof Database.Entity<T>, ManagedKey | ReadonlyKeys<T>>]?: DeepPartial<
+		Database.Entity<T>[K]
+	>;
+} & {
+	[K in ManagedKey | ReadonlyKeys<T>]?: never;
+};
 
 export interface SearchHit<
 	T extends Database.Table = Database.Table,
@@ -168,10 +210,96 @@ export type HandleStatus = 'loading' | 'refreshing' | 'ready' | 'error';
  * - `'initializing'` — `init()` is in flight.
  * - `'ready'` — the client is usable. Note the background initial sync may
  *   still be running — that's the orthogonal `syncing`/`synced` pair.
+ * - `'error'` — the last `init()` failed; `error` holds why. Call `init()`
+ *   again to retry.
  * - `'signed_out'` — `signOut()` wiped local data; the client is inert until
  *   the next `init()`.
  */
-export type DatabaseStatus = 'idle' | 'initializing' | 'ready' | 'signed_out';
+export type DatabaseStatus = 'idle' | 'initializing' | 'ready' | 'error' | 'signed_out';
+
+/** Whether a value is a plain record (not an array, binary, a date…). */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * The fields of `next` that differ from `base`, as a patch the server's deep
+ * merge applies: nested records recurse, arrays and other values replace, and
+ * a field `next` dropped becomes `null` (a deep merge cannot express "remove"
+ * otherwise). `skip` names top-level fields the server owns.
+ */
+function diffPatch(
+	next: Record<string, unknown>,
+	base: Record<string, unknown>,
+	skip: ReadonlySet<string> = new Set(),
+): Record<string, unknown> {
+	const patch: Record<string, unknown> = {};
+	for (const key of new Set([...Object.keys(next), ...Object.keys(base)])) {
+		if (skip.has(key)) continue;
+		const value = next[key];
+		const previous = base[key];
+		if (value == null && previous == null) continue;
+		if (deepEqual(value, previous)) continue;
+		if (isPlainObject(value) && isPlainObject(previous)) {
+			const nested = diffPatch(value, previous);
+			if (Object.keys(nested).length > 0) patch[key] = nested;
+			continue;
+		}
+		patch[key] = value === undefined ? null : value;
+	}
+	return patch;
+}
+
+/**
+ * Fold a newer server row into a working value that has unsaved edits. A field
+ * the user has not touched (still equal to `previous`, the server row the edit
+ * started from) takes `incoming`'s value; a field the user changed keeps the
+ * edit. Nested records are compared field by field the same way.
+ */
+function mergeServerRow(
+	working: Record<string, unknown>,
+	previous: Record<string, unknown>,
+	incoming: Record<string, unknown>,
+): Record<string, unknown> {
+	const merged: Record<string, unknown> = {};
+	for (const key of new Set([
+		...Object.keys(working),
+		...Object.keys(previous),
+		...Object.keys(incoming),
+	])) {
+		const value = working[key];
+		const before = previous[key];
+		const next = incoming[key];
+		let result: unknown;
+		if (deepEqual(value, before)) result = next;
+		else if (isPlainObject(value) && isPlainObject(before) && isPlainObject(next)) {
+			result = mergeServerRow(value, before, next);
+		} else result = value;
+		if (result !== undefined) merged[key] = result;
+	}
+	return merged;
+}
+
+/**
+ * Deep-merge `patch` into `row` the way the server merges a patch: plain
+ * records key by key, anything else (arrays, binary values, `null`) replaces,
+ * and `undefined` leaves the field alone. Returns a new object.
+ */
+function mergePatch(
+	row: Record<string, unknown>,
+	patch: Record<string, unknown>,
+): Record<string, unknown> {
+	const merged: Record<string, unknown> = { ...row };
+	for (const [key, value] of Object.entries(patch)) {
+		if (value === undefined) continue;
+		const current = merged[key];
+		merged[key] =
+			isPlainObject(current) && isPlainObject(value) ? mergePatch(current, value) : value;
+	}
+	return merged;
+}
 
 /** Parse a failed API response into a DelightError. */
 async function errorFromResponse(
@@ -231,13 +359,28 @@ export class EntityState<
 	 * reactive state — the displayed values must stay exactly as they are.
 	 */
 	#frozen?: () => boolean;
+	/** Resolves the worker at call time (see the `getWorker` option). */
+	#get_worker?: () => Remote<DatabaseWorker> | null;
+	/** The owning client's `init()` (see the `whenReady` option). */
+	#when_ready?: () => Promise<void> | null;
 	#subscriber: () => void;
+	/** The load in flight — a concurrent `load()` joins it. */
+	#load_promise: Promise<Database.Entity<T> | undefined> | null = null;
+	/**
+	 * Bumped by {@link rescope}: a load or save that started before it belongs
+	 * to the previous scope and must not write its result back.
+	 */
+	#generation = 0;
+	/** Set by {@link rescope}: the next read starts a load. */
+	#reload_on_read = false;
 
 	#value = $state({} as Database.Entity<T>);
 	#server_value = $state.raw<Database.Entity<T> | undefined | null>();
 	#saving = $state(false);
 	#loading = $state(false);
 	#loaded = $state(false);
+	/** The last load found no row (a 404) — an answer, not a pending load. */
+	#missing = $state(false);
 	#error = $state.raw<unknown>(null);
 
 	#has_changes = $derived.by(() => {
@@ -249,15 +392,33 @@ export class EntityState<
 	#refresh_proxy = proxy((fresh: Record<string, unknown>) => {
 		// A refresh landing after a sign-out freeze must not repaint anything.
 		if (this.#frozen?.()) return;
+		this.#takeServerRow(fresh);
+	});
+
+	/**
+	 * Adopt a newer server row. Without unsaved edits the working value becomes
+	 * the row. With them, fields the user has not touched take the row's value
+	 * and edited fields stay: otherwise `save()`, which sends the difference
+	 * from `server_value`, would send another client's change back with the
+	 * old value.
+	 */
+	#takeServerRow(fresh: Record<string, unknown>): void {
 		// Read `has_changes` before mutating `#server_value`, otherwise the
 		// derived would compare the stale `#value` against the incoming
 		// server row and incorrectly conclude there are unsaved edits.
 		const had_changes = untrack(() => this.#has_changes);
-		this.#server_value = fresh as Database.Entity<T>;
-		if (!had_changes) {
-			this.#value = fresh as Database.Entity<T>;
+		const previous = untrack(() => this.#server_value) as Record<string, unknown> | null;
+		if (had_changes && previous) {
+			const working = untrack(
+				() => $state.snapshot(this.#value) as Record<string, unknown>,
+			);
+			this.#server_value = fresh as Database.Entity<T>;
+			this.#value = mergeServerRow(working, previous, fresh) as Database.Entity<T>;
+			return;
 		}
-	});
+		this.#server_value = fresh as Database.Entity<T>;
+		this.#value = fresh as Database.Entity<T>;
+	}
 
 	/** The current local state (editable). Always non-null — initialized from initial_data. */
 	get value(): Database.Entity<T> {
@@ -306,12 +467,17 @@ export class EntityState<
 		return this.#error;
 	}
 
-	/** Where the entity is in its lifecycle — see {@link HandleStatus}. */
+	/**
+	 * Where the entity is in its lifecycle — see {@link HandleStatus}. A load
+	 * that found no row settles as `'ready'` with `server_value === null` and
+	 * `loaded` still `false`.
+	 */
 	get status(): HandleStatus {
 		this.#subscriber();
 		if (this.#error) return 'error';
-		if (this.#loading || this.#saving) return this.#loaded ? 'refreshing' : 'loading';
-		return this.#loaded ? 'ready' : 'loading';
+		const settled = this.#loaded || this.#missing;
+		if (this.#loading || this.#saving) return settled ? 'refreshing' : 'loading';
+		return settled ? 'ready' : 'loading';
 	}
 
 	/** Entity ID */
@@ -386,6 +552,18 @@ export class EntityState<
 			 * freeze) drops the result so displayed values never change.
 			 */
 			frozen?: () => boolean;
+			/**
+			 * Resolves the worker when it is needed rather than at construction,
+			 * so an instance created before `init()` finished still writes
+			 * through the worker afterwards. Takes precedence over `worker`.
+			 */
+			getWorker?: () => Remote<DatabaseWorker> | null;
+			/**
+			 * The owning client's in-flight `init()` (or `null` when there is
+			 * nothing to wait for). Loads, saves and deletes wait for it, so
+			 * nothing reaches the worker before its tables are registered.
+			 */
+			whenReady?: () => Promise<void> | null;
 			onChange?: (event: {
 				type: 'create' | 'update' | 'delete';
 				id: string | number;
@@ -408,6 +586,8 @@ export class EntityState<
 		this.#prefer_fetch = options?.prefer_fetch;
 		this.#skip_background_refresh = options?.skip_background_refresh;
 		this.#frozen = options?.frozen;
+		this.#get_worker = options?.getWorker;
+		this.#when_ready = options?.whenReady;
 		this.#onChange = options?.onChange;
 		this.#value = (options?.initial_data ?? {}) as Database.Entity<T>;
 
@@ -419,12 +599,38 @@ export class EntityState<
 			this.#loaded = true;
 		}
 
-		this.#subscriber = createSubscriber(() => {
+		const subscribe = createSubscriber(() => {
 			// Auto-load when first subscribed
 			if (!this.#loaded && !this.#loading && this.#id) {
 				this.load();
 			}
 		});
+		this.#subscriber = () => {
+			subscribe();
+			if (!this.#reload_on_read) return;
+			this.#reload_on_read = false;
+			// Deferred: a read can happen inside `$derived`, where the state
+			// writes `load()` makes are not allowed.
+			queueMicrotask(() => void this.load());
+		};
+	}
+
+	/**
+	 * Called by the owning client after `setScope()` or a second `init()`. The
+	 * row (and any unsaved edit of it) belongs to the previous scope: clear it,
+	 * and load again on the next read.
+	 * @internal
+	 */
+	rescope(): void {
+		this.#generation++;
+		this.#load_promise = null;
+		this.#value = {} as Database.Entity<T>;
+		this.#server_value = undefined;
+		this.#loading = false;
+		this.#loaded = false;
+		this.#missing = false;
+		this.#error = null;
+		if (this.#id !== undefined) this.#reload_on_read = true;
 	}
 
 	/**
@@ -449,11 +655,37 @@ export class EntityState<
 
 	async #performSave(changes?: Partial<Database.Entity<T>>): Promise<this> {
 		this.#saving = true;
+		const generation = this.#generation;
 		try {
-			const data_to_save =
-				changes ?? ($state.snapshot(this.#value) as Record<string, unknown>);
+			const worker = await this.#resolveWorker(true);
+			// What the user saw when this save began. After the save, the server's
+			// value is taken only for fields still equal to this — anything typed
+			// since stays.
+			const sent = untrack(() => $state.snapshot(this.#value) as Record<string, unknown>);
+			const base = untrack(() => this.#server_value) as Record<string, unknown> | null;
+			let data_to_save: Record<string, unknown>;
+			/** Whether `data_to_save` is a diff of `sent` rather than all of it. */
+			let diffed = false;
+			if (changes) {
+				data_to_save = changes as Record<string, unknown>;
+			} else if (this.#id && base) {
+				diffed = true;
+				// Only what this form changed: a full snapshot would write back
+				// every field as it was at load time, undoing edits other clients
+				// made since. The server deep-merges the patch into its row.
+				data_to_save = diffPatch(
+					sent,
+					base,
+					new Set([this.#primary_key, 'id', 'created_at', 'updated_at']),
+				);
+				if (Object.keys(data_to_save).length === 0) {
+					this.#error = null;
+					return this;
+				}
+			} else {
+				data_to_save = sent;
+			}
 
-			const worker = this.#getWorker();
 			let result: Database.Entity<T>;
 			if (!this.#id) {
 				// No ID — create new entity
@@ -471,19 +703,44 @@ export class EntityState<
 				this.#onChange?.({ type: 'create', id: pk, data: raw });
 			} else {
 				// Has ID — update existing entity
-				const raw = (await worker
-					.update(this.entity_type, this.#id, data_to_save as Record<string, unknown>)
-					.catch((error) => {
-						throw DelightError.fromWorker(error) ?? error;
-					})) as Record<string, unknown>;
-				result = raw as Database.Entity<T>;
+				const [raw, queued] = await Promise.all([
+					worker
+						.update(this.entity_type, this.#id, data_to_save as Record<string, unknown>)
+						.catch((error) => {
+							throw DelightError.fromWorker(error) ?? error;
+						}) as Promise<Record<string, unknown>>,
+					// Read alongside the update, so it describes the path that
+					// update took. `Promise.resolve` because the Comlink value is
+					// only a thenable.
+					diffed ? Promise.resolve(worker.offline_enabled).catch(() => false) : false,
+				]);
+				// With the offline queue on, the answer is the worker's local
+				// projection, not the server's row, and without a cached row it
+				// lacks every field the patch and the search index do not hold.
+				// The value the patch was taken from has them.
+				result = (queued ? mergePatch(sent, raw) : raw) as Database.Entity<T>;
 				// Fire change hook
 				this.#onChange?.({ type: 'update', id: this.#id, data: raw });
 			}
 
+			// The scope changed while the request was in flight: the answer
+			// describes a row this instance no longer shows.
+			if (generation !== this.#generation) return this;
+			// Fields edited while the request was in flight keep the edit; every
+			// other field takes the server's answer.
+			const current = untrack(
+				() => $state.snapshot(this.#value) as Record<string, unknown>,
+			);
+			const merged: Record<string, unknown> = { ...(result as Record<string, unknown>) };
+			for (const key of new Set([...Object.keys(current), ...Object.keys(sent)])) {
+				if (deepEqual(current[key], sent[key])) continue;
+				if (key in current) merged[key] = current[key];
+				else delete merged[key];
+			}
 			this.#server_value = result;
-			this.#value = result;
+			this.#value = merged as Database.Entity<T>;
 			this.#loaded = true;
+			this.#missing = false;
 			this.#error = null;
 		} catch (error) {
 			this.#error = error;
@@ -517,13 +774,31 @@ export class EntityState<
 		force_refresh?: boolean;
 		fetch?: typeof globalThis.fetch;
 	}): Promise<Database.Entity<T> | undefined> {
-		if (this.#loading || !this.#id || this.#frozen?.()) {
+		if (!this.#id || this.#frozen?.()) {
 			return (this.#server_value ?? undefined) as Database.Entity<T> | undefined;
 		}
+		// A second caller while a load is in flight gets the same answer, not
+		// an early `undefined`.
+		if (this.#load_promise) return this.#load_promise;
+		const run = this.#performLoad(options).finally(() => {
+			if (this.#load_promise === run) this.#load_promise = null;
+		});
+		this.#load_promise = run;
+		return run;
+	}
+
+	async #performLoad(options?: {
+		force_refresh?: boolean;
+		fetch?: typeof globalThis.fetch;
+	}): Promise<Database.Entity<T> | undefined> {
+		const id = this.#id as string | number;
+		const generation = this.#generation;
 		this.#loading = true;
 		try {
 			let data: Database.Entity<T> | undefined;
+			let missing = false;
 			const fetchFn = options?.fetch ?? this.#fetch ?? globalThis.fetch;
+			const worker = await this.#resolveWorker(false);
 
 			// No worker means SSR / pre-init — we have to use the main-thread
 			// fetch. With a worker: prefer the main-thread fetch before the
@@ -533,59 +808,68 @@ export class EntityState<
 			// bypasses IDB cleanly.
 			const force_refresh = options?.force_refresh === true;
 			const prefer_main_thread = this.#prefer_fetch?.() ?? false;
-			const use_fetch_path = !this.#worker || (!force_refresh && prefer_main_thread);
+			const use_fetch_path = !worker || (!force_refresh && prefer_main_thread);
 
 			if (use_fetch_path) {
-				const response = await fetchFn(`/api/${this.entity_type}/${this.#id}`);
-				if (response.ok) {
+				const response = await fetchFn(`/api/${this.entity_type}/${id}`);
+				if (response.status === 404) {
+					missing = true;
+				} else if (!response.ok) {
+					throw await errorFromResponse(response);
+				} else {
 					data = (await response.json()) as Database.Entity<T>;
-					if (this.#worker && data) {
+					if (worker && data) {
 						// Seed the worker's IDB + search index so client-side nav reads
 						// back from cache. Fire-and-forget: comlink delivers port
 						// messages in order, so a later `worker.get` still sees the
 						// seed — awaiting would put a worker RPC + IDB write on the
 						// first-paint critical path for a pure cache-warm side effect.
-						void this.#worker
+						void worker
 							.applyExternalChange(
 								this.entity_type,
 								'update',
-								this.#id,
+								id,
 								data as unknown as Record<string, unknown>,
+								undefined,
+								// This client read the row itself, so it belongs in the cache.
+								true,
 							)
 							.catch(() => {});
 					}
 				}
-			} else if (this.#worker) {
+			} else if (worker) {
 				const skip_bg_refresh = this.#skip_background_refresh?.() ?? false;
-				data = (await this.#worker.get(
+				// `undefined` is the worker's 404; every other failure rejects.
+				data = (await worker.get(
 					this.entity_type,
-					this.#id,
+					id,
 					options?.force_refresh,
 					this.#refresh_proxy,
 					skip_bg_refresh,
 				)) as Database.Entity<T> | undefined;
+				missing = data === undefined;
 			}
 
 			// A sign-out freeze landed while the request was in flight — the
 			// result (and even the loading→ready transition) must not repaint.
-			if (this.#frozen?.()) {
+			if (this.#frozen?.() || generation !== this.#generation) {
 				return (this.#server_value ?? undefined) as Database.Entity<T> | undefined;
 			}
 			if (data) {
-				// Read has_changes BEFORE updating server_value
-				const had_changes = untrack(() => this.#has_changes);
-				this.#server_value = data;
-				// Update local value if user has no unsaved changes
-				if (!had_changes) {
-					this.#value = data;
-				}
+				this.#takeServerRow(data as Record<string, unknown>);
 				this.#loaded = true;
+				this.#missing = false;
+			} else if (missing) {
+				this.#server_value = null;
+				this.#missing = true;
 			}
 			this.#error = null;
 		} catch (error) {
-			if (!this.#frozen?.()) this.#error = error;
+			if (!this.#frozen?.() && generation === this.#generation) {
+				this.#error = DelightError.fromWorker(error) ?? error;
+			}
 		} finally {
-			if (!this.#frozen?.()) this.#loading = false;
+			if (!this.#frozen?.() && generation === this.#generation) this.#loading = false;
 		}
 		return (this.#server_value ?? undefined) as Database.Entity<T> | undefined;
 	}
@@ -593,8 +877,8 @@ export class EntityState<
 	/** Delete this entity from the server. */
 	async delete(): Promise<void> {
 		if (!this.#id) return;
-		const worker = this.#getWorker();
 		try {
+			const worker = await this.#resolveWorker(true);
 			await worker.delete(this.entity_type, this.#id);
 		} catch (error) {
 			const wrapped = DelightError.fromWorker(error) ?? error;
@@ -613,20 +897,12 @@ export class EntityState<
 	/**
 	 * Apply a fresh copy of the server-side entity from an external source
 	 * (e.g. a websocket push routed through `DatabaseClient`). Mirrors the
-	 * refresh-proxy behavior: always updates `server_value`; only updates
-	 * `value` when the user has no unsaved local changes, so a live push
-	 * doesn't clobber an open edit form.
+	 * refresh-proxy behavior: always updates `server_value`; with unsaved
+	 * local changes, only the fields the user has not edited take the new
+	 * values, so a live push doesn't clobber an open edit form.
 	 */
 	applyExternalUpdate(data: Record<string, unknown>): void {
-		// Read `has_changes` before mutating `#server_value`: the derived
-		// would otherwise see the stale `#value` against the new server row
-		// and incorrectly report unsaved edits, making us skip the `#value`
-		// update when the user has nothing in flight.
-		const had_changes = untrack(() => this.#has_changes);
-		this.#server_value = data as Database.Entity<T>;
-		if (!had_changes) {
-			this.#value = data as Database.Entity<T>;
-		}
+		this.#takeServerRow(data);
 		this.#loaded = true;
 		this.#error = null;
 	}
@@ -656,8 +932,25 @@ export class EntityState<
 		return $state.snapshot(this.#value) as Database.Entity<T>;
 	}
 
-	#getWorker(): Remote<DatabaseWorker> {
-		if (!this.#worker) {
+	/**
+	 * The worker, once the owning client's `init()` has settled. `strict`
+	 * (writes) rethrows a failed init and throws when there is no worker at
+	 * all; otherwise (loads) a failed init falls through and `null` means "use
+	 * the fetch path".
+	 */
+	async #resolveWorker(strict: true): Promise<Remote<DatabaseWorker>>;
+	async #resolveWorker(strict: false): Promise<Remote<DatabaseWorker> | null>;
+	async #resolveWorker(strict: boolean): Promise<Remote<DatabaseWorker> | null> {
+		const ready = this.#when_ready?.();
+		if (ready) {
+			try {
+				await ready;
+			} catch (error) {
+				if (strict) throw DelightError.fromWorker(error) ?? DelightError.from(error);
+			}
+		}
+		const worker = this.#get_worker ? this.#get_worker() : this.#worker;
+		if (!worker && strict) {
 			throw new DelightError({
 				message:
 					'Worker not available. Call `await db.init()` first or provide fetch option for SSR.',
@@ -665,7 +958,7 @@ export class EntityState<
 				code: 'worker_unavailable',
 			});
 		}
-		return this.#worker;
+		return worker;
 	}
 }
 
@@ -702,6 +995,8 @@ interface EntityHandleDeps {
 	isFrozen?: () => boolean;
 	/** Called when the last reactive listener stops reading — drops the cache entry. */
 	release: () => void;
+	/** See {@link ListHandleDeps.onLive}. */
+	onLive?: (live: boolean) => void;
 }
 
 /**
@@ -718,8 +1013,9 @@ interface EntityHandleDeps {
  *   (or `undefined` when not found). Called inside `$derived`, `load()`
  *   registers a reactive dependency first, so
  *   `$derived(await db.get(type, id).load())` re-runs on changes and always
- *   yields a non-stale value. Called from a `+page.ts` load with the client's
- *   configured SvelteKit `fetch`, it SSRs and hydrates from one request.
+ *   yields a non-stale value. Called from a `+page.ts` load it SSRs through
+ *   the client's configured SvelteKit `fetch`; in the browser it reads
+ *   through the worker (IndexedDB cache, else one request).
  *
  * The resolved/`value` object is a snapshot — it is replaced (never mutated)
  * on updates.
@@ -822,8 +1118,23 @@ export class EntityHandle<
 		return this.#fetch(true, true);
 	}
 
+	/**
+	 * Called by the owning client after `setScope()` or a second `init()`:
+	 * drop the previous scope's row, and fetch again when the handle is live.
+	 * @internal
+	 */
+	rescope(): void {
+		// A fetch still in flight for the previous scope can no longer land.
+		this.#fetch_token++;
+		this.#value = undefined;
+		this.#status = 'loading';
+		this.#error = null;
+		if (this.#effect_cleanup) void this.#fetch(false, false);
+	}
+
 	#start(): void {
 		if (this.#effect_cleanup) return;
+		this.#deps.onLive?.(true);
 		this.#effect_cleanup = $effect.root(() => {
 			$effect(() => {
 				// Reactive read: the entity version. Any mutation or external
@@ -847,6 +1158,7 @@ export class EntityHandle<
 			this.#effect_cleanup();
 			this.#effect_cleanup = null;
 		}
+		this.#deps.onLive?.(false);
 		this.#deps.release();
 	}
 
@@ -972,6 +1284,12 @@ interface ListHandleDeps {
 	/** Called when the last reactive listener stops reading — drops the cache entry. */
 	release: () => void;
 	/**
+	 * Called with `true` when the handle starts its live subscription and
+	 * `false` when it stops, so the client can restart live handles after a
+	 * scope change.
+	 */
+	onLive?: (live: boolean) => void;
+	/**
 	 * Quiet window for coalescing rapid query changes, in ms. Defaults to
 	 * {@link QUERY_DEBOUNCE_MS}; `0` sends every change immediately.
 	 */
@@ -1049,6 +1367,8 @@ export class ListHandle<
 	 * dropped instead of resurrecting the handle.
 	 */
 	#start_token = 0;
+	/** See {@link EntityHandle}'s field of the same name — feeds {@link live}. */
+	#start_pending = false;
 	#reactive_query: (() => Partial<Database.SearchQuery<T>>) | null = null;
 	#defaults: Database.SearchQuery<T>;
 	#push_timer: ReturnType<typeof setTimeout> | null = null;
@@ -1117,6 +1437,14 @@ export class ListHandle<
 		return this.#error;
 	}
 
+	/**
+	 * Whether a reactive listener currently holds the handle live. Read by the
+	 * owning client so cache eviction never discards a subscribed handle.
+	 */
+	get live(): boolean {
+		return this.#start_pending || this.#effect_cleanup !== null;
+	}
+
 	/** Which side answered the current results — updated with every result. */
 	get mode(): 'client' | 'server' {
 		this.#subscriber();
@@ -1177,8 +1505,10 @@ export class ListHandle<
 			// so a subscribe-then-immediately-unsubscribe never wakes a dead
 			// handle when the microtask finally runs.
 			const token = ++this.#start_token;
+			this.#start_pending = true;
 			queueMicrotask(() => {
 				if (this.#destroyed || token !== this.#start_token) return;
+				this.#start_pending = false;
 				this.#start();
 			});
 			return () => this.#stop();
@@ -1319,11 +1649,33 @@ export class ListHandle<
 		this.#stop();
 	}
 
+	/**
+	 * Called by the owning client after `setScope()` or a second `init()`.
+	 * The worker dropped this handle's subscription along with the previous
+	 * scope, and the results on screen belong to that scope: clear them, and
+	 * when the handle is live, subscribe again against the current scope.
+	 * @internal
+	 */
+	rescope(): void {
+		if (this.#destroyed) return;
+		// Anything still in flight for the previous scope now reads as stale.
+		this.#delivered_token = ++this.#push_token;
+		this.#hits = [];
+		this.#count = 0;
+		this.#error = null;
+		this.#status = 'loading';
+		// A pending start subscribes after the new `init()` on its own.
+		if (!this.#effect_cleanup) return;
+		this.#teardown();
+		this.#start();
+	}
+
 	// -- private --
 
 	/** Start the subscription and reactive effects. Called by createSubscriber. */
 	#start(): void {
 		if (this.#effect_cleanup) return;
+		this.#deps.onLive?.(true);
 
 		this.#effect_cleanup = $effect.root(() => {
 			// If a reactive query function was passed, keep #query_state in sync.
@@ -1358,7 +1710,19 @@ export class ListHandle<
 	 * token bump is what cancels that pending start.
 	 */
 	#stop(): void {
+		this.#teardown();
+		this.#deps.onLive?.(false);
+		this.#deps.release();
+	}
+
+	/**
+	 * Everything {@link #stop} does except giving up the cache entry. The token
+	 * bump makes any subscribe still in flight for this cycle unsubscribe what
+	 * it gets back.
+	 */
+	#teardown(): void {
 		this.#start_token++;
+		this.#start_pending = false;
 		if (this.#push_timer !== null) {
 			clearTimeout(this.#push_timer);
 			this.#push_timer = null;
@@ -1376,7 +1740,6 @@ export class ListHandle<
 		}
 		this.#init_promise = null;
 		this.#sent_query = null;
-		this.#deps.release();
 	}
 
 	/** Replace #query_state contents in place so reactive bindings stay stable. */
@@ -1445,6 +1808,11 @@ export class ListHandle<
 	async #initSubscription(): Promise<void> {
 		if (this.#destroyed || this.#deps.isFrozen?.()) return;
 		if (this.#init_promise) return;
+		// The start cycle this subscription belongs to. `#stop` bumps the token,
+		// so anything that resolves after a stop (or a stop-then-restart) can
+		// tell it no longer owns the handle.
+		const cycle = this.#start_token;
+		const current = () => !this.#destroyed && cycle === this.#start_token;
 
 		// Record the query we are about to subscribe with SYNCHRONOUSLY, before
 		// any await: the query watcher's first flush lands in a microtask, and
@@ -1458,7 +1826,7 @@ export class ListHandle<
 			// yet — `subscribe` would reject with `Unknown entity type` and the
 			// handle would sit in 'error' with an empty list forever.
 			await this.#whenReady();
-			if (this.#destroyed || this.#deps.isFrozen?.()) return;
+			if (!current() || this.#deps.isFrozen?.()) return;
 
 			const worker = this.#deps.getWorker();
 			if (!worker) {
@@ -1478,13 +1846,14 @@ export class ListHandle<
 					() => $state.snapshot(this.#query_state) as SearchQueryInput,
 				);
 				this.#sent_query = JSON.stringify(initial_query);
-				this.#subscriber_id = await worker.subscribe(
+				const subscriber_id = await worker.subscribe(
 					this.entity_type,
 					initial_query,
 					proxy((result: WorkerSearchResult) => {
-						// Destroyed or frozen (sign-out): a late-arriving push must
-						// not touch the displayed results.
-						if (this.#destroyed || this.#deps.isFrozen?.()) return;
+						// Destroyed, frozen (sign-out), or a subscription from a cycle
+						// that has since stopped: a late-arriving push must not touch
+						// the displayed results.
+						if (!current() || this.#deps.isFrozen?.()) return;
 						// Sequence guard: the worker echoes the token of the query each
 						// result answered. A slow push that arrives after a newer one has
 						// delivered is stale — drop it rather than regress the list.
@@ -1510,6 +1879,14 @@ export class ListHandle<
 					// without an unsubscribe — crash, hard navigation).
 					proxy(async () => true),
 				);
+				// Stopped (or stopped and restarted) while `subscribe` was in
+				// flight: `#stop` had no id to unsubscribe, so this cycle must,
+				// or the worker keeps running the query for nobody.
+				if (!current()) {
+					void worker.unsubscribe(subscriber_id).catch(() => {});
+					return;
+				}
+				this.#subscriber_id = subscriber_id;
 				// The query may have moved while subscribe was in flight (or in the
 				// flush that started this subscription) — bring the subscription up
 				// to date, or it serves the stale query on every future notification.
@@ -1518,7 +1895,8 @@ export class ListHandle<
 				);
 				if (now_query !== this.#sent_query) this.#schedulePushQuery();
 			} catch (e) {
-				this.#error = e;
+				if (!current()) return;
+				this.#error = DelightError.fromWorker(e) ?? e;
 				this.#status = 'error';
 				this.#init_promise = null;
 			}
@@ -1554,6 +1932,17 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	#frozen = false;
 	#external_unsubscribe: (() => void) | void = undefined;
 	#external_unreconnect: (() => void) | void = undefined;
+	/** Why the last `init()` failed (`status === 'error'`). */
+	#error = $state.raw<unknown>(null);
+	/** Whether this client holds the tab's worker connection (see `acquireWorker`). */
+	#holds_worker = false;
+	/** This client's listener registrations in the worker, for re-init and destroy. */
+	#outbox_listener_id: string | null = null;
+	#entity_listener_id: string | null = null;
+	/** Removes the `online` / `visibilitychange` sync triggers. */
+	#sync_triggers: (() => void) | null = null;
+	/** When the last background sync started (epoch ms). */
+	#last_sync_at = 0;
 
 	/**
 	 * Per-entity reactive version counter. `db.get` reads the version for its
@@ -1574,7 +1963,7 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	static readonly #REFRESH_PROXY_LIMIT = 500;
 
 	/**
-	 * LRU cap shared by `#entity_cache` and `#get_cache`. Each entry retains
+	 * LRU cap shared by `#entity_cache`, `#get_cache` and `#list_cache`. Each entry retains
 	 * full entity copies, so both maps are bounded like `#refresh_proxies`;
 	 * eviction skips entries that hold live state (an active subscriber or
 	 * unsaved changes), so exceeding the cap is possible but self-limiting.
@@ -1594,8 +1983,8 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 
 	/**
 	 * Cached `EntityHandle` instances keyed by `type:id` — `db.get` in a load
-	 * function and in a component must land on the same handle for the SSR →
-	 * hydration handoff to be a single request. Entries drop themselves when
+	 * function and in a component must land on the same handle, so the
+	 * component reads the value the load already fetched. Entries drop themselves when
 	 * their last reactive listener stops reading; handles that never start a
 	 * subscription (awaited `.load()` only) are bounded by LRU eviction
 	 * instead. An evicted handle keeps working standalone.
@@ -1603,11 +1992,28 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	#get_cache = new Map<string, EntityHandle>();
 
 	/**
-	 * Cached `ListHandle` instances keyed by `type?<canonical query>` (static
-	 * object queries only — function-form queries are per-call). Entries drop
-	 * themselves when their last reactive listener stops reading.
+	 * Cached `ListHandle` instances keyed by `type?source&<canonical query>`
+	 * (static object queries only — function-form queries are per-call).
+	 * Entries drop themselves when their last reactive listener stops reading;
+	 * handles that never subscribe (awaited `.load()` only) are bounded by LRU
+	 * eviction instead.
 	 */
 	#list_cache = new Map<string, ListHandle>();
+
+	/**
+	 * Every list and get handle a reactive listener currently holds, cached or
+	 * not (function-form list queries never are). A scope change restarts
+	 * these; the caches alone cannot find them all.
+	 */
+	#live_lists = new Set<ListHandle>();
+	#live_gets = new Set<EntityHandle>();
+	/** Whether an `init()` has completed, so the next one is a re-init. */
+	#initialized = false;
+	/**
+	 * The `db_name` the cached handles were read under. `null` after
+	 * `signOut()`: whoever signs in next must not see the previous rows.
+	 */
+	#handles_db_name: string | null = null;
 
 	/**
 	 * The outbox mirror. Populated only when `offline: true` — otherwise it
@@ -1676,6 +2082,11 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		return this.#status;
 	}
 
+	/** Why the last `init()` failed, while `status === 'error'`; otherwise `null`. */
+	get error(): unknown {
+		return this.#error;
+	}
+
 	constructor(config: DatabaseClientConfig<T>) {
 		this.#config = { ...config };
 	}
@@ -1703,7 +2114,30 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		// and the client must come back to life normally.
 		this.#frozen = false;
 		this.#status = 'initializing';
-		this.#worker = await getWorker(this.#config.dev);
+		this.#error = null;
+		try {
+			await this.#initWorker();
+		} catch (error) {
+			const wrapped = DelightError.fromWorker(error) ?? error;
+			// A destroy() that landed mid-init owns the status now.
+			if (!this.#destroyed) {
+				this.#error = wrapped;
+				this.#status = 'error';
+			}
+			throw wrapped;
+		}
+	}
+
+	async #initWorker(): Promise<void> {
+		// One hold per client, however many times init() runs (setScope,
+		// re-sign-in): destroy() releases exactly what was acquired.
+		if (!this.#holds_worker) {
+			this.#holds_worker = true;
+			this.#worker = await acquireWorker(this.#config.dev);
+		} else {
+			this.#worker = await getWorker(this.#config.dev);
+		}
+		const worker = this.#worker;
 
 		// Extract serializable config from table definitions
 		const tables: Record<
@@ -1747,7 +2181,7 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			}
 		}
 
-		await this.#worker.init({
+		await worker.init({
 			tables,
 			entities,
 			db_name: this.#config.db_name,
@@ -1755,8 +2189,12 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			offline: this.#config.offline,
 		});
 
+		// A re-init (setScope, a second init()) replaces this client's
+		// listeners rather than stacking a second set beside the first.
+		this.#unsubscribeWorkerListeners(worker);
+
 		if (this.#config.offline) {
-			const snapshot = await this.#worker.subscribeOutbox(
+			const { id, snapshot } = await worker.subscribeOutbox(
 				proxy((next: OutboxSnapshot) => {
 					if (this.#frozen || this.#destroyed) return;
 					this.#outbox = next;
@@ -1765,15 +2203,51 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 					if (this.#frozen || this.#destroyed) return;
 					this.#config.onMutationFailed?.(operation);
 				}),
+				// Liveness probe for the worker's dead-port sweep.
+				proxy(async () => true),
 			);
+			this.#outbox_listener_id = id;
 			if (snapshot) this.#outbox = snapshot;
 			this.#attachForegroundDrain();
 		}
 
-		// Clear stale caches so new instances get the active worker
-		this.#entity_cache.clear();
-		this.#get_cache.clear();
-		this.#list_cache.clear();
+		// Server changes the worker learns about on its own (a sync page, a
+		// rolled-back offline write) drop the cached row there; bump the
+		// versions here so `db.get` readers of those rows refetch. Only rows
+		// something on this page has asked for are bumped — a backfill page can
+		// name thousands of ids nobody is reading.
+		this.#entity_listener_id = await worker.subscribeEntityChanges(
+			proxy((changes: EntityChangeBatch[]) => {
+				if (this.#frozen || this.#destroyed) return;
+				for (const { entity_type, ids } of changes) {
+					for (const id of ids) {
+						const key = `${entity_type}:${id}`;
+						if (
+							this.#get_cache.has(key) ||
+							this.#entity_cache.has(key) ||
+							this.#entity_versions.has(key)
+						) {
+							this.#invalidateEntity(entity_type, id);
+						}
+					}
+				}
+			}),
+			proxy(async () => true),
+		);
+
+		if (this.#initialized) {
+			// A re-init (setScope, re-sign-in): the worker dropped the list
+			// subscriptions of a previous scope, and handles still on screen show
+			// its rows.
+			this.#rescopeHandles(this.#handles_db_name !== this.#config.db_name);
+		} else {
+			// Clear stale caches so new instances get the active worker
+			this.#entity_cache.clear();
+			this.#get_cache.clear();
+			this.#list_cache.clear();
+		}
+		this.#initialized = true;
+		this.#handles_db_name = this.#config.db_name;
 
 		this.#status = 'ready';
 
@@ -1791,6 +2265,11 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 
 		// Fire sync in background — main thread tracks state
 		this.#backgroundSync();
+		this.#attachSyncTriggers();
+
+		// A second init() (setScope, re-sign-in) must not leave the previous
+		// registration in place — every websocket event would be applied twice.
+		this.#detachHooks();
 
 		// A live channel that drops and comes back has missed every change made
 		// while it was down — the change feed only carries what happens while it
@@ -1822,12 +2301,14 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 					.then((applied) => {
 						// A sign-out freeze mid-flight: nothing may repaint.
 						if (this.#frozen) return;
+						// Wakes `db.get` readers, which refetch (an event without
+						// `data` dropped the worker's cached row, so that refetch
+						// reaches the server).
 						this.#invalidateEntity(event.entity_type, event.id);
-						// `#invalidateEntity` wakes up `db.get`
-						// readers via `#entity_versions`, but `db.entity()`
-						// wrappers own their own reactive state — push the
-						// fresh row into any cached instance so detail pages
-						// live-update too.
+						// `db.entity()` wrappers own their own reactive state — push
+						// the fresh row into any cached instance so detail pages
+						// live-update too. An event without `data` has no row to
+						// push; the instance keeps its value until its next load().
 						const key = `${event.entity_type}:${event.id}`;
 						const cached = this.#entity_cache.get(key);
 						if (!cached) return;
@@ -1843,10 +2324,85 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		}
 	}
 
+	/**
+	 * After a re-init: drop every cached handle nothing reads, and restart the
+	 * live list handles, whose worker subscriptions a scope switch dropped.
+	 * When the scope changed, live `db.get` handles and cached `db.entity()`
+	 * instances are cleared too and read the new scope's row (a re-init of the
+	 * same scope leaves them, and any unsaved edit, alone).
+	 */
+	#rescopeHandles(scope_changed: boolean): void {
+		for (const [key, handle] of this.#list_cache) {
+			if (!handle.live) this.#list_cache.delete(key);
+		}
+		for (const [key, handle] of this.#get_cache) {
+			if (!handle.live) this.#get_cache.delete(key);
+		}
+		for (const handle of [...this.#live_lists]) handle.rescope();
+		if (!scope_changed) return;
+		for (const handle of [...this.#live_gets]) handle.rescope();
+		for (const state of this.#entity_cache.values()) state.rescope();
+	}
+
+	/** Remove the websocket hook registrations made by the last `init()`. */
+	#detachHooks(): void {
+		this.#external_unsubscribe?.();
+		this.#external_unsubscribe = undefined;
+		this.#external_unreconnect?.();
+		this.#external_unreconnect = undefined;
+	}
+
+	/** Drop this client's outbox and entity-change listeners from the worker. */
+	#unsubscribeWorkerListeners(worker: Remote<DatabaseWorker>): void {
+		if (this.#outbox_listener_id) {
+			void worker.unsubscribeOutbox(this.#outbox_listener_id).catch(() => {});
+			this.#outbox_listener_id = null;
+		}
+		if (this.#entity_listener_id) {
+			void worker.unsubscribeEntityChanges(this.#entity_listener_id).catch(() => {});
+			this.#entity_listener_id = null;
+		}
+	}
+
+	/** At most one trigger-driven sync per this window. */
+	static readonly #TRIGGER_SYNC_INTERVAL_MS = 30_000;
+
+	/**
+	 * Without a live change feed nothing tells the worker about server changes
+	 * after the boot sync — a tab left open all day would serve a morning
+	 * index. Catch up when the network returns and when the app comes back to
+	 * the foreground, unless a feed is live (it already delivered the changes).
+	 */
+	#attachSyncTriggers(): void {
+		if (this.#sync_triggers || typeof window === 'undefined') return;
+		const run = () => {
+			if (!this.#worker || this.#frozen || this.#destroyed) return;
+			if (this.#config.hooks?.isLive?.()) return;
+			if (Date.now() - this.#last_sync_at < DatabaseClient.#TRIGGER_SYNC_INTERVAL_MS) {
+				return;
+			}
+			this.#backgroundSync();
+		};
+		const on_visibility = () => {
+			if (document.visibilityState === 'visible') run();
+		};
+		window.addEventListener('online', run);
+		if (typeof document !== 'undefined') {
+			document.addEventListener('visibilitychange', on_visibility);
+		}
+		this.#sync_triggers = () => {
+			window.removeEventListener('online', run);
+			if (typeof document !== 'undefined') {
+				document.removeEventListener('visibilitychange', on_visibility);
+			}
+		};
+	}
+
 	/** Pull every change since the stored cursor, without blocking the caller. */
 	#backgroundSync(): void {
 		const worker = this.#worker;
 		if (!worker) return;
+		this.#last_sync_at = Date.now();
 		this.#syncing = true;
 		worker
 			.sync()
@@ -1863,12 +2419,17 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	// CRUD
 	// -----------------------------------------------------------------------
 
-	/** Create a new entity. */
+	/**
+	 * Create a new entity. Fields with a `.default(...)` may be omitted.
+	 *
+	 * Waits for an in-flight `init()`; rejects with a 503 `worker_unavailable`
+	 * when the client has no worker (never initialized, SSR, or destroyed).
+	 */
 	async create<K extends keyof T & string>(
 		entity_type: K,
-		data: EntityInput<T[K]>,
+		data: CreateInput<T[K]>,
 	): Promise<Database.Entity<T[K]>> {
-		const worker = this.#getWorker();
+		const worker = await this.#requireWorker();
 		let result: Record<string, unknown>;
 		try {
 			result = await worker.create(entity_type, data as Record<string, unknown>);
@@ -1898,9 +2459,10 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	 * and background refreshes. For a non-undefined awaited form use
 	 * `$derived(await db.get('post', id).load())`.
 	 *
-	 * **SSR:** call `.load()` in a `+page.ts` load; with the SvelteKit `fetch`
-	 * passed to the client config, the response is serialized into the page
-	 * payload and replayed during hydration — one request total:
+	 * **SSR:** call `.load()` in a `+page.ts` load. On the server it reads
+	 * through the SvelteKit `fetch` passed to the client config; when the load
+	 * re-runs in the browser it reads through the worker — the IndexedDB cache
+	 * when the row is there, otherwise one more request:
 	 *
 	 * ```ts
 	 * // +page.ts
@@ -1949,6 +2511,10 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 					this.#get_cache.delete(key);
 				}
 			},
+			onLive: (live) => {
+				if (live) this.#live_gets.add(handle as EntityHandle);
+				else this.#live_gets.delete(handle as EntityHandle);
+			},
 		});
 		this.#get_cache.set(key, handle as EntityHandle);
 		return handle;
@@ -1978,13 +2544,19 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		return applied;
 	}
 
-	/** Update an entity. Optimistically updates local index. */
+	/**
+	 * Update an entity with a patch — nested objects may be partial, the
+	 * server deep-merges them. Optimistically updates the local index.
+	 *
+	 * Waits for an in-flight `init()`; rejects with a 503 `worker_unavailable`
+	 * when the client has no worker (never initialized, SSR, or destroyed).
+	 */
 	async update<K extends keyof T & string>(
 		entity_type: K,
 		id: string | number,
-		data: Partial<Database.Entity<T[K]>>,
+		data: UpdatePatch<T[K]>,
 	): Promise<Database.Entity<T[K]>> {
-		const worker = this.#getWorker();
+		const worker = await this.#requireWorker();
 		let result: Record<string, unknown>;
 		try {
 			result = await worker.update(entity_type, id, data as Record<string, unknown>);
@@ -2001,12 +2573,17 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		return result as Database.Entity<T[K]>;
 	}
 
-	/** Delete an entity. Optimistically removes from local index. */
+	/**
+	 * Delete an entity. Optimistically removes from local index.
+	 *
+	 * Waits for an in-flight `init()`; rejects with a 503 `worker_unavailable`
+	 * when the client has no worker (never initialized, SSR, or destroyed).
+	 */
 	async delete<K extends keyof T & string>(
 		entity_type: K,
 		id: string | number,
 	): Promise<void> {
-		const worker = this.#getWorker();
+		const worker = await this.#requireWorker();
 		try {
 			await worker.delete(entity_type, id);
 		} catch (error) {
@@ -2055,9 +2632,10 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	}
 
 	/**
-	 * Drop a failed mutation permanently. The optimistic local state it left
-	 * behind is not rolled back — call `db.sync()` afterwards if the row should
-	 * go back to matching the server.
+	 * Drop a failed mutation permanently. Its optimistic local state was
+	 * already rolled back when the server rejected it (a rejected create's row
+	 * removed, a rejected update or delete refetched from the server), so this
+	 * only clears the entry from {@link failed}.
 	 */
 	async discardFailed(op_id: string): Promise<boolean> {
 		if (!this.#worker) return false;
@@ -2189,7 +2767,10 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		initial_data?: Partial<Database.Entity<T[K]>>,
 	): EntityState<T[K], K> {
 		const key = `${entity_type}:${id ?? ''}`;
-		const cached = this.#entity_cache.get(key);
+		// A draft (no id) is never cached: two "new post" forms must not share
+		// one instance, and abandoned drafts must not pile up. It joins the
+		// cache under its real id once `save()` creates it.
+		const cached = id === undefined ? undefined : this.#entity_cache.get(key);
 		if (cached) {
 			// Re-insert to mark as recently used (Map preserves insertion order)
 			this.#entity_cache.delete(key);
@@ -2214,6 +2795,8 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		const table = this.#config.tables[entity_type];
 		const instance = new EntityState<T[K], K>(entity_type, id, {
 			worker: this.#worker,
+			getWorker: () => this.#worker,
+			whenReady: () => this.#ready_promise,
 			fetch: this.#config.fetch,
 			initial_data,
 			primary_key: table.config.primary_key,
@@ -2229,11 +2812,10 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			frozen: () => this.#frozen,
 			onChange: (event) => {
 				// Keep the instance cache in sync with the entity's lifecycle:
-				// on create, rekey from `type:` to `type:${new_id}`; on delete,
-				// drop the entry entirely. Also bump the version map so any
-				// `db.get` / `db.read` readers for the same id re-fetch.
+				// on create, cache the draft under its new id; on delete, drop
+				// the entry entirely. Also bump the version map so any `db.get`
+				// readers for the same id re-fetch.
 				if (event.type === 'create') {
-					this.#entity_cache.delete(`${entity_type}:`);
 					this.#entity_cache.set(`${entity_type}:${event.id}`, instance as EntityState);
 				} else if (event.type === 'delete') {
 					this.#entity_cache.delete(`${entity_type}:${event.id}`);
@@ -2245,7 +2827,7 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 				});
 			},
 		});
-		this.#entity_cache.set(key, instance as EntityState);
+		if (id !== undefined) this.#entity_cache.set(key, instance as EntityState);
 		return instance;
 	}
 
@@ -2287,26 +2869,54 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		query?: Q & ValidQueryInit<Q>,
 		options?: ListOptions,
 	): ListHandle<T[K], K, ListDocument<T[K], Q>> {
+		// `handle` is assigned before any of these callbacks can run: they fire
+		// from the handle's deferred start and its stop.
+		let handle: ListHandle<T[K], K, ListDocument<T[K], Q>>;
 		const deps = (release: () => void) => ({
 			getWorker: () => this.#worker,
 			whenReady: () => this.#ready_promise,
 			fetch: this.#config.fetch,
 			isFrozen: () => this.#frozen,
 			release,
+			onLive: (live: boolean) => {
+				if (live) this.#live_lists.add(handle as ListHandle);
+				else this.#live_lists.delete(handle as ListHandle);
+			},
 			debounce: options?.debounce,
 		});
 		// Function-form queries are reactive per call site — never shared.
 		if (typeof query === 'function') {
-			return new ListHandle<T[K], K, ListDocument<T[K], Q>>(
+			handle = new ListHandle<T[K], K, ListDocument<T[K], Q>>(
 				entity_type,
 				deps(() => {}),
 				query as ListQueryInit<T[K]>,
 			);
+			return handle;
 		}
-		const key = `${entity_type}?${encodeSearchQuery((query ?? {}) as SearchQueryInput).toString()}`;
+		const input = (query ?? {}) as SearchQueryInput;
+		// `source` never reaches the wire, so the encoded query omits it — but
+		// `{ term }` and `{ term, source: 'server' }` are answered differently
+		// and must not share a handle.
+		const key = `${entity_type}?source=${input.source ?? 'auto'}&${encodeSearchQuery(input).toString()}`;
 		const cached = this.#list_cache.get(key);
-		if (cached) return cached as ListHandle<T[K], K, ListDocument<T[K], Q>>;
-		const handle = new ListHandle<T[K], K, ListDocument<T[K], Q>>(
+		if (cached) {
+			// Re-insert to mark as recently used (Map preserves insertion order)
+			this.#list_cache.delete(key);
+			this.#list_cache.set(key, cached);
+			return cached as ListHandle<T[K], K, ListDocument<T[K], Q>>;
+		}
+		if (this.#list_cache.size >= DatabaseClient.#HANDLE_CACHE_LIMIT) {
+			// Same policy as `get`: handles used only through `.load()` never
+			// subscribe, so they never release themselves — evict the least
+			// recently used one that no reactive listener holds.
+			for (const [k, h] of this.#list_cache) {
+				if (!h.live) {
+					this.#list_cache.delete(k);
+					break;
+				}
+			}
+		}
+		handle = new ListHandle<T[K], K, ListDocument<T[K], Q>>(
 			entity_type,
 			deps(() => {
 				if (this.#list_cache.get(key) === (handle as ListHandle)) {
@@ -2374,12 +2984,9 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		// 1. Freeze — synchronously, before any await. From this line on no
 		//    version bump, refresh proxy, or late-arriving result can repaint.
 		this.#frozen = true;
-		if (this.#external_unsubscribe) {
-			this.#external_unsubscribe();
-			this.#external_unsubscribe = undefined;
-		}
-		this.#external_unreconnect?.();
-		this.#external_unreconnect = undefined;
+		this.#detachHooks();
+		this.#sync_triggers?.();
+		this.#sync_triggers = null;
 		if (this.#hydrate_timer) {
 			clearTimeout(this.#hydrate_timer);
 			this.#hydrate_timer = null;
@@ -2404,6 +3011,7 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		this.#list_cache.clear();
 		this.#refresh_proxies.clear();
 		this.#entity_versions.clear();
+		this.#handles_db_name = null;
 		this.#status = 'signed_out';
 		this.#syncing = false;
 		this.#synced = false;
@@ -2414,12 +3022,20 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	 * Change scope (e.g. user switches org). Clears cache and re-initializes.
 	 * The worker is kept alive and re-pointed at the new scope — with a
 	 * SharedWorker this applies to every tab (a scope switch is a global
-	 * decision), and the worker handles the database transition internally.
+	 * decision), and the worker handles the database transition internally:
+	 * work still in flight for the old scope is abandoned, never written into
+	 * the new one.
+	 *
+	 * Pass `hooks` when the live channel is scoped too (a websocket per org):
+	 * the previous hooks are unsubscribed and the new ones registered.
 	 */
-	async setScope(db_name: string): Promise<void> {
-		this.#entity_cache.clear();
-		this.#get_cache.clear();
-		this.#list_cache.clear();
+	async setScope(
+		db_name: string,
+		options?: { hooks?: DatabaseClientHooks },
+	): Promise<void> {
+		// The handle caches are kept until `init()` completes: it clears and
+		// restarts the handles still on screen against the new scope, and drops
+		// the rest.
 		this.#entity_versions.clear();
 		this.#refresh_proxies.clear();
 		if (this.#hydrate_timer) {
@@ -2431,20 +3047,26 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 		this.#syncing = false;
 		this.#synced = false;
 		this.#config.db_name = db_name;
+		if (options && 'hooks' in options) {
+			this.#detachHooks();
+			this.#config.hooks = options.hooks;
+		}
 		await this.init();
 	}
 
-	/** Cleanup — disconnects from the worker, clears subscriptions. */
+	/**
+	 * Cleanup — disconnects from the worker, clears subscriptions. Other
+	 * clients in the same tab keep working: the tab's worker connection is
+	 * closed only when the last client holding it is destroyed.
+	 */
 	async destroy(): Promise<void> {
 		this.#destroyed = true;
 		// Nothing left to wait for: a handle that outlives the client must fall
 		// straight through to its fetch path rather than await a dead init.
 		this.#ready_promise = null;
-		if (this.#external_unsubscribe) {
-			this.#external_unsubscribe();
-		}
-		this.#external_unreconnect?.();
-		this.#external_unreconnect = undefined;
+		this.#detachHooks();
+		this.#sync_triggers?.();
+		this.#sync_triggers = null;
 		this.#foreground_drain?.();
 		this.#foreground_drain = null;
 		this.#entity_cache.clear();
@@ -2457,16 +3079,24 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			this.#hydrate_timer = null;
 		}
 		if (this.#worker) {
-			// A SharedWorker's state belongs to ALL connected tabs — destroying it
-			// here would brick the other tabs. Only tear down worker state for a
-			// dedicated Worker (which is terminated below anyway).
-			if (!isWorkerShared()) {
-				await this.#worker.destroy();
-			}
+			const worker = this.#worker;
 			this.#worker = null;
+			this.#unsubscribeWorkerListeners(worker);
+			// A SharedWorker's state belongs to ALL connected tabs, and a
+			// dedicated one to every client in this tab — destroying it here
+			// would brick them. Only the last holder of a dedicated Worker tears
+			// its state down (it is terminated just below anyway).
+			if (!isWorkerShared() && this.#holds_worker && workerHolders() <= 1) {
+				await worker.destroy();
+			}
 		}
-		// For a SharedWorker this only closes THIS tab's port
-		resetWorker();
+		// Closes the port (this tab's, for a SharedWorker) only when no other
+		// client in the tab still holds it.
+		if (this.#holds_worker) {
+			this.#holds_worker = false;
+			releaseWorker();
+		}
+		this.#error = null;
 		this.#status = 'idle';
 		this.#syncing = false;
 		this.#synced = false;
@@ -2476,12 +3106,26 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	// Private
 	// -----------------------------------------------------------------------
 
-	#getWorker(): Remote<DatabaseWorker> {
+	/**
+	 * The worker for a write. Waits for an in-flight `init()` (rethrowing its
+	 * failure), and throws a 503 when there is no worker at all — a write that
+	 * resolved `undefined` without reaching anything would look like success.
+	 */
+	async #requireWorker(): Promise<Remote<DatabaseWorker>> {
+		const ready = this.#ready_promise;
+		if (ready) {
+			try {
+				await ready;
+			} catch (error) {
+				throw DelightError.fromWorker(error) ?? DelightError.from(error);
+			}
+		}
 		if (!this.#worker) {
-			// Return a no-op proxy during SSR and before init() so that
-			// $derived expressions (which run before $effect) don't throw.
-			return new Proxy({} as Remote<DatabaseWorker>, {
-				get: () => () => Promise.resolve(undefined),
+			throw new DelightError({
+				message:
+					'The database client has no worker. Call `await db.init()` in the browser before writing (and not after `destroy()`).',
+				status: 503,
+				code: 'worker_unavailable',
 			});
 		}
 		return this.#worker;

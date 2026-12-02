@@ -5,7 +5,9 @@ import {
 	idbDelete,
 	idbDeleteByPrefix,
 	idbBatch,
+	idbPutIfPresent,
 	deleteDatabase,
+	SIBLING_DELETE_TIMEOUT_MS,
 	type SyncMeta,
 	type CachedEntity,
 } from './database.idb.js';
@@ -235,6 +237,29 @@ type SearchSubscriber = {
 	ping?: () => unknown;
 };
 
+/**
+ * Entities whose server state changed in a way main-thread readers cannot
+ * see on their own: a sync page, a rolled-back offline write, a landed
+ * offline echo. The client bumps each id's version so `db.get` readers
+ * refetch (the worker has already dropped the stale cache row).
+ */
+export interface EntityChangeBatch {
+	entity_type: string;
+	ids: (string | number)[];
+}
+
+/** A main-thread listener registered over Comlink, probed by the liveness sweep. */
+type PortListener<Callback> = {
+	id: string;
+	callback: Callback;
+	/** See {@link SearchSubscriber.ping}. Unprobed listeners are never swept. */
+	ping?: () => unknown;
+};
+
+type OutboxListener = PortListener<(snapshot: OutboxSnapshot) => void> & {
+	on_failed?: (operation: FailedOperation) => void;
+};
+
 /** Cache entries fresher than this are not background-refreshed (ms) */
 const REFRESH_STALE_MS = 30_000;
 
@@ -262,6 +287,15 @@ const SUBSCRIBER_SWEEP_MS = 60_000;
 
 /** How long a subscriber's ping may take before it is presumed dead. */
 const SUBSCRIBER_PING_TIMEOUT_MS = 5_000;
+
+/**
+ * How long a delete is remembered, so a sync page or push that was already in
+ * flight when the row was deleted cannot put it back.
+ */
+const TOMBSTONE_TTL_MS = 5 * 60_000;
+
+/** Upper bound on remembered deletes; the oldest are forgotten first. */
+const TOMBSTONE_MAX = 10_000;
 
 /** The legacy index blob store, dropped on the first search-store upgrade. */
 const LEGACY_SEARCH_INDEX_STORE = 'search_index';
@@ -437,6 +471,85 @@ function unknownEntityType(entity_type: string): DelightError {
 	});
 }
 
+/**
+ * The worker switched to another `db_name` while this call was in flight. The
+ * call's work was abandoned rather than written into the new scope's database.
+ */
+function scopeChanged(): DelightError {
+	return DelightError.transferable({
+		message: 'The database scope changed while the operation was in flight',
+		status: 409,
+		code: 'scope_changed',
+	});
+}
+
+/**
+ * Apply an update patch to a row locally the way the server's update merges it
+ * into the stored row: plain objects merge key by key, arrays and binary values
+ * replace, `null` clears the field and `undefined` leaves it alone. Without
+ * this, a nested partial patch (what `EntityState.save()` sends) would replace
+ * the whole nested object in the local copy. Returns a new object; neither
+ * argument is mutated.
+ */
+function mergePatch(current: unknown, next: unknown): unknown {
+	if (next === undefined) return current;
+	if (
+		typeof current !== 'object' ||
+		current === null ||
+		Array.isArray(current) ||
+		typeof next !== 'object' ||
+		Array.isArray(next) ||
+		next === null ||
+		current instanceof ArrayBuffer ||
+		ArrayBuffer.isView(current) ||
+		next instanceof ArrayBuffer ||
+		ArrayBuffer.isView(next)
+	) {
+		return next;
+	}
+	const merged: Record<string, unknown> = { ...(current as Record<string, unknown>) };
+	for (const [key, value] of Object.entries(next)) {
+		merged[key] = mergePatch(merged[key], value);
+	}
+	return merged;
+}
+
+/** {@link mergePatch} for a whole row. */
+function mergeRow(
+	current: Record<string, unknown> | undefined,
+	patch: Record<string, unknown>,
+): Record<string, unknown> {
+	return mergePatch(current ?? {}, patch) as Record<string, unknown>;
+}
+
+/** A server can ask for any delay; past this the outbox retries anyway. */
+const MAX_RETRY_AFTER_MS = 5 * 60_000;
+
+/**
+ * The delay a `Retry-After` header asks for, in ms — delta-seconds or an
+ * HTTP date, clamped to {@link MAX_RETRY_AFTER_MS}. `undefined` when absent or
+ * unparseable.
+ */
+function retryAfterMs(response: Response): number | undefined {
+	const header = response.headers.get('Retry-After');
+	if (!header) return undefined;
+	const seconds = Number(header);
+	if (Number.isFinite(seconds))
+		return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, seconds * 1000));
+	const at = Date.parse(header);
+	return Number.isNaN(at)
+		? undefined
+		: Math.min(MAX_RETRY_AFTER_MS, Math.max(0, at - Date.now()));
+}
+
+/** The `updated_at` a document carries, if it carries a usable one. */
+function updatedAtOf(
+	doc: Record<string, unknown> | undefined | null,
+): number | undefined {
+	const value = doc?.updated_at;
+	return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
 /** A structured-cloneable error payload for a subscription callback. */
 function searchErrorPayload(error: unknown): NonNullable<WorkerSearchResult['error']> {
 	// A transferable error carries a JSON envelope as its message; decode it so
@@ -507,6 +620,25 @@ export class DatabaseWorker {
 	#wiped = false;
 	/** Cross-worker invalidation channel (dedicated-Worker fallback, §7.6). */
 	#channel: BroadcastChannel | null = null;
+	/**
+	 * Bumped on every `db_name` switch (and on wipe/destroy). Every async path
+	 * captures it on entry and re-checks it after each await: a mismatch means
+	 * `#db`, `#store` and `#entities` now belong to another scope, and the call
+	 * abandons its work instead of writing one org's rows into another's
+	 * database.
+	 */
+	#scope = 0;
+	/** The scope the in-flight sync belongs to. */
+	#sync_scope = 0;
+	/** Main-thread listeners for {@link EntityChangeBatch}es. */
+	#entity_listeners: PortListener<(changes: EntityChangeBatch[]) => void>[] = [];
+	#listener_counter = 0;
+	/**
+	 * Recent deletes, `type/id` → the deleted row's last known `updated_at`
+	 * (or the wall clock when it was never indexed) and when it was recorded.
+	 * A write no newer than its tombstone is a stale echo of the deleted row.
+	 */
+	#tombstones = new Map<string, { updated_at: number; at: number }>();
 	/** Identifies this worker instance on {@link #channel}. */
 	readonly #instance_id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
@@ -524,11 +656,34 @@ export class DatabaseWorker {
 		// un-persisted cursor state) while another tab's sync loop is mid-flight.
 		// A server-only worker (IDB unavailable) is initialized too — retrying
 		// the open on every connecting tab buys nothing.
-		if ((this.#db || this.#idb_unavailable) && this.#db_name === config.db_name) return;
+		if ((this.#db || this.#idb_unavailable) && this.#db_name === config.db_name) {
+			// A client initializing (a tab opening, a sign-in) may carry a new
+			// session: lift a 401 pause and try the queue again.
+			void this.#outbox?.resume();
+			return;
+		}
 
 		// Switching scope (different db_name): tear down the previous state
 		// cleanly. This applies to ALL tabs sharing the worker — a scope switch
 		// (e.g. changing orgs) is a global decision, not a per-tab one.
+		if (this.#db_name !== undefined && this.#db_name !== config.db_name) {
+			// Synchronously, before any await: from here on every in-flight path
+			// of the old scope sees the mismatch at its next checkpoint.
+			this.#scope++;
+			// Subscribers and listeners registered against the old scope would be
+			// answered from the new one. A client's outbox and entity-change
+			// listeners re-register in its `init()`, and the client restarts
+			// its live list handles once that `init()` completes.
+			this.#search_subscribers = [];
+			this.#outbox_listeners = [];
+			this.#entity_listeners = [];
+			this.#stopLivenessSweep();
+			this.#pending_notify.clear();
+			this.#tombstones.clear();
+			// A queue drain of the old scope must not keep sending the old rows.
+			this.#outbox?.stop();
+			this.#outbox = null;
+		}
 		if (this.#db) {
 			this.#db.close();
 			this.#db = null;
@@ -665,14 +820,18 @@ export class DatabaseWorker {
 				getDatabase: () => this.#db,
 				send: (row) => this.#sendQueued(row),
 				onChange: (snapshot) => this.#publishOutbox(snapshot),
-				onFailed: (operation) => this.#outbox_failed_listener?.(operation),
+				onFailed: (operation) => {
+					void this.#undoRejected(operation);
+					this.#publishFailed(operation);
+				},
 				scheduler: config.outbox_scheduler,
 			});
 			await this.#outbox.hydrate();
 			this.#outbox.start();
 			this.#attachOnlineListener();
-			// A reload with a non-empty queue must not wait for the 30s tick.
-			void this.#outbox.drain();
+			// A reload with a non-empty queue must not wait for the 30s tick. An
+			// `init()` also lifts a 401 pause (it may follow a sign-in).
+			void this.#outbox.resume();
 		}
 
 		// Sync is NOT awaited here — the main thread controls sync lifecycle
@@ -684,8 +843,8 @@ export class DatabaseWorker {
 
 	/** The durable mutation queue, or `null` when `offline` was not enabled. */
 	#outbox: Outbox | null = null;
-	#outbox_listener: ((snapshot: OutboxSnapshot) => void) | null = null;
-	#outbox_failed_listener: ((operation: FailedOperation) => void) | null = null;
+	/** One per connected client (port); dead ports are dropped by the sweep. */
+	#outbox_listeners: OutboxListener[] = [];
 	#online_listener_attached = false;
 
 	/** Whether mutations are queued rather than sent straight through. */
@@ -694,27 +853,80 @@ export class DatabaseWorker {
 	}
 
 	/**
-	 * Register the main thread's reactive mirror. Comlink proxies both
-	 * callbacks; the current snapshot is pushed immediately so a late subscriber
-	 * (a tab that connected to an already-running SharedWorker) is not blank
-	 * until the next change.
+	 * Register a main thread's reactive mirror. Every connected client gets its
+	 * own listener (a SharedWorker serves many tabs), so the result carries an
+	 * id for {@link unsubscribeOutbox}. Comlink proxies the callbacks; the
+	 * current snapshot comes back immediately so a late subscriber (a tab that
+	 * connected to an already-running SharedWorker) is not blank until the next
+	 * change. `ping` is the liveness probe the dead-port sweep uses.
 	 */
 	async subscribeOutbox(
 		on_change: (snapshot: OutboxSnapshot) => void,
 		on_failed?: (operation: FailedOperation) => void,
-	): Promise<OutboxSnapshot | undefined> {
-		this.#outbox_listener = on_change;
-		this.#outbox_failed_listener = on_failed ?? null;
-		return this.#outbox?.snapshot();
+		ping?: () => unknown,
+	): Promise<{ id: string; snapshot: OutboxSnapshot | undefined }> {
+		const id = `outbox_${++this.#listener_counter}`;
+		this.#outbox_listeners.push({ id, callback: on_change, on_failed, ping });
+		this.#startLivenessSweep();
+		return { id, snapshot: this.#outbox?.snapshot() };
+	}
+
+	async unsubscribeOutbox(id: string): Promise<void> {
+		this.#outbox_listeners = this.#outbox_listeners.filter((l) => l.id !== id);
 	}
 
 	#publishOutbox(snapshot: OutboxSnapshot): void {
 		if (this.#wiped) return;
-		try {
-			this.#outbox_listener?.(snapshot);
-		} catch {
-			// A dead Comlink proxy (the tab closed) must never break a drain.
-			this.#outbox_listener = null;
+		for (const listener of this.#outbox_listeners) {
+			try {
+				listener.callback(snapshot);
+			} catch {
+				// A dead Comlink proxy (the tab closed) must never break a drain;
+				// the liveness sweep removes it.
+			}
+		}
+	}
+
+	#publishFailed(operation: FailedOperation): void {
+		if (this.#wiped) return;
+		for (const listener of this.#outbox_listeners) {
+			try {
+				listener.on_failed?.(operation);
+			} catch {
+				// A dead proxy: see #publishOutbox.
+			}
+		}
+	}
+
+	/**
+	 * Register a main thread for {@link EntityChangeBatch}es — the ids whose
+	 * cached row the worker dropped because the server's state moved on.
+	 */
+	async subscribeEntityChanges(
+		callback: (changes: EntityChangeBatch[]) => void,
+		ping?: () => unknown,
+	): Promise<string> {
+		const id = `entity_${++this.#listener_counter}`;
+		if (this.#wiped) return id;
+		this.#entity_listeners.push({ id, callback, ping });
+		this.#startLivenessSweep();
+		return id;
+	}
+
+	async unsubscribeEntityChanges(id: string): Promise<void> {
+		this.#entity_listeners = this.#entity_listeners.filter((l) => l.id !== id);
+	}
+
+	#publishEntityChanges(changes: EntityChangeBatch[]): void {
+		if (this.#wiped) return;
+		const batch = changes.filter((change) => change.ids.length > 0);
+		if (batch.length === 0) return;
+		for (const listener of this.#entity_listeners) {
+			try {
+				listener.callback(batch);
+			} catch {
+				// see #publishOutbox
+			}
 		}
 	}
 
@@ -722,9 +934,13 @@ export class DatabaseWorker {
 		return this.#outbox?.snapshot();
 	}
 
-	/** Ask the queue to drain now — reconnect, app foreground, a manual retry. */
+	/**
+	 * Ask the queue to drain now — reconnect, app foreground, a manual retry.
+	 * An explicit request also lifts a 401 pause: it is the app (or the
+	 * user coming back) saying the session may be good again.
+	 */
 	async drainOutbox(): Promise<void> {
-		await this.#outbox?.drain();
+		await this.#outbox?.resume();
 	}
 
 	async retryFailed(op_id: string): Promise<boolean> {
@@ -746,7 +962,7 @@ export class DatabaseWorker {
 		};
 		if (typeof scope.addEventListener !== 'function') return;
 		scope.addEventListener('online', () => {
-			void this.#outbox?.drain();
+			void this.#outbox?.resume();
 		});
 		this.#online_listener_attached = true;
 	}
@@ -759,6 +975,7 @@ export class DatabaseWorker {
 	 * server. This is the only place the outbox touches the network.
 	 */
 	async #sendQueued(row: OutboxRow): Promise<SendResult> {
+		const scope = this.#scope;
 		const base = `/api/${row.entity_type}`;
 		const headers: Record<string, string> = { 'Operation-ID': row.op_id };
 		let response: Response;
@@ -788,7 +1005,11 @@ export class DatabaseWorker {
 			const entity = (await response.json().catch(() => undefined)) as
 				| Record<string, unknown>
 				| undefined;
-			if (entity) await this.#applyServerEcho(row.entity_type, entity);
+			// The row landed on the server either way; only the local echo is
+			// skipped when the worker has moved to another scope meanwhile.
+			if (entity && scope === this.#scope) {
+				await this.#applyServerEcho(row.entity_type, entity, scope);
+			}
 			return { ok: true, entity };
 		}
 
@@ -797,6 +1018,21 @@ export class DatabaseWorker {
 		// route 404s before dedupe can answer — would sit in `failed` forever
 		// describing a state that already holds.
 		if (row.operation === 'delete' && response.status === 404) return { ok: true };
+
+		// The session, not the mutation: an expired login. Hold the queue rather
+		// than throw away edits the user is entitled to make once they sign back
+		// in. A 403 is not treated this way: it can mean "this row is not yours",
+		// which no sign-in fixes, and pausing on it would block every later write.
+		if (response.status === 401) {
+			return { ok: false, retry: false, paused: 'auth', status: response.status };
+		}
+
+		// Request Timeout, Too Early, Too Many Requests: 4xx by number, but they
+		// describe the moment, not the mutation — the same request can succeed
+		// later.
+		if (response.status === 408 || response.status === 425 || response.status === 429) {
+			return { ok: false, retry: true, retry_after_ms: retryAfterMs(response) };
+		}
 
 		if (response.status >= 400 && response.status < 500) {
 			const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
@@ -819,23 +1055,86 @@ export class DatabaseWorker {
 	async #applyServerEcho(
 		entity_type: string,
 		entity: Record<string, unknown>,
+		scope: number,
 	): Promise<void> {
 		const state = this.#entities[entity_type];
 		if (!state) return;
+		const id = entity[state.primary_key] as string | number;
 		if (this.#acceptsLocalWrites(entity_type)) {
 			const applied = await this.#indexEntity(entity_type, entity);
+			if (scope !== this.#scope) return;
 			if (!applied) this.#recoverDroppedIndexWrite(entity_type, entity);
 			this.#notifySubscribers([entity_type]);
 		}
 		if (this.#cachesEntities(entity_type) && this.#db) {
-			const id = entity[state.primary_key] as string | number;
 			await idbPut(this.#db, 'entities', `${entity_type}/${id}`, {
 				entity_type,
 				id,
 				data: entity,
 				updated_at: Date.now(),
 			} satisfies CachedEntity);
+			if (scope !== this.#scope) return;
 		}
+		// The optimistic projection `db.get` readers hold is now superseded by
+		// the server's row (defaults, derived fields, the real `created_at`).
+		this.#publishEntityChanges([{ entity_type, ids: [id] }]);
+	}
+
+	/**
+	 * Undo the optimistic effect of a queued mutation the server refused for
+	 * good. A rejected create's row never existed; a rejected update or delete
+	 * left the local copy describing a state the server never reached — so the
+	 * server's row is fetched back into the index (or the row removed when the
+	 * server no longer has it). The cached entity is dropped either way, and
+	 * list and `db.get` readers are told.
+	 *
+	 * Best effort: a refetch that fails on the network leaves the index as it
+	 * is, and the next sync settles the row.
+	 */
+	async #undoRejected(operation: FailedOperation): Promise<void> {
+		const scope = this.#scope;
+		const { entity_type, id } = operation;
+		const state = this.#entities[entity_type];
+		if (!state || this.#wiped) return;
+		try {
+			if (state.cache_enabled && this.#db) {
+				await idbDelete(this.#db, 'entities', `${entity_type}/${id}`);
+				if (scope !== this.#scope) return;
+			}
+			if (operation.operation === 'create') {
+				await this.#removeFromIndex(entity_type, id);
+			} else {
+				const response = await fetch(`/api/${entity_type}/${id}`);
+				if (scope !== this.#scope) return;
+				if (response.status === 404) {
+					await this.#removeFromIndex(entity_type, id);
+				} else if (response.ok) {
+					const row = (await response.json()) as Record<string, unknown>;
+					if (scope !== this.#scope) return;
+					if (this.#acceptsLocalWrites(entity_type)) {
+						await this.#indexEntity(entity_type, row);
+					}
+				} else {
+					return;
+				}
+			}
+		} catch (error) {
+			console.error(`[database] could not roll back ${entity_type}/${id}`, error);
+			return;
+		}
+		if (scope !== this.#scope) return;
+		this.#notifySubscribers([entity_type]);
+		this.#publishEntityChanges([{ entity_type, ids: [id] }]);
+	}
+
+	/**
+	 * A write just succeeded with the session's credentials, so a 401 pause on
+	 * the outbox no longer describes reality. Reads do not count: an app whose
+	 * reads are public would otherwise resume (and be refused again) on every
+	 * read.
+	 */
+	#authenticated(): void {
+		if (this.#outbox?.paused) void this.#outbox.resume();
 	}
 
 	/**
@@ -848,12 +1147,13 @@ export class DatabaseWorker {
 	 * outbox is the newer truth for exactly the rows it names, so it is layered
 	 * back on after every commit.
 	 */
-	async #reapplyPending(entity_types: readonly string[]): Promise<void> {
+	async #reapplyPending(entity_types: readonly string[], scope: number): Promise<void> {
 		if (!this.#outbox || entity_types.length === 0) return;
 		const rows = await this.#outbox.pending(entity_types);
-		if (rows.length === 0) return;
+		if (rows.length === 0 || scope !== this.#scope) return;
 		const touched = new Set<string>();
 		for (const row of rows) {
+			if (scope !== this.#scope) return;
 			if (!this.#acceptsLocalWrites(row.entity_type)) continue;
 			const state = this.#entities[row.entity_type];
 			if (!state) continue;
@@ -863,6 +1163,7 @@ export class DatabaseWorker {
 				continue;
 			}
 			const current = await this.#indexedDocument(row.entity_type, row.id);
+			if (scope !== this.#scope) return;
 			const merged =
 				row.operation === 'create'
 					? {
@@ -872,10 +1173,11 @@ export class DatabaseWorker {
 							created_at: row.created_at,
 							updated_at: row.created_at,
 						}
-					: { [state.primary_key]: row.id, ...current, ...row.patch };
+					: mergeRow({ [state.primary_key]: row.id, ...current }, row.patch ?? {});
 			await this.#indexEntity(row.entity_type, merged);
 			touched.add(row.entity_type);
 		}
+		if (scope !== this.#scope) return;
 		if (touched.size > 0) this.#notifySubscribers([...touched]);
 	}
 
@@ -1089,6 +1391,7 @@ export class DatabaseWorker {
 	async #applyRemoteInvalidation(entity_types: string[]): Promise<void> {
 		const known = entity_types.filter((entity_type) => this.#entities[entity_type]);
 		if (known.length === 0) return;
+		const scope = this.#scope;
 		// Cheap full drop: the peer's writes may have added/removed dictionary
 		// tokens this instance cached in memory. The next query reloads from IDB.
 		this.#store?.clearDictionaryCache();
@@ -1099,6 +1402,7 @@ export class DatabaseWorker {
 				const meta = await idbGet<SyncMeta>(this.#db, 'sync_meta', entity_type).catch(
 					() => undefined,
 				);
+				if (scope !== this.#scope || !this.#db) return;
 				const state = this.#entities[entity_type];
 				if (!meta || !state || meta.last_synced_at <= state.last_synced_at) continue;
 				state.start_updated_at = meta.start_updated_at;
@@ -1133,6 +1437,11 @@ export class DatabaseWorker {
 	async wipe(): Promise<void> {
 		// 1. Silence — synchronously, before any await.
 		this.#wiped = true;
+		// In-flight CRUD and queries of the wiped session must not write into
+		// the database a later sign-in creates under the same name.
+		this.#scope++;
+		this.#entity_listeners = [];
+		this.#tombstones.clear();
 		// The queue's database is about to be deleted; a drain mid-wipe would
 		// resurrect rows into a store that no longer exists.
 		this.#outbox?.stop();
@@ -1166,8 +1475,12 @@ export class DatabaseWorker {
 		this.#reopen_promise = null;
 		this.#reopen_failed_at = 0;
 
+		// Bounded like the sibling deletes: a peer connection that never
+		// releases (a tab that is not listening for `versionchange`) must not
+		// hang sign-out. The delete request stays queued and completes once
+		// that connection closes.
 		if (this.#db_name && !this.#idb_unavailable) {
-			await deleteDatabase(this.#db_name, this.#idb_factory);
+			await deleteDatabase(this.#db_name, this.#idb_factory, SIBLING_DELETE_TIMEOUT_MS);
 		}
 	}
 
@@ -1178,6 +1491,9 @@ export class DatabaseWorker {
 	 */
 	#applyRemoteWipe(): void {
 		this.#wiped = true;
+		this.#scope++;
+		this.#entity_listeners = [];
+		this.#tombstones.clear();
 		this.#outbox?.stop();
 		this.#outbox = null;
 		this.#search_subscribers = [];
@@ -1198,10 +1514,12 @@ export class DatabaseWorker {
 	}
 
 	async destroy(): Promise<void> {
+		this.#scope++;
 		this.#outbox?.stop();
 		this.#outbox = null;
-		this.#outbox_listener = null;
-		this.#outbox_failed_listener = null;
+		this.#outbox_listeners = [];
+		this.#entity_listeners = [];
+		this.#tombstones.clear();
 		this.#search_subscribers = [];
 		this.#stopLivenessSweep();
 		this.#store = null;
@@ -1225,11 +1543,17 @@ export class DatabaseWorker {
 		if (this.#wiped) return;
 		// Single-flight: concurrent sync calls (e.g. several tabs sharing this
 		// worker) would interleave cursor updates and corrupt pagination state.
-		if (this.#sync_in_flight) return this.#sync_in_flight;
-		this.#sync_in_flight = this.#syncSingleFlight(entity_types).finally(() => {
-			this.#sync_in_flight = null;
+		// A sync of a previous scope does not count — it bails at its next
+		// checkpoint, and the new scope's first sync must not wait it out.
+		if (this.#sync_in_flight && this.#sync_scope === this.#scope) {
+			return this.#sync_in_flight;
+		}
+		this.#sync_scope = this.#scope;
+		const run: Promise<void> = this.#syncSingleFlight(entity_types).finally(() => {
+			if (this.#sync_in_flight === run) this.#sync_in_flight = null;
 		});
-		return this.#sync_in_flight;
+		this.#sync_in_flight = run;
+		return run;
 	}
 
 	/**
@@ -1274,10 +1598,13 @@ export class DatabaseWorker {
 	 * re-fetched the same page forever.
 	 */
 	async #runSync(entity_types?: string[]): Promise<void> {
+		const scope = this.#scope;
+		/** Whether this run must stop: a wipe, or a switch to another scope. */
+		const abandoned = () => this.#wiped || scope !== this.#scope;
 		// A `versionchange` may have released the connection — try to reopen
 		// before giving up on the run.
 		await this.#ensureStore();
-		if (!this.#db) return;
+		if (abandoned() || !this.#db) return;
 
 		const types = entity_types ?? Object.keys(this.#entities);
 		if (types.length === 0) return;
@@ -1361,9 +1688,10 @@ export class DatabaseWorker {
 				return; // network error — leave state resumable; do NOT mark synced
 			}
 			if (!body) return;
-			// A wipe landed while the request was in flight — nothing this page
-			// carries may be written or notified about.
-			if (this.#wiped) return;
+			// A wipe or a scope switch landed while the request was in flight —
+			// nothing this page carries may be written or notified about: the
+			// stores and entity states now belong to another database.
+			if (abandoned()) return;
 
 			let any_changes = false;
 
@@ -1389,6 +1717,7 @@ export class DatabaseWorker {
 						entity_result.config,
 						entity_result.config_version,
 					);
+					if (abandoned()) return;
 					descending_request.add(entity_type);
 					changed.add(entity_type);
 				}
@@ -1413,7 +1742,7 @@ export class DatabaseWorker {
 					// the first one, so this runs at most once per revocation.
 					if (newly_denied) {
 						await this.#purgeDeniedEntity(entity_type);
-						if (this.#wiped) return;
+						if (abandoned()) return;
 						changed.add(entity_type);
 					}
 					continue;
@@ -1431,21 +1760,61 @@ export class DatabaseWorker {
 				}
 				state.deferred = false;
 
-				if (!this.#store) {
+				const store = this.#store;
+				if (!store) {
 					done.add(entity_type);
 					continue;
 				}
 
+				// Created and updated are the same operation for the index. The wire's
+				// document is indexed VERBATIM (§7.0) — no client-side re-projection,
+				// no type guarding, nothing that can throw and drop a page's tail.
+				const inserts = [
+					...(entity_result.created ?? []),
+					...(entity_result.updated ?? []),
+				] as Record<string, unknown>[];
+
+				// What is indexed right now for this page's rows: a websocket push
+				// may already have delivered a newer version than this page carries,
+				// and the page must not roll it back.
+				const insert_ids = inserts
+					.map((doc) => doc[state.primary_key])
+					.filter((id) => id !== undefined && id !== null)
+					.map(String);
+				let current = new Map<string, { sparse_doc: Record<string, unknown> }>();
+				if (insert_ids.length > 0) {
+					try {
+						current = await store.getDocs(entity_type, insert_ids);
+					} catch {
+						// Unreadable means "nothing to compare against" — the page wins.
+					}
+					if (abandoned()) return;
+				}
+				// Rows with mutations still in the outbox: the page predates them.
+				// Their cached entity (which carries the local edit) stays and no
+				// reader is told to refetch; `#reapplyPending` below restores the
+				// edit in the index.
+				const queued = new Set<string>();
+				if (this.#outbox && inserts.length > 0) {
+					for (const row of await this.#outbox.pending([entity_type])) {
+						queued.add(String(row.id));
+					}
+					if (abandoned()) return;
+				}
+
 				// One transaction per entity per page: the documents this page
-				// delivers, the entity-cache rows a delete invalidates, and the sync
+				// delivers, the entity-cache rows it invalidates, and the sync
 				// cursor that accounts for all of it commit or abort together. That
 				// is the §7.6 invariant — the synced window can never outrun the
 				// persisted index — and it now holds per page rather than on a
 				// doubling save schedule, because there is no snapshot to serialize.
 				const writes: DocWrite[] = [];
 				const extra_ops: ExtraStoreOp[] = [];
+				/** Rows whose cached entity this page drops — `db.get` readers refetch. */
+				const touched: (string | number)[] = [];
 				for (const id of entity_result.deleted ?? []) {
 					writes.push({ entity_type, doc_id: String(id), sparse_doc: null });
+					touched.push(id);
 					// A row deleted on another device must not keep being served by get()
 					if (state.cache_enabled) {
 						extra_ops.push({
@@ -1455,13 +1824,6 @@ export class DatabaseWorker {
 						});
 					}
 				}
-				// Created and updated are the same operation for the index. The wire's
-				// document is indexed VERBATIM (§7.0) — no client-side re-projection,
-				// no type guarding, nothing that can throw and drop a page's tail.
-				const inserts = [
-					...(entity_result.created ?? []),
-					...(entity_result.updated ?? []),
-				] as Record<string, unknown>[];
 				for (const doc of inserts) {
 					const doc_id = doc[state.primary_key];
 					if (doc_id === undefined || doc_id === null) {
@@ -1470,7 +1832,22 @@ export class DatabaseWorker {
 						);
 						continue;
 					}
+					if (this.#isStaleWrite(entity_type, doc_id as string | number, doc, current)) {
+						continue;
+					}
 					writes.push({ entity_type, doc_id: String(doc_id), sparse_doc: doc });
+					if (queued.has(String(doc_id))) continue;
+					touched.push(doc_id as string | number);
+					// The cached full row predates this change. Dropping it in the same
+					// transaction means `get()` can never serve the old row once the
+					// index (and every list) shows the new one.
+					if (state.cache_enabled) {
+						extra_ops.push({
+							store: 'entities',
+							action: 'delete',
+							key: `${entity_type}/${doc_id}`,
+						});
+					}
 				}
 
 				const had_changes =
@@ -1500,11 +1877,11 @@ export class DatabaseWorker {
 					}),
 				});
 
-				// Re-check at every await boundary: a wipe mid-page must stop the
-				// loop before the next write or notification.
-				if (this.#wiped) return;
+				// Re-check at every await boundary: a wipe or scope switch mid-page
+				// must stop the loop before the next write or notification.
+				if (abandoned()) return;
 				try {
-					await this.#store.applyWrites(writes, { extra_ops });
+					await store.applyWrites(writes, { extra_ops });
 				} catch (error) {
 					// The page did not land. The in-memory window is still the persisted
 					// one, so the next run re-requests exactly this page.
@@ -1514,6 +1891,17 @@ export class DatabaseWorker {
 					);
 					return;
 				}
+				if (abandoned()) return;
+				// The page's upper bound is on the server's clock and no earlier than
+				// any delete it carries, so it orders against later pushes exactly.
+				for (const id of entity_result.deleted ?? []) {
+					this.#rememberDelete(
+						entity_type,
+						id,
+						entity_result.end_updated_at || undefined,
+					);
+				}
+				this.#publishEntityChanges([{ entity_type, ids: touched }]);
 
 				state.start_updated_at = next_start;
 				state.end_updated_at = next_end;
@@ -1556,7 +1944,7 @@ export class DatabaseWorker {
 			if (pages_without_changes >= 2) break;
 		}
 
-		if (this.#wiped) return;
+		if (abandoned()) return;
 
 		// Only entities that are confirmed caught up are marked as synced
 		for (const t of caught_up) {
@@ -1567,12 +1955,14 @@ export class DatabaseWorker {
 		// last committed page (the backfill-complete sentinel above), never behind.
 		const persist_types = types.filter((t) => this.#entities[t]);
 		await this.#persistSyncState(persist_types);
+		if (abandoned()) return;
 
 		// The server's answer predates everything still in the outbox, so a
 		// synced page would otherwise erase local edits until the queue drains.
 		// Layered back on BEFORE the notifications, so subscribers never observe
 		// the intermediate state.
-		if (changed.size > 0) await this.#reapplyPending([...changed]);
+		if (changed.size > 0) await this.#reapplyPending([...changed], scope);
+		if (abandoned()) return;
 
 		// Peer workers over the same database (dedicated-Worker fallback) must
 		// drop their dictionary caches and re-run their subscribers too.
@@ -1598,6 +1988,7 @@ export class DatabaseWorker {
 		const state = this.#entities[entity_type];
 		if (!state) throw unknownEntityType(entity_type);
 		if (this.#outbox) return this.#createQueued(entity_type, data, state);
+		const scope = this.#scope;
 
 		const response = await fetch(`/api/${entity_type}`, {
 			method: 'POST',
@@ -1607,7 +1998,11 @@ export class DatabaseWorker {
 		if (!response.ok) {
 			throw await transferableFromResponse(response, `Create ${entity_type} failed`);
 		}
+		this.#authenticated();
 		const server_entity = (await response.json()) as Record<string, unknown>;
+		// The row exists on the server regardless; only the local mirror of a
+		// scope this worker has since left must stay untouched.
+		if (scope !== this.#scope) return server_entity;
 
 		// Index the new row optimistically (the sync echo replaces this document
 		// with the server's own sparse projection). The server has already
@@ -1616,6 +2011,7 @@ export class DatabaseWorker {
 		// the row is invisible to local search until the next app-driven sync.
 		if (this.#acceptsLocalWrites(entity_type)) {
 			const applied = await this.#indexEntity(entity_type, server_entity);
+			if (scope !== this.#scope) return server_entity;
 			if (!applied) this.#recoverDroppedIndexWrite(entity_type, server_entity);
 			this.#notifySubscribers([entity_type]);
 		}
@@ -1637,6 +2033,10 @@ export class DatabaseWorker {
 	/**
 	 * Get — returns IDB cache with background refresh.
 	 *
+	 * Resolves `undefined` when the server answers 404 (the row does not
+	 * exist). Any other failed response rejects with a transferable
+	 * `DelightError` carrying its status.
+	 *
 	 * Pass `skip_background_refresh: true` when the caller trusts that its
 	 * IDB is being kept current through another channel (e.g. a live
 	 * websocket). In that mode we still return the cached row immediately
@@ -1653,6 +2053,7 @@ export class DatabaseWorker {
 	): Promise<Record<string, unknown> | undefined> {
 		const state = this.#entities[entity_type];
 		if (!state) throw unknownEntityType(entity_type);
+		const scope = this.#scope;
 
 		// Try IDB cache first (unless force_refresh)
 		if (!force_refresh && state.cache_enabled && this.#db) {
@@ -1662,6 +2063,9 @@ export class DatabaseWorker {
 				`${entity_type}/${id}`,
 			);
 			if (cached?.data) {
+				// Read from the database the call started in; returned as is,
+				// but a scope that has since moved on starts no refresh into it.
+				if (scope !== this.#scope) return cached.data;
 				// Only background refresh if stale and not already in-flight,
 				// and only when the caller hasn't opted out.
 				if (!skip_background_refresh) {
@@ -1689,17 +2093,20 @@ export class DatabaseWorker {
 		const state = this.#entities[entity_type];
 		if (!state) throw unknownEntityType(entity_type);
 		if (this.#outbox) return this.#updateQueued(entity_type, id, data, state);
+		const scope = this.#scope;
 
 		// Store the pre-update document for rollback — the indexed sparse doc,
 		// read straight out of the `docs` store by primary key.
 		let prev_doc: Record<string, unknown> | undefined;
 		if (this.#acceptsLocalWrites(entity_type)) {
 			prev_doc = await this.#indexedDocument(entity_type, id);
+			if (scope !== this.#scope) throw scopeChanged();
 
 			// Optimistic update
 			if (prev_doc) {
-				const optimistic = { ...prev_doc, ...data, updated_at: Date.now() };
+				const optimistic = { ...mergeRow(prev_doc, data), updated_at: Date.now() };
 				await this.#indexEntity(entity_type, optimistic);
+				if (scope !== this.#scope) throw scopeChanged();
 				this.#notifySubscribers([entity_type]);
 			}
 		}
@@ -1713,24 +2120,27 @@ export class DatabaseWorker {
 				body: JSON.stringify(data),
 			});
 			if (!response.ok) {
-				await this.#rollbackIndex(entity_type, id, prev_doc);
+				await this.#rollbackIndex(entity_type, id, prev_doc, scope);
 				throw await transferableFromResponse(
 					response,
 					`Update ${entity_type}/${id} failed`,
 				);
 			}
+			this.#authenticated();
 			server_entity = (await response.json()) as Record<string, unknown>;
 		} catch (error) {
 			if (DelightError.is(error)) throw error;
-			await this.#rollbackIndex(entity_type, id, prev_doc);
+			await this.#rollbackIndex(entity_type, id, prev_doc, scope);
 			throw error;
 		}
+		if (scope !== this.#scope) return server_entity;
 
 		// Replace the optimistic overlay with the server's own data. A failed
 		// local write here leaves the STALE optimistic document in local search —
 		// recover the same way applyExternalChange does.
 		if (this.#acceptsLocalWrites(entity_type)) {
 			const applied = await this.#indexEntity(entity_type, server_entity);
+			if (scope !== this.#scope) return server_entity;
 			if (!applied) this.#recoverDroppedIndexWrite(entity_type, server_entity);
 			this.#notifySubscribers([entity_type]);
 		}
@@ -1752,12 +2162,15 @@ export class DatabaseWorker {
 		const state = this.#entities[entity_type];
 		if (!state) throw unknownEntityType(entity_type);
 		if (this.#outbox) return this.#deleteQueued(entity_type, id, state);
+		const scope = this.#scope;
 
 		// Store for rollback, then remove optimistically
 		let prev_doc: Record<string, unknown> | undefined;
 		if (state.search_mode === 'client') {
 			prev_doc = await this.#indexedDocument(entity_type, id);
+			if (scope !== this.#scope) throw scopeChanged();
 			await this.#removeFromIndex(entity_type, id);
+			if (scope !== this.#scope) throw scopeChanged();
 			this.#notifySubscribers([entity_type]);
 		}
 
@@ -1767,17 +2180,20 @@ export class DatabaseWorker {
 				method: 'DELETE',
 			});
 			if (!response.ok) {
-				await this.#rollbackIndex(entity_type, id, prev_doc);
+				await this.#rollbackIndex(entity_type, id, prev_doc, scope);
 				throw await transferableFromResponse(
 					response,
 					`Delete ${entity_type}/${id} failed`,
 				);
 			}
+			this.#authenticated();
 		} catch (error) {
 			if (DelightError.is(error)) throw error;
-			await this.#rollbackIndex(entity_type, id, prev_doc);
+			await this.#rollbackIndex(entity_type, id, prev_doc, scope);
 			throw error;
 		}
+		if (scope !== this.#scope) return;
+		this.#rememberDelete(entity_type, id, updatedAtOf(prev_doc));
 
 		// Remove from IDB cache
 		if (state.cache_enabled && this.#db) {
@@ -1807,6 +2223,7 @@ export class DatabaseWorker {
 		data: Record<string, unknown>,
 		state: EntitySyncState,
 	): Promise<Record<string, unknown>> {
+		const scope = this.#scope;
 		const primary_key = state.primary_key;
 		const supplied = data[primary_key];
 		if (
@@ -1828,6 +2245,7 @@ export class DatabaseWorker {
 
 		if (this.#acceptsLocalWrites(entity_type)) {
 			await this.#indexEntity(entity_type, optimistic);
+			if (scope !== this.#scope) throw scopeChanged();
 			this.#notifySubscribers([entity_type]);
 		}
 		if (this.#cachesEntities(entity_type) && this.#db) {
@@ -1837,19 +2255,27 @@ export class DatabaseWorker {
 				data: optimistic,
 				updated_at: now,
 			} satisfies CachedEntity);
+			if (scope !== this.#scope) throw scopeChanged();
 		}
 
 		await this.#queue(entity_type, 'create', id, body, now);
 		return optimistic;
 	}
 
-	/** Update through the outbox — optimistic overlay first, queue second. */
+	/**
+	 * Update through the outbox — optimistic overlay first, queue second.
+	 *
+	 * Returns the cached row with the patch merged in. With no cached row it is
+	 * only the indexed projection plus the patch (or just the patch, for a table
+	 * the index does not hold): fields outside both are absent, not cleared.
+	 */
 	async #updateQueued(
 		entity_type: string,
 		id: string | number,
 		data: Record<string, unknown>,
 		state: EntitySyncState,
 	): Promise<Record<string, unknown>> {
+		const scope = this.#scope;
 		const now = Date.now();
 		let optimistic: Record<string, unknown> = {
 			...data,
@@ -1858,8 +2284,10 @@ export class DatabaseWorker {
 		};
 		if (this.#acceptsLocalWrites(entity_type)) {
 			const previous = await this.#indexedDocument(entity_type, id);
-			if (previous) optimistic = { ...previous, ...data, updated_at: now };
+			if (scope !== this.#scope) throw scopeChanged();
+			if (previous) optimistic = { ...mergeRow(previous, data), updated_at: now };
 			await this.#indexEntity(entity_type, optimistic);
+			if (scope !== this.#scope) throw scopeChanged();
 			this.#notifySubscribers([entity_type]);
 		}
 		if (this.#cachesEntities(entity_type) && this.#db) {
@@ -1868,14 +2296,28 @@ export class DatabaseWorker {
 				'entities',
 				`${entity_type}/${id}`,
 			).catch(() => undefined);
-			const merged = { ...cached?.data, ...optimistic };
-			await idbPut(this.#db, 'entities', `${entity_type}/${id}`, {
-				entity_type,
-				id,
-				data: merged,
-				updated_at: now,
-			} satisfies CachedEntity);
-			optimistic = merged;
+			if (scope !== this.#scope || !this.#db) throw scopeChanged();
+			// The cached row is the whole entity, so the patch merges into it
+			// directly; the index document is only the searchable projection.
+			// Without one, the projection plus the patch is missing every field
+			// the index does not hold: cached, `get()` would serve it as the
+			// whole entity. Left uncached, the next read fetches the server's row
+			// and applies the queued patch on top.
+			if (cached) {
+				const merged = {
+					...mergeRow(cached.data, data),
+					[state.primary_key]: id,
+					updated_at: now,
+				};
+				await idbPut(this.#db, 'entities', `${entity_type}/${id}`, {
+					entity_type,
+					id,
+					data: merged,
+					updated_at: now,
+				} satisfies CachedEntity);
+				if (scope !== this.#scope) throw scopeChanged();
+				optimistic = merged;
+			}
 		}
 
 		await this.#queue(entity_type, 'update', id, data, now);
@@ -1888,12 +2330,18 @@ export class DatabaseWorker {
 		id: string | number,
 		state: EntitySyncState,
 	): Promise<void> {
+		const scope = this.#scope;
 		if (this.#acceptsLocalWrites(entity_type)) {
+			const previous = await this.#indexedDocument(entity_type, id);
+			if (scope !== this.#scope) throw scopeChanged();
+			this.#rememberDelete(entity_type, id, updatedAtOf(previous));
 			await this.#removeFromIndex(entity_type, id);
+			if (scope !== this.#scope) throw scopeChanged();
 			this.#notifySubscribers([entity_type]);
 		}
 		if (state.cache_enabled && this.#db) {
 			await idbDelete(this.#db, 'entities', `${entity_type}/${id}`);
+			if (scope !== this.#scope) throw scopeChanged();
 		}
 		await this.#queue(entity_type, 'delete', id, undefined, Date.now());
 	}
@@ -1930,9 +2378,18 @@ export class DatabaseWorker {
 	 * event). Upserts/removes the single entity in the index + IDB and notifies
 	 * search subscribers — much cheaper than a full `sync([entity_type])`.
 	 *
-	 * If `data` is omitted for a create/update event, fetches just that
-	 * entity from the server. Returns the applied entity (or `undefined`
-	 * for deletes / when a fetch fails).
+	 * - With `sparse`, that document is indexed verbatim; with only `data`, the
+	 *   full entity is reshaped like `toSparse`.
+	 * - `data` refreshes the entity cache only for a row that is already
+	 *   cached — rows this client never read are not persisted — unless
+	 *   `read_by_caller` says the caller fetched the row itself. Without
+	 *   `data`, the cached row is dropped so the next read refetches it.
+	 * - With neither, just that entity is fetched from the server.
+	 * - A change older than what is already indexed (or than a recent delete)
+	 *   is ignored.
+	 *
+	 * Returns the applied entity, or `undefined` for deletes, events without
+	 * `data`, ignored stale events, and failed fetches.
 	 */
 	async applyExternalChange(
 		entity_type: string,
@@ -1940,9 +2397,11 @@ export class DatabaseWorker {
 		id: string | number,
 		data?: Record<string, unknown>,
 		sparse?: Record<string, unknown>,
+		read_by_caller = false,
 	): Promise<Record<string, unknown> | undefined> {
 		const state = this.#entities[entity_type];
 		if (!state) return undefined;
+		const scope = this.#scope;
 
 		// A row this device has queued changes for is one the server has not
 		// finished hearing about. Its broadcast is therefore stale by
@@ -1951,34 +2410,58 @@ export class DatabaseWorker {
 		if (this.#outbox && (await this.#hasQueuedMutation(entity_type, id))) {
 			return undefined;
 		}
+		if (scope !== this.#scope) return undefined;
 
 		if (event_type === 'delete') {
 			if (state.search_mode === 'client') {
+				const previous = await this.#indexedDocument(entity_type, id);
+				if (scope !== this.#scope) return undefined;
+				this.#rememberDelete(entity_type, id, updatedAtOf(previous));
 				await this.#removeFromIndex(entity_type, id);
+				if (scope !== this.#scope) return undefined;
+			} else {
+				this.#rememberDelete(entity_type, id, undefined);
 			}
 			if (state.cache_enabled && this.#db) {
 				await idbDelete(this.#db, 'entities', `${entity_type}/${id}`);
+				if (scope !== this.#scope) return undefined;
 			}
 			this.#notifySubscribers([entity_type]);
 			return undefined;
 		}
 
 		// create / update — need the entity data
-		let entity = data;
+		const entity = data;
 		if (!entity && !sparse) {
-			// Fall back to a single-entity fetch rather than a full-type sync
-			entity = await this.#fetchAndCache(entity_type, id);
-			// #fetchAndCache already updates the index + IDB + notifies
-			return entity;
+			// Fall back to a single-entity fetch rather than a full-type sync.
+			// #fetchAndCache already updates the index + IDB + notifies.
+			return this.#fetchAndCache(entity_type, id).catch(() => undefined);
 		}
 
-		if (entity && this.#cachesEntities(entity_type) && this.#db) {
-			await idbPut(this.#db, 'entities', `${entity_type}/${id}`, {
-				entity_type,
-				id,
-				data: entity,
-				updated_at: Date.now(),
-			} satisfies CachedEntity);
+		const index_doc = sparse ?? entity!;
+		const current = this.#store
+			? await this.#store.getDocs(entity_type, [String(id)]).catch(() => new Map())
+			: new Map();
+		if (scope !== this.#scope) return undefined;
+		if (this.#isStaleWrite(entity_type, id, index_doc, current)) return undefined;
+
+		if (state.cache_enabled && this.#db) {
+			if (entity && this.#cachesEntities(entity_type)) {
+				const row = {
+					entity_type,
+					id,
+					data: entity,
+					updated_at: Date.now(),
+				} satisfies CachedEntity;
+				if (read_by_caller)
+					await idbPut(this.#db, 'entities', `${entity_type}/${id}`, row);
+				else await idbPutIfPresent(this.#db, 'entities', `${entity_type}/${id}`, row);
+			} else {
+				// A change announced without its row: whatever is cached is now
+				// out of date, and the next read must go to the server for it.
+				await idbDelete(this.#db, 'entities', `${entity_type}/${id}`);
+			}
+			if (scope !== this.#scope) return undefined;
 		}
 
 		if (this.#acceptsLocalWrites(entity_type)) {
@@ -1986,12 +2469,12 @@ export class DatabaseWorker {
 			// that is exactly the document a sync page would deliver, so it is
 			// indexed verbatim. The full entity is the fallback for servers that
 			// don't send `sparse` yet, and is reshaped like `toSparse` would.
-			const index_doc = sparse ?? entity!;
 			const applied = sparse
 				? await this.#indexDocuments(entity_type, [
 						{ entity_type, doc_id: String(id), sparse_doc: sparse },
 					])
 				: await this.#indexEntity(entity_type, index_doc);
+			if (scope !== this.#scope) return undefined;
 			if (!applied) this.#recoverDroppedIndexWrite(entity_type, index_doc);
 		}
 
@@ -2013,9 +2496,11 @@ export class DatabaseWorker {
 		patch: Record<string, unknown>,
 	): Promise<boolean> {
 		if (!this.#acceptsLocalWrites(entity_type)) return false;
+		const scope = this.#scope;
 		const current = await this.#indexedDocument(entity_type, id);
-		if (!current) return false;
+		if (!current || scope !== this.#scope) return false;
 		const applied = await this.#indexEntity(entity_type, { ...current, ...patch });
+		if (scope !== this.#scope) return false;
 		this.#notifySubscribers([entity_type]);
 		return applied;
 	}
@@ -2046,10 +2531,14 @@ export class DatabaseWorker {
 	): Promise<WorkerSearchResult> {
 		const state = this.#entities[entity_type];
 		if (!state) throw unknownEntityType(entity_type);
+		const scope = this.#scope;
 
 		// A `versionchange` may have released the database — reopen before
 		// routing so one upgrade in another tab degrades one call at most.
 		await this.#ensureStore();
+		// The store reopened under another scope's database: this query's
+		// entity state no longer describes it.
+		if (scope !== this.#scope) throw scopeChanged();
 		if (!this.#routesToClient(state, query)) {
 			return this.#serverSearch(entity_type, query, allow_cached);
 		}
@@ -2252,6 +2741,9 @@ export class DatabaseWorker {
 				error: searchErrorPayload(error),
 			};
 		}
+		// Dropped meanwhile (unsubscribed, a scope switch, a wipe): the result
+		// belongs to nobody.
+		if (!this.#search_subscribers.some((sub) => sub.id === id)) return id;
 		try {
 			callback(result);
 		} catch {
@@ -2285,6 +2777,7 @@ export class DatabaseWorker {
 				error: searchErrorPayload(error),
 			};
 		}
+		if (!this.#search_subscribers.includes(sub)) return;
 		try {
 			sub.callback(result);
 		} catch {
@@ -2297,7 +2790,7 @@ export class DatabaseWorker {
 		this.#search_subscribers = this.#search_subscribers.filter(
 			(s) => s.id !== subscriber_id,
 		);
-		if (this.#search_subscribers.length === 0) this.#stopLivenessSweep();
+		if (!this.#hasPortListeners()) this.#stopLivenessSweep();
 	}
 
 	/**
@@ -2308,8 +2801,17 @@ export class DatabaseWorker {
 	 * close event). The sweep pings each subscriber's dedicated ping proxy; a
 	 * ping into a dead port never settles, so a timeout means the tab is gone.
 	 */
+	/** Whether anything registered over a port is left for the sweep to probe. */
+	#hasPortListeners(): boolean {
+		return (
+			this.#search_subscribers.length > 0 ||
+			this.#outbox_listeners.length > 0 ||
+			this.#entity_listeners.length > 0
+		);
+	}
+
 	#startLivenessSweep(): void {
-		if (this.#liveness_timer !== null || this.#search_subscribers.length === 0) return;
+		if (this.#liveness_timer !== null || !this.#hasPortListeners()) return;
 		const timer = setInterval(() => {
 			void this.#sweepDeadSubscribers();
 		}, SUBSCRIBER_SWEEP_MS);
@@ -2325,13 +2827,17 @@ export class DatabaseWorker {
 	}
 
 	async #sweepDeadSubscribers(): Promise<void> {
-		if (this.#wiped || this.#search_subscribers.length === 0) {
+		if (this.#wiped || !this.#hasPortListeners()) {
 			this.#stopLivenessSweep();
 			return;
 		}
 		// Subscribers without a ping proxy (older clients) cannot be probed and
 		// are never dropped — the pre-sweep behavior for them, no worse.
-		const probed = this.#search_subscribers.filter((sub) => sub.ping);
+		const probed: { id: string; ping?: () => unknown }[] = [
+			...this.#search_subscribers,
+			...this.#outbox_listeners,
+			...this.#entity_listeners,
+		].filter((sub) => sub.ping);
 		const dead = new Set<string>();
 		await Promise.all(
 			probed.map(async (sub) => {
@@ -2355,13 +2861,112 @@ export class DatabaseWorker {
 			this.#search_subscribers = this.#search_subscribers.filter(
 				(sub) => !dead.has(sub.id),
 			);
+			this.#outbox_listeners = this.#outbox_listeners.filter((l) => !dead.has(l.id));
+			this.#entity_listeners = this.#entity_listeners.filter((l) => !dead.has(l.id));
 		}
-		if (this.#search_subscribers.length === 0) this.#stopLivenessSweep();
+		if (!this.#hasPortListeners()) this.#stopLivenessSweep();
 	}
 
 	// -----------------------------------------------------------------------
 	// Private helpers
 	// -----------------------------------------------------------------------
+
+	/**
+	 * Whether an incoming server version of a row is older than what this
+	 * worker already holds for it — so writing it would roll the row back.
+	 *
+	 * Sync pages and websocket pushes travel separately and land in any order.
+	 * Two checks: against the indexed document's `updated_at` (`current` is a
+	 * prefetched lookup when the caller has one), and against a recent delete,
+	 * which a page fetched before the delete would otherwise resurrect. A
+	 * write without an `updated_at` cannot be ordered and is let through.
+	 */
+	#isStaleWrite(
+		entity_type: string,
+		id: string | number,
+		incoming: Record<string, unknown>,
+		current: Map<string, { sparse_doc: Record<string, unknown> }>,
+	): boolean {
+		const incoming_at = updatedAtOf(incoming);
+		if (incoming_at === undefined) return false;
+		const indexed_at = updatedAtOf(current.get(String(id))?.sparse_doc);
+		if (indexed_at !== undefined && incoming_at < indexed_at) return true;
+		const key = `${entity_type}/${id}`;
+		const tombstone = this.#tombstones.get(key);
+		if (!tombstone) return false;
+		if (Date.now() - tombstone.at > TOMBSTONE_TTL_MS) {
+			this.#tombstones.delete(key);
+			return false;
+		}
+		return incoming_at <= tombstone.updated_at;
+	}
+
+	/**
+	 * Remember a delete for {@link TOMBSTONE_TTL_MS}. `updated_at` is a time on
+	 * the server's clock no earlier than the delete: the deleted row's indexed
+	 * `updated_at`, or a sync page's window end. Without one nothing is
+	 * recorded. The client's own clock cannot stand in: it is compared against
+	 * server `updated_at` values, and a client clock running ahead would drop a
+	 * legitimate re-create.
+	 */
+	#rememberDelete(
+		entity_type: string,
+		id: string | number,
+		updated_at: number | undefined,
+	): void {
+		if (updated_at === undefined) return;
+		const now = Date.now();
+		const key = `${entity_type}/${id}`;
+		this.#tombstones.delete(key);
+		this.#tombstones.set(key, { updated_at, at: now });
+		// Insertion order is age order: trim expired entries from the front, and
+		// the oldest live ones past the size cap.
+		for (const [old_key, tombstone] of this.#tombstones) {
+			if (
+				now - tombstone.at <= TOMBSTONE_TTL_MS &&
+				this.#tombstones.size <= TOMBSTONE_MAX
+			) {
+				break;
+			}
+			this.#tombstones.delete(old_key);
+		}
+	}
+
+	/**
+	 * `row` with this row's queued mutations applied in order, the way
+	 * {@link #reapplyPending} applies them to the index. `row` is `undefined`
+	 * when the result is "no such row" (a queued delete, or nothing to start
+	 * from and nothing queued).
+	 */
+	async #withPending(
+		entity_type: string,
+		id: string | number,
+		row: Record<string, unknown> | undefined,
+	): Promise<Record<string, unknown> | undefined> {
+		const state = this.#entities[entity_type];
+		if (!this.#outbox || !state) return row;
+		const pending = (await this.#outbox.pending([entity_type])).filter(
+			(mutation) => String(mutation.id) === String(id),
+		);
+		let current = row;
+		for (const mutation of pending) {
+			if (mutation.operation === 'delete') current = undefined;
+			else if (mutation.operation === 'create') {
+				current = {
+					...mergeRow(current, mutation.patch ?? {}),
+					[state.primary_key]: mutation.id,
+					created_at: mutation.created_at,
+					updated_at: mutation.created_at,
+				};
+			} else {
+				current = mergeRow(
+					{ [state.primary_key]: mutation.id, ...current },
+					mutation.patch ?? {},
+				);
+			}
+		}
+		return current;
+	}
 
 	/** Whether the outbox still holds an unsent mutation for this exact row. */
 	async #hasQueuedMutation(entity_type: string, id: string | number): Promise<boolean> {
@@ -2375,11 +2980,14 @@ export class DatabaseWorker {
 		entity_type: string,
 		id: string | number,
 		prev_doc: Record<string, unknown> | undefined,
+		scope: number,
 	): Promise<void> {
+		if (scope !== this.#scope) return;
 		if (!prev_doc || !this.#acceptsLocalWrites(entity_type)) return;
 		await this.#indexDocuments(entity_type, [
 			{ entity_type, doc_id: String(id), sparse_doc: prev_doc },
 		]);
+		if (scope !== this.#scope) return;
 		this.#notifySubscribers([entity_type]);
 	}
 
@@ -2411,6 +3019,7 @@ export class DatabaseWorker {
 				return cached.result;
 			}
 		}
+		const scope = this.#scope;
 		const response = await fetch(`/api/${entity_type}${qs ? '?' : ''}${qs}`);
 		if (!response.ok) {
 			throw await transferableFromResponse(response, `List ${entity_type} failed`);
@@ -2425,6 +3034,9 @@ export class DatabaseWorker {
 			count: body.count ?? 0,
 			mode: 'server',
 		};
+		// Answered after a scope switch: the caller gets it, the new scope's
+		// cache does not.
+		if (scope !== this.#scope) return result;
 		// Store under the generation read BEFORE the fetch: if a change landed
 		// while the request was in flight, the bumped generation makes this
 		// entry unservable rather than a stale hit.
@@ -2440,30 +3052,53 @@ export class DatabaseWorker {
 		return result;
 	}
 
-	/** Fetch from server and cache in IDB. */
+	/**
+	 * Fetch from server and cache in IDB.
+	 *
+	 * A 404 resolves `undefined` — the row does not exist, a real answer. Any
+	 * other failure rejects with a transferable `DelightError` carrying the
+	 * response's status, so a reader can tell "missing" from "could not load".
+	 *
+	 * If the scope changes (or a wipe lands) while the request is in flight,
+	 * the answer is still returned to the caller, but nothing is written or
+	 * notified: the stores now belong to another database.
+	 */
 	async #fetchAndCache(
 		entity_type: string,
 		id: string | number,
 	): Promise<Record<string, unknown> | undefined> {
 		const state = this.#entities[entity_type];
 		if (!state) return undefined;
+		const scope = this.#scope;
 
 		const response = await fetch(`/api/${entity_type}/${id}`);
-		if (!response.ok) {
-			// The entity no longer exists on the server — purge the stale cache
-			// entry so get() stops resurrecting it
-			if (response.status === 404) {
-				if (state.cache_enabled && this.#db) {
-					await idbDelete(this.#db, 'entities', `${entity_type}/${id}`);
-				}
-				if (state.search_mode === 'client') {
-					await this.#removeFromIndex(entity_type, id);
-					this.#notifySubscribers([entity_type]);
-				}
+		const abandoned = () => scope !== this.#scope;
+		if (response.status !== 404 && !response.ok) {
+			throw await transferableFromResponse(response, `Get ${entity_type}/${id} failed`);
+		}
+		let server_row: Record<string, unknown> | undefined;
+		if (response.ok) {
+			server_row = (await response.json()) as Record<string, unknown>;
+		}
+		if (abandoned()) return server_row;
+		// The server has not heard about mutations still in the outbox: the row
+		// this device shows (and the one cached and returned) is the server's
+		// with them applied on top.
+		const data = await this.#withPending(entity_type, id, server_row);
+		if (abandoned()) return server_row;
+		if (!data) {
+			// The entity no longer exists (on the server, or locally once its
+			// queued delete is applied) — purge the stale cache entry so get()
+			// stops resurrecting it
+			if (state.cache_enabled && this.#db) {
+				await idbDelete(this.#db, 'entities', `${entity_type}/${id}`);
+			}
+			if (!abandoned() && state.search_mode === 'client') {
+				await this.#removeFromIndex(entity_type, id);
+				if (!abandoned()) this.#notifySubscribers([entity_type]);
 			}
 			return undefined;
 		}
-		const data = (await response.json()) as Record<string, unknown>;
 
 		if (this.#cachesEntities(entity_type) && this.#db) {
 			await idbPut(this.#db, 'entities', `${entity_type}/${id}`, {
@@ -2472,12 +3107,14 @@ export class DatabaseWorker {
 				data,
 				updated_at: Date.now(),
 			} satisfies CachedEntity);
+			if (abandoned()) return data;
 		}
 
 		// Refresh the local index too (reshaped like `toSparse` — a full entity
 		// carries fields the index has no business tokenizing)
 		if (this.#acceptsLocalWrites(entity_type)) {
 			await this.#indexEntity(entity_type, data);
+			if (abandoned()) return data;
 			this.#notifySubscribers([entity_type]);
 		}
 
@@ -2490,10 +3127,13 @@ export class DatabaseWorker {
 		id: string | number,
 		on_refresh?: (data: Record<string, unknown>) => void,
 	): Promise<void> {
+		const scope = this.#scope;
 		const fresh = await this.#fetchAndCache(entity_type, id);
 		// A refresh that resolves after a sign-out wipe must not reach the
-		// client — its handles are frozen and nothing may repaint.
-		if (fresh && on_refresh && !this.#wiped) {
+		// client — its handles are frozen and nothing may repaint. One that
+		// resolves after a scope switch carries the old scope's row, and the
+		// handle waiting for it (it survives `setScope`) now shows the new one.
+		if (fresh && on_refresh && !this.#wiped && scope === this.#scope) {
 			try {
 				on_refresh(fresh);
 			} catch {
@@ -2818,6 +3458,7 @@ export class DatabaseWorker {
 				this.list(subs[0].entity_type, subs[0].query, true).then(
 					(result) => {
 						subs.forEach((sub, index) => {
+							if (!this.#search_subscribers.includes(sub)) return;
 							try {
 								sub.callback({ ...result, token: tokens[index] });
 							} catch {
@@ -2830,6 +3471,7 @@ export class DatabaseWorker {
 						// frozen; the client keeps its last-known-good results.
 						const payload = searchErrorPayload(error);
 						subs.forEach((sub, index) => {
+							if (!this.#search_subscribers.includes(sub)) return;
 							try {
 								sub.callback({
 									hits: [],

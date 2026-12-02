@@ -67,9 +67,13 @@ export interface FailedOperation extends OutboxRow {
  * The unified connection state, as described in the README.
  *
  * `error` outranks everything: something is in the failed store and only the
- * app (or the user) can clear it.
+ * app (or the user) can clear it. `unauthorized` means the server answered a
+ * queued mutation with 401: the queue is paused, nothing was dropped, and
+ * it resumes on the next `init()`, `db.drainOutbox()`, `online`, or the app
+ * returning to the foreground. A successful read does not resume it: an app
+ * with public reads would otherwise re-send and be refused on every read.
  */
-export type SyncState = 'synced' | 'syncing' | 'offline' | 'error';
+export type SyncState = 'synced' | 'syncing' | 'offline' | 'unauthorized' | 'error';
 
 /** What the client mirrors reactively. */
 export interface OutboxSnapshot {
@@ -81,8 +85,17 @@ export interface OutboxSnapshot {
 /** What one send attempt concluded. */
 export type SendResult =
 	| { ok: true; entity?: Record<string, unknown> }
-	/** Offline, a timeout, or a 5xx — the same request will be made again */
-	| { ok: false; retry: true }
+	/**
+	 * Offline, a timeout, a 5xx, or a 408/425/429 — the same request will be
+	 * made again. `retry_after_ms` (from a `Retry-After` header) replaces the
+	 * computed backoff for this attempt.
+	 */
+	| { ok: false; retry: true; retry_after_ms?: number }
+	/**
+	 * A 401: the session, not the mutation, is the problem. The row stays
+	 * queued untouched and the whole queue pauses until {@link Outbox.resume}.
+	 */
+	| { ok: false; retry: false; paused: 'auth'; status: number }
 	/** A 4xx — re-sending cannot change the answer */
 	| {
 			ok: false;
@@ -124,6 +137,9 @@ export const BACKOFF_CAP_MS = 30_000;
 /** The idle drain tick — the "and every 30 seconds" trigger. */
 export const DRAIN_INTERVAL_MS = 30_000;
 
+/** The longest `Retry-After` honoured; a larger one is cut back to this. */
+const MAX_RETRY_AFTER_MS = 5 * 60_000;
+
 /**
  * The delay before attempt number `attempts`, with jitter.
  *
@@ -145,10 +161,32 @@ export function backoffDelay(
 /* IndexedDB helpers                                                          */
 /* -------------------------------------------------------------------------- */
 
+function abortError(txn: IDBTransaction): unknown {
+	return txn.error ?? new DOMException('Transaction aborted', 'AbortError');
+}
+
+/** A read request's result. Rejects if the transaction aborts instead. */
 function promisify<T>(request: IDBRequest<T>): Promise<T> {
 	return new Promise((resolve, reject) => {
 		request.onsuccess = () => resolve(request.result);
 		request.onerror = () => reject(request.error);
+		request.transaction?.addEventListener('abort', () =>
+			reject(abortError(request.transaction!)),
+		);
+	});
+}
+
+/**
+ * A write request's result, delivered only once its transaction COMMITS — a
+ * request can succeed inside a transaction that then aborts, and a queue that
+ * believed such a write landed would lose or duplicate a mutation.
+ */
+function committed<T>(request: IDBRequest<T>): Promise<T> {
+	const txn = request.transaction!;
+	return new Promise((resolve, reject) => {
+		txn.oncomplete = () => resolve(request.result);
+		txn.onerror = () => reject(txn.error);
+		txn.onabort = () => reject(abortError(txn));
 	});
 }
 
@@ -186,6 +224,8 @@ export class Outbox {
 	/** Whether the last completed attempt reached the server. */
 	#online = true;
 	#in_flight = false;
+	/** The server answered 401: hold every row until {@link resume}. */
+	#paused_for_auth = false;
 
 	constructor(options: OutboxOptions) {
 		this.#options = options;
@@ -207,7 +247,25 @@ export class Outbox {
 	private syncState(): SyncState {
 		if (this.#failed.length > 0) return 'error';
 		if (this.#pending_count === 0) return 'synced';
+		if (this.#paused_for_auth) return 'unauthorized';
 		return this.#online || this.#in_flight ? 'syncing' : 'offline';
+	}
+
+	/** Whether the queue is holding its rows after a 401. */
+	get paused(): boolean {
+		return this.#paused_for_auth;
+	}
+
+	/**
+	 * Lift an authentication pause and drain. A no-op pause-wise when the queue
+	 * is not paused, so callers can use it as "drain now, whatever the state".
+	 */
+	resume(): Promise<void> {
+		if (this.#paused_for_auth) {
+			this.#paused_for_auth = false;
+			this.#notify();
+		}
+		return this.drain();
 	}
 
 	#notify(): void {
@@ -275,7 +333,7 @@ export class Outbox {
 			});
 		}
 		const txn = db.transaction(OUTBOX_STORE, 'readwrite');
-		const seq = (await promisify(
+		const seq = (await committed(
 			txn.objectStore(OUTBOX_STORE).add(row),
 		)) as unknown as number;
 		this.#pending_count += 1;
@@ -285,12 +343,12 @@ export class Outbox {
 
 	#delete(db: IDBDatabase, seq: number): Promise<void> {
 		const txn = db.transaction(OUTBOX_STORE, 'readwrite');
-		return promisify(txn.objectStore(OUTBOX_STORE).delete(seq)).then(() => undefined);
+		return committed(txn.objectStore(OUTBOX_STORE).delete(seq)).then(() => undefined);
 	}
 
 	#put(db: IDBDatabase, row: OutboxRow): Promise<void> {
 		const txn = db.transaction(OUTBOX_STORE, 'readwrite');
-		return promisify(txn.objectStore(OUTBOX_STORE).put(row)).then(() => undefined);
+		return committed(txn.objectStore(OUTBOX_STORE).put(row)).then(() => undefined);
 	}
 
 	/** Move one row out of the queue and into `failed`, in one transaction. */
@@ -313,6 +371,7 @@ export class Outbox {
 		await new Promise<void>((resolve, reject) => {
 			txn.oncomplete = () => resolve();
 			txn.onerror = () => reject(txn.error);
+			txn.onabort = () => reject(abortError(txn));
 		});
 		this.#pending_count = Math.max(0, this.#pending_count - 1);
 		this.#failed.push(failed);
@@ -344,7 +403,7 @@ export class Outbox {
 		if (index === -1) return false;
 		const [failed] = this.#failed.splice(index, 1);
 		const txn = db.transaction(FAILED_STORE, 'readwrite');
-		await promisify(txn.objectStore(FAILED_STORE).delete(op_id));
+		await committed(txn.objectStore(FAILED_STORE).delete(op_id));
 		const { seq: _seq, failed_at: _at, reason: _r, error: _e, ...row } = failed;
 		await this.enqueue({ ...row, attempts: 0, next_attempt_at: 0 });
 		void this.drain();
@@ -359,7 +418,7 @@ export class Outbox {
 		if (index === -1) return false;
 		this.#failed.splice(index, 1);
 		const txn = db.transaction(FAILED_STORE, 'readwrite');
-		await promisify(txn.objectStore(FAILED_STORE).delete(op_id));
+		await committed(txn.objectStore(FAILED_STORE).delete(op_id));
 		this.#notify();
 		return true;
 	}
@@ -430,6 +489,7 @@ export class Outbox {
 	}
 
 	async #drainOnce(): Promise<void> {
+		if (this.#paused_for_auth) return;
 		const db = this.#options.getDatabase();
 		if (!db || !db.objectStoreNames.contains(OUTBOX_STORE)) return;
 		this.#clearRetryTimer();
@@ -472,6 +532,17 @@ export class Outbox {
 				continue;
 			}
 
+			if ('paused' in result) {
+				// The row is fine; the session is not. Re-sending without new
+				// credentials earns the same answer, and failing the row would
+				// throw away a valid edit — so the queue holds everything as is.
+				this.#online = true;
+				this.#paused_for_auth = true;
+				this.#clearRetryTimer();
+				this.#notify();
+				return;
+			}
+
 			if (result.retry) {
 				// Everything behind this row may depend on it, so the whole queue
 				// waits. While offline that is also simply true: nothing else
@@ -481,7 +552,10 @@ export class Outbox {
 				// One draw, used for both the persisted deadline and the timer.
 				// Two draws would let the timer fire before the row is due, and
 				// the drain would spin straight back into the `wait > 0` branch.
-				const delay = backoffDelay(attempts, () => this.#scheduler.random());
+				const delay =
+					result.retry_after_ms !== undefined
+						? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, result.retry_after_ms))
+						: backoffDelay(attempts, () => this.#scheduler.random());
 				await this.#put(db, {
 					...row,
 					attempts,

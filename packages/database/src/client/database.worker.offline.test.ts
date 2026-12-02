@@ -28,6 +28,9 @@ const itemTable = Database.table('item', (s) => ({
 	id: s.primaryKey(),
 	name: s.string().searchable(),
 	rank: s.number().optional(),
+	meta: s
+		.object({ tag: s.string().searchable(), note: s.string().searchable() })
+		.optional(),
 }));
 
 const tables = { item: itemTable as unknown as Database.Table };
@@ -488,6 +491,129 @@ describe('DatabaseWorker offline outbox', () => {
 		expect(server.list('item', { limit: 10 }).count).toBe(2);
 	});
 
+	it('an offline nested partial update merges into the nested object instead of replacing it', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		vi.stubGlobal('fetch', network.fetch);
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+
+		const row = await worker.create('item', {
+			name: 'nested',
+			meta: { tag: 'a', note: 'kept' },
+		});
+		await worker.drainOutbox();
+		const id = row.id as string;
+
+		network.online = false;
+		const returned = await worker.update('item', id, { meta: { tag: 'b' } });
+		expect(returned.meta).toEqual({ tag: 'b', note: 'kept' });
+		expect((await worker.get('item', id))?.meta).toEqual({ tag: 'b', note: 'kept' });
+		const indexed = async () =>
+			(await worker.list('item', { limit: 10 })).hits.find((hit: any) => hit.id === id)
+				?.document as any;
+		expect((await indexed()).meta).toEqual({ tag: 'b', note: 'kept' });
+
+		// A sync while the edit is still queued re-applies it the same way.
+		network.online = true;
+		network.reject = (method) => (method === 'PATCH' ? 503 : undefined);
+		vi.setSystemTime(T0 + 10_000);
+		server.update('item', id, { rank: 4 });
+		await worker.sync();
+		expect((await indexed()).meta).toEqual({ tag: 'b', note: 'kept' });
+
+		network.reject = null;
+		await clock.advance(60_000, () => worker.drainOutbox());
+		await worker.drainOutbox();
+		expect(server.get('item', id).meta).toEqual({ tag: 'b', note: 'kept' });
+	});
+
+	it('a sync page and a refetch keep showing an edit that is still queued', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		vi.stubGlobal('fetch', network.fetch);
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+		const row = await worker.create('item', { name: 'server name' });
+		await worker.drainOutbox();
+		const id = row.id as string;
+
+		// The edit cannot reach the server yet.
+		network.reject = (method) => (method === 'PATCH' ? 503 : undefined);
+		await worker.update('item', id, { name: 'queued edit' });
+		const changes: (string | number)[] = [];
+		await worker.subscribeEntityChanges((batch) =>
+			changes.push(...batch.flatMap((change) => change.ids)),
+		);
+
+		// Someone else changes another field; this device syncs the row.
+		vi.setSystemTime(T0 + 10_000);
+		server.update('item', id, { rank: 7 });
+		await worker.sync();
+		// No `db.get` reader is sent to refetch the server's copy, and the
+		// cached row still carries the edit.
+		expect(changes).not.toContain(id);
+		expect(await worker.get('item', id)).toMatchObject({ name: 'queued edit' });
+
+		// A read that goes to the server gets its row with the edit on top.
+		expect(await worker.get('item', id, true)).toMatchObject({
+			name: 'queued edit',
+			rank: 7,
+		});
+		expect(await worker.get('item', id)).toMatchObject({ name: 'queued edit', rank: 7 });
+		const hits = await worker.list('item', { limit: 10 });
+		expect(hits.hits.find((hit: any) => hit.id === id)?.document).toMatchObject({
+			name: 'queued edit',
+		});
+
+		network.reject = null;
+		await clock.advance(60_000, () => worker.drainOutbox());
+		await worker.drainOutbox();
+		expect(server.get('item', id)).toMatchObject({ name: 'queued edit', rank: 7 });
+	});
+
+	it('a queued update with no cached row does not cache the partial projection', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		vi.stubGlobal('fetch', network.fetch);
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+		const row = await worker.create('item', { name: 'server name', rank: 5 });
+		await worker.drainOutbox();
+		const id = row.id as string;
+
+		// A sync page carries the row and drops its cached copy. `rank` is not
+		// searchable, so the index does not hold it.
+		vi.setSystemTime(T0 + 10_000);
+		server.update('item', id, { rank: 6 });
+		await worker.sync();
+
+		network.reject = (method) => (method === 'PATCH' ? 503 : undefined);
+		const returned = await worker.update('item', id, { name: 'queued edit' });
+		// The answer is the indexed projection plus the patch…
+		expect(returned).toMatchObject({ id, name: 'queued edit' });
+		expect(returned.rank).toBeUndefined();
+
+		// …and `get()` does not serve it as the whole row: it reads the server's
+		// row and applies the queued edit on top.
+		network.log = [];
+		expect(await worker.get('item', id)).toMatchObject({
+			id,
+			name: 'queued edit',
+			rank: 6,
+		});
+		expect(network.log).toContain(`GET /api/item/${id}`);
+		const hits = await worker.list('item', { limit: 10 });
+		expect(hits.hits.find((hit: any) => hit.id === id)?.document).toMatchObject({
+			name: 'queued edit',
+		});
+
+		network.reject = null;
+		await clock.advance(60_000, () => worker.drainOutbox());
+		await worker.drainOutbox();
+		expect(server.get('item', id)).toMatchObject({ name: 'queued edit', rank: 6 });
+	});
+
 	it('refuses an offline create on a table whose primary key is numeric', async () => {
 		const server = await createTestServer();
 		vi.stubGlobal('fetch', createNetwork(server).fetch);
@@ -509,5 +635,267 @@ describe('DatabaseWorker offline outbox', () => {
 		await expect(worker.create('item', { name: 'nope' })).rejects.toMatchObject({
 			status: 400,
 		});
+	});
+});
+
+describe('DatabaseWorker offline outbox — rejections, auth and listeners', () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		vi.setSystemTime(T0);
+		database_counter += 1;
+		db_name = `offline-test-${database_counter}`;
+	});
+
+	afterEach(async () => {
+		while (open_workers.length) await open_workers.pop()?.destroy();
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	/** Wait out the fire-and-forget rollback that a rejection starts. */
+	async function settle(): Promise<void> {
+		for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+
+	it('a rejected create removes its optimistic row and tells readers', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		vi.stubGlobal('fetch', network.fetch);
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+		const changes: { entity_type: string; ids: (string | number)[] }[] = [];
+		await worker.subscribeEntityChanges((batch) => changes.push(...batch));
+
+		network.online = false;
+		const doomed = await worker.create('item', { name: 'invalid' });
+		expect(await indexedIds(worker)).toEqual([doomed.id]);
+
+		network.online = true;
+		network.reject = (method) => (method === 'POST' ? 422 : undefined);
+		await clock.advance(60_000, () => worker.drainOutbox());
+		await worker.drainOutbox();
+		await settle();
+
+		expect(worker.outboxSnapshot()?.failed.map((f) => f.reason)).toEqual(['rejected']);
+		expect(await indexedIds(worker)).toEqual([]);
+		// Gone from the entity cache too: a read asks the server, which has none.
+		expect(await worker.get('item', doomed.id as string)).toBeUndefined();
+		expect(changes).toContainEqual({ entity_type: 'item', ids: [doomed.id] });
+	});
+
+	it('a rejected update puts the server’s row back', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		vi.stubGlobal('fetch', network.fetch);
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+
+		const row = await worker.create('item', { name: 'server truth' });
+		await worker.drainOutbox();
+		await worker.update('item', row.id as string, { name: 'refused edit' });
+		network.reject = (method) => (method === 'PATCH' ? 422 : undefined);
+		await worker.drainOutbox();
+		await settle();
+
+		const hits = await worker.list('item', { limit: 10 });
+		expect(hits.hits.map((hit) => hit.document.name)).toEqual(['server truth']);
+		expect(await worker.get('item', row.id as string)).toMatchObject({
+			name: 'server truth',
+		});
+	});
+
+	it('401 pauses the queue: timers and successful reads leave it paused, each resume trigger lifts it', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		vi.stubGlobal('fetch', network.fetch);
+		// The worker listens for `online` on its global scope.
+		const online_listeners: (() => void)[] = [];
+		vi.stubGlobal('addEventListener', (type: string, listener: () => void) => {
+			if (type === 'online') online_listeners.push(listener);
+		});
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+		expect(online_listeners.length).toBe(1);
+
+		// Reads are public; writes need a session.
+		let signed_out = true;
+		let write_attempts = 0;
+		network.reject = (method, path) => {
+			if (method === 'GET' || path === '/api/sync') return undefined;
+			write_attempts++;
+			return signed_out ? 401 : undefined;
+		};
+		const nothing = async () => {};
+
+		const triggers: [string, () => Promise<void>][] = [
+			['drainOutbox()', () => worker.drainOutbox()],
+			[
+				'init()',
+				() =>
+					worker.init({
+						tables: {
+							item: {
+								index_schema: itemTable.config.index_schema as never,
+								primary_key: 'id',
+								primary_key_type: 'string',
+							},
+						},
+						entities: { item: { search_mode: 'client' } },
+						db_name,
+						offline: true,
+						outbox_scheduler: clock.scheduler,
+					}),
+			],
+			['online', async () => online_listeners.forEach((listener) => listener())],
+		];
+		let landed = 0;
+		for (const [name, trigger] of triggers) {
+			signed_out = true;
+			const row = await worker.create('item', { name: `kept until ${name}` });
+			await settle();
+			expect(worker.outboxSnapshot(), name).toMatchObject({
+				pending_count: 1,
+				failed: [],
+				sync_state: 'unauthorized',
+			});
+
+			// (a) Time alone sends nothing while paused.
+			const attempts = write_attempts;
+			await clock.advance(300_000, nothing);
+			expect(write_attempts, name).toBe(attempts);
+
+			// (b) Neither does a read that succeeds.
+			await worker.sync();
+			await worker.get('item', row.id as string, true);
+			await settle();
+			expect(write_attempts, name).toBe(attempts);
+			expect(worker.outboxSnapshot()?.sync_state, name).toBe('unauthorized');
+
+			// (c) The trigger resumes it.
+			signed_out = false;
+			await trigger();
+			await settle();
+			landed++;
+			expect(write_attempts, name).toBe(attempts + 1);
+			expect(worker.outboxSnapshot(), name).toMatchObject({
+				pending_count: 0,
+				sync_state: 'synced',
+			});
+			expect(server.list('item', { limit: 10 }).count, name).toBe(landed);
+		}
+	});
+
+	it('403 fails that mutation for good, rolls it back, and does not block later writes', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		vi.stubGlobal('fetch', network.fetch);
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+
+		const row = await worker.create('item', { name: 'server truth' });
+		await worker.drainOutbox();
+
+		// The server forbids edits to this one row, and only this one.
+		network.reject = (method, path) =>
+			method === 'PATCH' && path.endsWith(`/${row.id}`) ? 403 : undefined;
+		await worker.update('item', row.id as string, { name: 'forbidden edit' });
+		const other = await worker.create('item', { name: 'still allowed' });
+		await worker.drainOutbox();
+		await settle();
+
+		const snapshot = worker.outboxSnapshot();
+		expect(snapshot?.failed.map((f) => [f.reason, f.error.status])).toEqual([
+			['rejected', 403],
+		]);
+		expect(snapshot?.pending_count).toBe(0);
+		expect(snapshot?.sync_state).toBe('error');
+		// The write queued behind the forbidden one still reached the server …
+		expect(server.get('item', other.id as string)).toMatchObject({
+			name: 'still allowed',
+		});
+		// … and the forbidden edit was undone locally.
+		expect(await worker.get('item', row.id as string)).toMatchObject({
+			name: 'server truth',
+		});
+	});
+
+	it('429 retries after Retry-After instead of failing', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		let throttled = true;
+		vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+			if (throttled && init?.method === 'POST') {
+				return new Response(JSON.stringify({ message: 'slow down' }), {
+					status: 429,
+					headers: { 'Retry-After': '120' },
+				});
+			}
+			return network.fetch(input, init);
+		});
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+
+		await worker.create('item', { name: 'patient' });
+		await worker.drainOutbox();
+		expect(worker.outboxSnapshot()).toMatchObject({ pending_count: 1, failed: [] });
+
+		throttled = false;
+		// The capped backoff (30s) would have retried by now; Retry-After wins.
+		await clock.advance(60_000, () => worker.drainOutbox().catch(() => {}));
+		expect(server.list('item', { limit: 10 }).count).toBe(0);
+		await clock.advance(61_000, () => worker.drainOutbox());
+		await worker.drainOutbox();
+		expect(worker.outboxSnapshot()?.pending_count).toBe(0);
+		expect(server.list('item', { limit: 10 }).count).toBe(1);
+	});
+
+	it('a Retry-After far in the future is capped at 5 minutes', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		let throttled = true;
+		vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+			if (throttled && init?.method === 'POST') {
+				return new Response(JSON.stringify({ message: 'slow down' }), {
+					status: 429,
+					headers: { 'Retry-After': '86400' },
+				});
+			}
+			return network.fetch(input, init);
+		});
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+
+		await worker.create('item', { name: 'not tomorrow' });
+		await worker.drainOutbox();
+		throttled = false;
+		// Draining on demand does not jump the wait; the capped deadline does.
+		await clock.advance(299_000, () => worker.drainOutbox());
+		expect(server.list('item', { limit: 10 }).count).toBe(0);
+		await clock.advance(2_000, () => worker.drainOutbox());
+		expect(worker.outboxSnapshot()?.pending_count).toBe(0);
+		expect(server.list('item', { limit: 10 }).count).toBe(1);
+	});
+
+	it('every subscribed client sees outbox state, not just the newest', async () => {
+		const server = await createTestServer();
+		vi.stubGlobal('fetch', createNetwork(server).fetch);
+		const worker = await createWorker(createScheduler().scheduler);
+		const first: number[] = [];
+		const second: number[] = [];
+		const { id: first_id } = await worker.subscribeOutbox((s) =>
+			first.push(s.pending_count),
+		);
+		await worker.subscribeOutbox((s) => second.push(s.pending_count));
+
+		await worker.create('item', { name: 'seen twice' });
+		expect(first.length).toBeGreaterThan(0);
+		expect(second.length).toBe(first.length);
+
+		await worker.unsubscribeOutbox(first_id);
+		const before = first.length;
+		await worker.create('item', { name: 'seen once' });
+		expect(first.length).toBe(before);
+		expect(second.length).toBeGreaterThan(before);
+		await worker.drainOutbox();
 	});
 });

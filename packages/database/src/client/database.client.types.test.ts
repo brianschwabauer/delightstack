@@ -2,6 +2,7 @@
 import { describe, it, expect, expectTypeOf } from 'vitest';
 import { Database } from '../schema/schema.js';
 import type { DatabaseClient, SearchResult } from './database.client.svelte.js';
+import type { DatabaseStub, ScopedDatabase } from '../server/db.server.js';
 
 // ── Type-level tests ─────────────────────────────────────────────────────────
 // These assert how `db.list(...)` types its documents: the sparse projection by
@@ -120,6 +121,93 @@ expectTypeOf<
 		{ sparse: false }
 	>['hits'][number]['document']
 >().toEqualTypeOf<Full>();
+
+// ── Write inputs ─────────────────────────────────────────────────────────────
+
+const ARTICLE = Database.table('article', (schema) => ({
+	title: schema.string().searchable(),
+	status: schema.enum(['draft', 'live']).default('draft'),
+	views: schema.number().default(0),
+	subtitle: schema.string().optional(),
+	slug: schema.string().readonly(),
+	seo: schema.object({ title: schema.string(), noindex: schema.boolean() }),
+}));
+
+declare const articles: DatabaseClient<{ article: typeof ARTICLE }>;
+
+/** `create` takes the entity minus what the server fills in. */
+function assertCreateInput() {
+	// Defaulted and optional fields may be left out.
+	void articles.create('article', {
+		title: 't',
+		slug: 's',
+		seo: { title: 't', noindex: false },
+	});
+	// …and may still be given.
+	void articles.create('article', {
+		title: 't',
+		slug: 's',
+		seo: { title: 't', noindex: false },
+		status: 'live',
+		views: 3,
+		subtitle: 'sub',
+	});
+	// Required fields without a default stay required.
+	// @ts-expect-error — `title` is missing
+	void articles.create('article', { slug: 's', seo: { title: 't', noindex: false } });
+	// Server-managed fields are not input.
+	void articles.create('article', {
+		title: 't',
+		slug: 's',
+		seo: { title: 't', noindex: false },
+		// @ts-expect-error — `created_at` is set by the server
+		created_at: 1,
+	});
+}
+
+declare const stub: DatabaseStub<{ article: typeof ARTICLE }>;
+declare const scoped_db: ScopedDatabase<{ article: typeof ARTICLE }>;
+
+/** The server's stub and scoped handle take the same create input as the client. */
+function assertServerCreateInput() {
+	void stub.create('article', {
+		title: 't',
+		slug: 's',
+		seo: { title: 't', noindex: false },
+	});
+	scoped_db.create('article', {
+		title: 't',
+		slug: 's',
+		seo: { title: 't', noindex: false },
+	});
+	// @ts-expect-error — `title` is missing
+	void stub.create('article', { slug: 's', seo: { title: 't', noindex: false } });
+	// @ts-expect-error — `title` is missing
+	scoped_db.create('article', { slug: 's', seo: { title: 't', noindex: false } });
+}
+
+/** `update` takes a deep partial of the writable fields only. */
+function assertUpdatePatch() {
+	void articles.update('article', 'a1', { title: 'renamed' });
+	// Nested objects may be partial: the server deep-merges the patch.
+	void articles.update('article', 'a1', { seo: { noindex: true } });
+	// @ts-expect-error — `id` is not patchable
+	void articles.update('article', 'a1', { id: 'other' });
+	// @ts-expect-error — `updated_at` is set by the server
+	void articles.update('article', 'a1', { updated_at: 1 });
+	// @ts-expect-error — `slug` is readonly
+	void articles.update('article', 'a1', { slug: 'changed' });
+	// @ts-expect-error — wrong value type, however deep
+	void articles.update('article', 'a1', { seo: { noindex: 'yes' } });
+}
+
+describe('db.create / db.update input typing', () => {
+	it('is asserted at compile time', () => {
+		expect([assertCreateInput, assertServerCreateInput, assertUpdatePatch]).toHaveLength(
+			3,
+		);
+	});
+});
 
 describe('db.list document typing', () => {
 	it('is asserted at compile time', () => {
