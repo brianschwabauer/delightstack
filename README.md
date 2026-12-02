@@ -18,10 +18,14 @@ processing, billing, and AI — designed to work together, usable on their own.
 | [`@delightstack/auth`](packages/auth) | JWT sessions, Argon2id, OAuth, SvelteKit guards (Durable Objects) |
 | [`@delightstack/database`](packages/database) | Reactive SQLite over Durable Objects with full-text search |
 | [`@delightstack/websocket`](packages/websocket) | Real-time presence & messaging (Durable Objects) |
+| [`@delightstack/presence`](packages/presence) | Online roster, live cursors, cursor chat, reactions, and field presence for Svelte 5 |
+| [`@delightstack/crdt`](packages/crdt) | Collaborative document storage on Durable Objects — a Loro CRDT with an op log, checkpoints, and time travel |
+| [`@delightstack/diff`](packages/diff) | Zero-dependency word, line, and structural diffing with move detection |
 | [`@delightstack/rate-limiter`](packages/rate-limiter) | Sliding-window rate limiting (Durable Objects) |
 | [`@delightstack/images`](packages/images) | Image processing via Cloudflare Containers + Sharp |
 | [`@delightstack/ai`](packages/ai) | Embeddings, AI Gateway, and a reactive streaming client |
 | [`@delightstack/stripe`](packages/stripe) | Stripe billing, metered usage, webhooks |
+| [`@delightstack/mcp`](packages/mcp) | Model Context Protocol server for Workers — Streamable HTTP, tool registry, OAuth 2.1 |
 
 The frontend packages (`components`, `editor`, `utilities`, `styles`) are framework-agnostic-ish and
 work in any Svelte 5 / Vite app. The backend packages target **Cloudflare Workers + Durable Objects**; the
@@ -80,7 +84,7 @@ pnpm build            # build all packages (in dependency order)
 pnpm dev              # marketing site + components + utilities in watch mode
 pnpm dev:docs         # docs site
 pnpm dev:example      # full example app (SvelteKit + Worker)
-pnpm typecheck        # tsgo across the monorepo
+pnpm typecheck        # each package's typecheck script (tsgo, or svelte-check for Svelte packages)
 ```
 
 ## Releasing
@@ -88,7 +92,7 @@ pnpm typecheck        # tsgo across the monorepo
 Versions and changelogs are managed with [Changesets](https://github.com/changesets/changesets).
 
 ```bash
-pnpm changeset        # describe a change (bumps the linked package group together)
+pnpm changeset        # describe a change and pick which packages it bumps
 ```
 
 On merge to `main`, the [release workflow](.github/workflows/release.yml) opens a "Version

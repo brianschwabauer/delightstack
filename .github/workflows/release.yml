@@ -32,10 +32,14 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Lint
+        run: pnpm lint
+
       - name: Build, typecheck & test
         run: |
           pnpm build
           pnpm typecheck
+          pnpm check
           # Two packages at a time: every package's suite at once (two of them
           # boot workerd) overloads the runner until Vitest's worker RPC
           # times out ("Timeout calling onTaskUpdate").

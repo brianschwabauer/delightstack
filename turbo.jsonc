@@ -1,5 +1,8 @@
 {
 	"$schema": "https://turborepo.com/schema.json",
+	// Every package's tsconfig extends the root one, so a change there must
+	// invalidate cached build/check/typecheck results everywhere.
+	"globalDependencies": ["tsconfig.json"],
 	"tasks": {
 		"build": {
 			"dependsOn": ["^build"],

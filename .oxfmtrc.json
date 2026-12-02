@@ -13,5 +13,11 @@
 	"htmlWhitespaceSensitivity": "ignore",
 	"svelte": true,
 	"sortPackageJson": false,
-	"ignorePatterns": ["**/app.d.ts", "pnpm-lock.yaml", "**/*.md", "**/*.mdx"]
+	"ignorePatterns": [
+		"**/app.d.ts",
+		"pnpm-lock.yaml",
+		"**/*.md",
+		"**/*.mdx",
+		"packages/database/src/search/__tests__/golden/**"
+	]
 }
