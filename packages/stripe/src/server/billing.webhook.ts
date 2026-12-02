@@ -1,5 +1,5 @@
 import type { RequestEvent } from '@sveltejs/kit';
-import type Stripe from 'stripe';
+import Stripe from 'stripe';
 import type {
 	ResolvedBillingConfig,
 	AuthServerRpc,
@@ -28,13 +28,31 @@ export function resetWebhookSecretCache(): void {
 	warned_default_store = false;
 }
 
-/** Resolve the webhook signing secret, auto-registering if needed */
+/**
+ * Resolve the webhook signing secret. Only dev mode auto-registers: an
+ * auto-registered secret lives in one isolate's memory, so in production the
+ * next isolate would have to register again, and an unauthenticated POST
+ * would be enough to make it call the Stripe API.
+ */
 async function resolveWebhookSecret(
 	event: RequestEvent,
 	config: ResolvedBillingConfig,
 ): Promise<string> {
 	if (config.webhook_secret) return config.webhook_secret;
 
+	if (!config.dev) {
+		throw new DelightError({
+			message:
+				'Stripe webhook_secret is not configured. Set webhook_secret in your billing config ' +
+				"to the endpoint's signing secret from the Stripe dashboard. Webhook endpoints are " +
+				'only auto-registered in dev mode.',
+			status: 500,
+			code: 'billing/webhook_secret_missing',
+		});
+	}
+
+	// Once this isolate holds a secret, later webhooks reuse it and never
+	// re-run the registration, which would delete and recreate the endpoint
 	if (!webhook_secret_promise) {
 		const app_url = config.app_url ?? event.url.origin;
 		webhook_secret_promise = ensureWebhookRegistered(config, app_url).catch(
@@ -130,6 +148,13 @@ export async function handleWebhook(
 	ctx: WebhookContext,
 ): Promise<Response> {
 	const stripe = getStripe(config);
+
+	// Reject unsigned requests before anything can reach the Stripe API
+	const sig = event.request.headers.get('stripe-signature');
+	if (!sig) {
+		throw DelightError.badRequest('Missing Stripe signature');
+	}
+
 	const webhook_secret = await resolveWebhookSecret(event, config);
 
 	if (!webhook_secret) {
@@ -140,17 +165,19 @@ export async function handleWebhook(
 		});
 	}
 
-	// Verify the webhook signature
+	// Verify the webhook signature. The async variant with the SubtleCrypto
+	// provider is required on Workers: the sync `constructEvent` needs a
+	// synchronous HMAC, which Web Crypto cannot do, so it throws on every call.
 	const body = await event.request.text();
-	const sig = event.request.headers.get('stripe-signature');
-
-	if (!sig) {
-		throw DelightError.badRequest('Missing Stripe signature');
-	}
-
 	let stripe_event: Stripe.Event;
 	try {
-		stripe_event = stripe.webhooks.constructEvent(body, sig, webhook_secret);
+		stripe_event = await stripe.webhooks.constructEventAsync(
+			body,
+			sig,
+			webhook_secret,
+			undefined,
+			Stripe.createSubtleCryptoProvider(),
+		);
 	} catch {
 		throw DelightError.badRequest('Invalid webhook signature');
 	}

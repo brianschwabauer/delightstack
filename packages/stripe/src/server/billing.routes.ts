@@ -4,6 +4,7 @@ import type {
 	ResolvedBillingConfig,
 	AuthServerRpc,
 	WebsocketRpc,
+	BillingAction,
 } from './billing.config.js';
 import { DelightError } from '@delightstack/utilities';
 import {
@@ -57,39 +58,83 @@ function getSetOrgState(
 	return locals.setOrgState as ((updates: Record<string, unknown>) => void) | undefined;
 }
 
-/** Resolve customer_id from org_state or user metadata */
-function resolveCustomerId(
+/** The customer_id cached in the org_state cookie (org scope only) */
+function cachedCustomerId(
 	event: RequestEvent,
 	config: ResolvedBillingConfig,
 ): string | null {
+	if (config.billing_scope !== 'org') return null;
 	const locals = event.locals as Record<string, unknown>;
-
-	if (config.billing_scope === 'org') {
-		const org_state = locals.org_state as Record<string, unknown> | undefined;
-		if (org_state?.customer_id) return org_state.customer_id as string;
-	}
-
-	return null;
+	const org_state = locals.org_state as Record<string, unknown> | undefined;
+	const customer_id = org_state?.customer_id;
+	return typeof customer_id === 'string' && customer_id ? customer_id : null;
 }
 
-/** Resolve customer_id, checking org_state then Stripe (by metadata search) */
-async function resolveCustomerIdAsync(
+/**
+ * Whether a cached Stripe customer may be used for the caller: its org_id/user_id
+ * metadata (written by `ensureCustomer`) names the caller, or it carries neither
+ * key. A customer created outside this package (imported, or made in the
+ * dashboard) may have no ownership metadata, and nothing then says it belongs to
+ * anyone else, so the cached id stands and no claim is written. A customer whose
+ * metadata names another owner, or a missing or deleted customer, is not theirs.
+ */
+async function customerBelongsTo(
+	config: ResolvedBillingConfig,
+	customer_id: string,
+	scope_key: 'org_id' | 'user_id',
+	scope_value: string,
+): Promise<boolean> {
+	const stripe = getStripe(config);
+	let customer: Stripe.Customer | Stripe.DeletedCustomer;
+	try {
+		customer = await stripeCall(() => stripe.customers.retrieve(customer_id));
+	} catch (error) {
+		if (DelightError.is(error) && error.status === 404) return false;
+		throw error;
+	}
+	if (customer.deleted) return false;
+	const metadata = customer.metadata ?? {};
+	if (!metadata.org_id && !metadata.user_id) return true;
+	return metadata[scope_key] === scope_value;
+}
+
+/** Per-request result of `resolveCustomerIdAsync`, so the cache is verified at most once */
+const resolved_customer_ids = new WeakMap<RequestEvent, Promise<string | null>>();
+
+/**
+ * Resolve the caller's customer_id. A customer_id cached in org_state is used
+ * only after Stripe confirms the customer's metadata names this org (org
+ * scope) or user (user scope), or names no owner at all; otherwise the
+ * customer is looked up by that metadata and the cache is overwritten with
+ * the result.
+ */
+function resolveCustomerIdAsync(
 	event: RequestEvent,
 	config: ResolvedBillingConfig,
 ): Promise<string | null> {
-	// First check cached customer_id
-	const cached = resolveCustomerId(event, config);
-	if (cached) return cached;
+	let pending = resolved_customer_ids.get(event);
+	if (!pending) {
+		pending = lookupCustomerId(event, config);
+		resolved_customer_ids.set(event, pending);
+	}
+	return pending;
+}
 
-	// Search Stripe by org_id or user_id metadata
-	const stripe = getStripe(config);
-	const org_id = getOrgId(event, config);
-	const user_id = getUserId(event);
-
+async function lookupCustomerId(
+	event: RequestEvent,
+	config: ResolvedBillingConfig,
+): Promise<string | null> {
 	const search_key = config.billing_scope === 'org' ? 'org_id' : 'user_id';
-	const search_value = config.billing_scope === 'org' ? org_id : user_id;
+	const search_value =
+		config.billing_scope === 'org' ? getOrgId(event, config) : getUserId(event);
 
+	// Nothing to verify a cached customer against, and nothing to search by
 	if (!search_value) return null;
+
+	const cached = cachedCustomerId(event, config);
+	if (cached && (await customerBelongsTo(config, cached, search_key, search_value))) {
+		return cached;
+	}
 
 	// Guard against Stripe search query injection/breakage — ids from the auth
 	// system should never contain quotes or backslashes
@@ -97,6 +142,7 @@ async function resolveCustomerIdAsync(
 		throw DelightError.badRequest('Invalid billing identifier');
 	}
 
+	const stripe = getStripe(config);
 	const customers = await stripeCall(() =>
 		stripe.customers.search({
 			query: `metadata['${search_key}']:'${search_value}'`,
@@ -104,13 +150,12 @@ async function resolveCustomerIdAsync(
 		}),
 	);
 
-	const customer = customers.data[0];
-	if (!customer) return null;
+	const customer_id = customers.data[0]?.id ?? null;
 
-	// Cache in org_state for future requests
-	cacheCustomerId(event, config, customer.id);
+	// Cache for future requests; replaces (or clears) a cached id that failed verification
+	if (customer_id || cached) cacheCustomerId(event, config, customer_id);
 
-	return customer.id;
+	return customer_id;
 }
 
 /** Create a Stripe customer and cache the customer_id */
@@ -119,6 +164,11 @@ async function ensureCustomer(
 	config: ResolvedBillingConfig,
 	ctx: RouteContext,
 ): Promise<string> {
+	// An org-scoped customer without an org_id would be linked to nothing
+	if (config.billing_scope === 'org' && !getOrgId(event, config)) {
+		throw DelightError.badRequest('An organization is required for billing');
+	}
+
 	const existing = await resolveCustomerIdAsync(event, config);
 	if (existing) return existing;
 
@@ -163,6 +213,7 @@ async function ensureCustomer(
 
 	// Cache the customer_id
 	cacheCustomerId(event, config, customer.id);
+	resolved_customer_ids.set(event, Promise.resolve(customer.id));
 
 	// Store customer_id in auth org metadata (read-modify-write — never
 	// overwrite existing org JSON metadata from other features)
@@ -204,11 +255,11 @@ async function ensureCustomer(
 	return customer.id;
 }
 
-/** Cache customer_id in org_state cookie */
+/** Cache customer_id in org_state cookie (null removes it) */
 function cacheCustomerId(
 	event: RequestEvent,
 	config: ResolvedBillingConfig,
-	customer_id: string,
+	customer_id: string | null,
 ): void {
 	if (config.billing_scope !== 'org') return;
 	const locals = event.locals as Record<string, unknown>;
@@ -220,6 +271,72 @@ function cacheCustomerId(
 	}
 }
 
+/** The action a billing route performs, or null when no route matches */
+function routeAction(route_path: string, method: string): BillingAction | null {
+	if (/^\/payment-method\/.+$/.test(route_path)) {
+		if (method === 'DELETE') return 'remove_payment_method';
+		if (method === 'PATCH') return 'set_default_payment_method';
+		return null;
+	}
+	switch (`${method} ${route_path}`) {
+		case 'GET /subscription':
+			return 'read_subscription';
+		case 'POST /subscription':
+			return 'change_subscription';
+		case 'DELETE /subscription':
+			return 'cancel_subscription';
+		case 'GET /invoice':
+			return 'list_invoices';
+		case 'GET /payment-method':
+			return 'list_payment_methods';
+		case 'POST /payment-method':
+			return 'add_payment_method';
+		case 'POST /portal':
+			return 'create_portal_session';
+		case 'POST /checkout':
+			return 'create_checkout_session';
+		case 'GET /plan':
+			return 'list_plans';
+		case 'GET /config':
+			return 'read_config';
+		case 'POST /sync':
+			return 'sync';
+		default:
+			return null;
+	}
+}
+
+const READ_ONLY_ACTIONS = new Set<BillingAction>([
+	'read_subscription',
+	'list_invoices',
+	'list_payment_methods',
+	'list_plans',
+	'read_config',
+]);
+
+/** Throws a 403 when the caller may not perform `action` (see `BillingConfig.authorize`) */
+async function authorizeAction(
+	event: RequestEvent,
+	config: ResolvedBillingConfig,
+	action: BillingAction,
+): Promise<void> {
+	let allowed: boolean;
+	if (config.authorize) {
+		allowed = await config.authorize(event, action);
+	} else {
+		// `is_org_admin` is undefined on auth versions that predate it; those
+		// keep the old behaviour rather than locking every member out
+		const locals = event.locals as Record<string, unknown>;
+		allowed =
+			config.billing_scope !== 'org' ||
+			READ_ONLY_ACTIONS.has(action) ||
+			locals.is_org_admin !== false;
+	}
+	if (!allowed) {
+		throw DelightError.forbidden('You do not have permission to manage billing');
+	}
+}
+
 export async function handleBillingRoute(
 	event: RequestEvent,
 	config: ResolvedBillingConfig,
@@ -227,6 +344,10 @@ export async function handleBillingRoute(
 	method: string,
 	ctx: RouteContext,
 ): Promise<Response> {
+	const action = routeAction(route_path, method);
+	if (!action) throw DelightError.notFound('Route not found');
+	await authorizeAction(event, config, action);
+
 	const stripe = getStripe(config);
 
 	// Handle parameterized routes (e.g., /payment-method/:id)
@@ -284,12 +405,24 @@ export async function handleBillingRoute(
 			const body = await parseBody(event.request);
 			const plan_id = body.plan_id as string;
 			const payment_method_id = body.payment_method_id as string | undefined;
-			const coupon = body.coupon as string | undefined;
+			const raw_coupon = body.coupon;
 
 			if (!plan_id) throw DelightError.badRequest('plan_id is required');
 
 			const plan = config.plans?.find((p) => p.id === plan_id);
 			if (!plan) throw DelightError.badRequest(`Unknown plan: ${plan_id}`);
+
+			// Clients may only apply coupons the app lists in allowed_coupons
+			let coupon: string | undefined;
+			if (raw_coupon !== undefined && raw_coupon !== null && raw_coupon !== '') {
+				if (
+					typeof raw_coupon !== 'string' ||
+					!config.allowed_coupons?.includes(raw_coupon)
+				) {
+					throw DelightError.badRequest('Coupon is not valid');
+				}
+				coupon = raw_coupon;
+			}
 
 			const customer_id = await ensureCustomer(event, config, ctx);
 
@@ -303,19 +436,22 @@ export async function handleBillingRoute(
 			const price = prices.data[0];
 			if (!price) throw DelightError.badRequest(`Price not found for plan: ${plan_id}`);
 
-			// Check for existing active subscription
+			// A trialing or past_due subscription is switched too, not duplicated.
+			// Canceled ones are listed as well: the newest goes into the idempotency key.
 			const subs = await stripeCall(() =>
 				stripe.subscriptions.list({
 					customer: customer_id,
-					status: 'active',
-					limit: 1,
+					status: 'all',
+					limit: 100,
 				}),
 			);
+			const existing = (['active', 'trialing', 'past_due'] as const)
+				.map((status) => subs.data.find((s) => s.status === status))
+				.find((s) => s !== undefined);
 
 			let changed: Stripe.Subscription;
-			if (subs.data.length > 0) {
+			if (existing) {
 				// Update existing subscription
-				const existing = subs.data[0];
 				changed = await stripeCall(() =>
 					stripe.subscriptions.update(existing.id, {
 						items: [
@@ -331,15 +467,35 @@ export async function handleBillingRoute(
 					}),
 				);
 			} else {
-				// Create new subscription
+				// Create new subscription. The idempotency key makes a double submit
+				// return the same subscription instead of creating a second one. It
+				// covers every client-chosen parameter, since Stripe rejects a reused
+				// key whose parameters differ, and a one-minute bucket, since Stripe
+				// replays a key's original response for 24 hours. The customer's newest
+				// subscription (newest first in the list) is part of it too, so
+				// subscribing again right after a cancel is a new request and not a
+				// replay of the create that was just cancelled.
+				const minute = Math.floor(Date.now() / 60_000);
+				const idempotency_key = [
+					'delight-subscription',
+					customer_id,
+					price.id,
+					payment_method_id ?? '',
+					coupon ?? '',
+					subs.data[0]?.id ?? '',
+					minute,
+				].join('-');
 				changed = await stripeCall(() =>
-					stripe.subscriptions.create({
-						customer: customer_id,
-						items: [{ price: price.id }],
-						...(payment_method_id ? { default_payment_method: payment_method_id } : {}),
-						...(plan.trial_days ? { trial_period_days: plan.trial_days } : {}),
-						...(coupon ? { coupon } : {}),
-					}),
+					stripe.subscriptions.create(
+						{
+							customer: customer_id,
+							items: [{ price: price.id }],
+							...(payment_method_id ? { default_payment_method: payment_method_id } : {}),
+							...(plan.trial_days ? { trial_period_days: plan.trial_days } : {}),
+							...(coupon ? { coupon } : {}),
+						},
+						{ idempotencyKey: idempotency_key },
+					),
 				);
 			}
 

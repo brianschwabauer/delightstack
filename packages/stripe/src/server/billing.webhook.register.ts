@@ -20,7 +20,8 @@ const REQUIRED_EVENTS: Stripe.WebhookEndpointCreateParams.EnabledEvent[] = [
 
 /**
  * Ensures a webhook endpoint is registered in Stripe for this app.
- * Called automatically on first webhook request if webhook_secret is not provided.
+ * Called automatically on the first webhook request in dev mode when
+ * webhook_secret is not provided (never outside dev mode).
  *
  * In dev mode: deletes any existing webhook with the same URL and creates a fresh one.
  * In production: warns that webhook_secret should be configured.

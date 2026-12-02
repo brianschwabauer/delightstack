@@ -15,8 +15,8 @@ runtime dependencies — it only imports `cloudflare:workers`.
   rejected when empty.
 - **Per-key buckets** — one DO instance manages many independent buckets (`login`, `api`, `upload`)
   so you can limit different actions separately.
-- **Native DO RPC** — `consume()`, `check()`, `getStatus()`, `setOptions()`, `reset()` called
-  directly, no fetch handlers.
+- **Native DO RPC** — `consumeIfAllowed()`, `consume()`, `check()`, `getStatus()`, `setOptions()`,
+  `reset()` called directly, no fetch handlers.
 - **Header-ready status** — `getStatus()` returns `remaining`, `limit`, and `reset_in_ms`.
 - **In-memory only** — state isn't persisted; limits reset if the DO is evicted (ideal for rate
   limiting — no storage latency, transient state is fine).
@@ -27,7 +27,7 @@ runtime dependencies — it only imports `cloudflare:workers`.
 pnpm add @delightstack/rate-limiter
 ```
 
-`@delightstack/rate-limiter` exports a single entry: `RateLimiterServer`.
+`@delightstack/rate-limiter` exports `RateLimiterServer` and the `rateLimitKey()` helper.
 
 ## 1. Re-export and bind the Durable Object
 
@@ -49,28 +49,37 @@ new_sqlite_classes = ["RateLimiterServer"]
 ## 2. Use it
 
 Address one instance **per identity** with `idFromName()` — an IP for per-IP limiting, a user ID for
-per-user, or a fixed string for a global limit:
+per-user, or a fixed string for a global limit. `rateLimitKey()` turns an IPv6 address into its /64
+prefix, so a client cannot rotate addresses within its own block to get fresh buckets:
 
 ```typescript
-const id = env.LIMITER.idFromName(ip_address);
-const limiter = env.LIMITER.get(id);
+import { rateLimitKey } from '@delightstack/rate-limiter';
 
-// configure the bucket for this key (once)
-await limiter.setOptions('api', { limit: 100, refill_per_second: 10 });
+const ip = rateLimitKey(request.headers.get('CF-Connecting-IP') || 'unknown');
+const limiter = env.LIMITER.get(env.LIMITER.idFromName(`api:${ip}`));
 
-const allowed = await limiter.consume('api', 1);
-if (!allowed) {
-	const status = await limiter.getStatus('api');
+// 100 requests per minute: bursts of 100, one more token every 0.6 seconds
+const result = await limiter.consumeIfAllowed('api', 1, {
+	max_tokens: 100,
+	refill_every_seconds: 0.6,
+});
+if (!result.allowed) {
 	return new Response('Too Many Requests', {
 		status: 429,
 		headers: {
-			'X-RateLimit-Limit': String(status.limit),
-			'X-RateLimit-Remaining': String(status.remaining),
-			'Retry-After': String(Math.ceil(status.reset_in_ms / 1000)),
+			'X-RateLimit-Limit': String(result.limit),
+			'X-RateLimit-Remaining': String(result.remaining),
+			'Retry-After': String(Math.ceil(result.reset_in_ms / 1000)),
 		},
 	});
 }
 ```
+
+`consumeIfAllowed()` checks and consumes in one call, so parallel requests cannot all pass a check
+before any of them is counted. Use it for login limits: count every attempt before checking the
+password. Pass the bucket options on every call. They are remembered per key, so two limits that
+reach the same instance never change each other's settings; `setOptions()` only sets the default
+for keys that never get options.
 
 <Aside>
 The same instance holds separate buckets per `key`, so one limiter can enforce different limits for

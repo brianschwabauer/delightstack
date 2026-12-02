@@ -104,6 +104,40 @@ export interface WebhookEventStore {
 	add(event_id: string): void | Promise<void>;
 }
 
+/**
+ * The operation a billing route performs, passed to `BillingConfig.authorize`.
+ *
+ * Read-only: `read_subscription`, `list_invoices`, `list_payment_methods`,
+ * `list_plans`, `read_config`. Every other action changes billing state.
+ */
+export type BillingAction =
+	/** GET /subscription */
+	| 'read_subscription'
+	/** POST /subscription — create a subscription or switch its plan */
+	| 'change_subscription'
+	/** DELETE /subscription */
+	| 'cancel_subscription'
+	/** GET /invoice */
+	| 'list_invoices'
+	/** GET /payment-method */
+	| 'list_payment_methods'
+	/** POST /payment-method — starts a setup Checkout session */
+	| 'add_payment_method'
+	/** PATCH /payment-method/:id */
+	| 'set_default_payment_method'
+	/** DELETE /payment-method/:id */
+	| 'remove_payment_method'
+	/** POST /portal */
+	| 'create_portal_session'
+	/** POST /checkout */
+	| 'create_checkout_session'
+	/** GET /plan */
+	| 'list_plans'
+	/** GET /config */
+	| 'read_config'
+	/** POST /sync */
+	| 'sync';
+
 /** Minimal RPC interface for the websocket server (avoids hard dependency) */
 export interface WebsocketRpc {
 	broadcast(message: Record<string, unknown>): void;
@@ -121,9 +155,10 @@ export interface BillingConfig<E extends string = string> {
 	publishable_key: string;
 
 	/**
-	 * Stripe webhook signing secret. If omitted, webhooks are
-	 * auto-registered and the secret is derived from the registration.
-	 * Provide this to use a manually configured webhook.
+	 * Stripe webhook signing secret. Required outside dev mode: without it
+	 * every webhook fails with a `billing/webhook_secret_missing` error. In
+	 * dev mode it may be omitted, and the webhook endpoint is auto-registered
+	 * on the first webhook request.
 	 */
 	webhook_secret?: string;
 
@@ -181,6 +216,27 @@ export interface BillingConfig<E extends string = string> {
 	 * @example ['https://app.example.com']
 	 */
 	allowed_return_origins?: string[];
+
+	/**
+	 * Stripe coupon ids a client may pass as `coupon` to POST /subscription.
+	 * Any other coupon is rejected with a 400. With no list, every
+	 * client-supplied coupon is rejected.
+	 * @example ['LAUNCH20']
+	 */
+	allowed_coupons?: readonly string[];
+
+	/**
+	 * Decides whether the signed-in caller may perform a billing route's
+	 * action. Return false to reject the request with a 403.
+	 *
+	 * Without it: in org scope, actions that change billing state are
+	 * rejected when `event.locals.is_org_admin === false` (an `undefined`
+	 * flag, from an app with no admin permission or an auth version that
+	 * does not set it, allows them).
+	 * Read-only actions are open to every org member. User scope is not
+	 * restricted.
+	 */
+	authorize?: (event: RequestEvent, action: BillingAction) => boolean | Promise<boolean>;
 
 	/**
 	 * Store used to deduplicate Stripe webhook events (idempotency).

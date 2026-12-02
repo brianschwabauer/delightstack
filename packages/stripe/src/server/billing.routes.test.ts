@@ -97,6 +97,15 @@ beforeEach(() => {
 	}
 	stripe_mock.billingPortal.sessions.create.mockReset();
 	stripe_mock.checkout.sessions.create.mockReset();
+
+	// The cached cus_me belongs to org_1 / user_1 unless a test says otherwise
+	stripe_mock.customers.retrieve.mockImplementation((id: string) =>
+		Promise.resolve(
+			id === 'cus_me'
+				? { id, metadata: { org_id: 'org_1', user_id: 'user_1' } }
+				: { id, metadata: {} },
+		),
+	);
 });
 
 describe('payment method ownership', () => {
@@ -668,4 +677,381 @@ describe('one-time plans (no interval)', () => {
 		>;
 		expect(args.invoice_creation).toBeUndefined();
 	});
+});
+
+describe('cached customer_id verification', () => {
+	it('ignores a cached customer that belongs to another org and uses the metadata search', async () => {
+		const setOrgState = vi.fn();
+		const locals = baseLocals({ org_state: { customer_id: 'cus_victim' }, setOrgState });
+		stripe_mock.customers.retrieve.mockResolvedValue({
+			id: 'cus_victim',
+			metadata: { org_id: 'org_victim' },
+		});
+		stripe_mock.customers.search.mockResolvedValue({ data: [{ id: 'cus_mine' }] });
+		stripe_mock.invoices.list.mockResolvedValue({ data: [] });
+
+		const event = makeEvent({ method: 'GET', path: '/invoice', locals });
+		await handleBillingRoute(event, config, '/invoice', 'GET', {});
+
+		expect(stripe_mock.customers.search).toHaveBeenCalledWith({
+			query: "metadata['org_id']:'org_1'",
+			limit: 1,
+		});
+		expect(stripe_mock.invoices.list).toHaveBeenCalledWith(
+			expect.objectContaining({ customer: 'cus_mine' }),
+		);
+		expect(setOrgState).toHaveBeenCalledWith({ customer_id: 'cus_mine' });
+	});
+
+	it('clears a cached customer that fails verification when the search finds none', async () => {
+		const setOrgState = vi.fn();
+		const locals = baseLocals({ org_state: { customer_id: 'cus_victim' }, setOrgState });
+		stripe_mock.customers.retrieve.mockResolvedValue({
+			id: 'cus_victim',
+			metadata: { org_id: 'org_victim' },
+		});
+		stripe_mock.customers.search.mockResolvedValue({ data: [] });
+
+		const event = makeEvent({ method: 'POST', path: '/portal', body: {}, locals });
+		await expect(
+			handleBillingRoute(event, config, '/portal', 'POST', {}),
+		).rejects.toThrow('No customer found');
+
+		expect(stripe_mock.billingPortal.sessions.create).not.toHaveBeenCalled();
+		expect(setOrgState).toHaveBeenCalledWith({ customer_id: null });
+	});
+
+	it('treats a cached customer that no longer exists as unverified', async () => {
+		const locals = baseLocals({ org_state: { customer_id: 'cus_gone' } });
+		const { default: RealStripe } = await import('stripe');
+		stripe_mock.customers.retrieve.mockRejectedValue(
+			new RealStripe.errors.StripeInvalidRequestError({
+				type: 'invalid_request_error',
+				message: 'No such customer',
+				statusCode: 404,
+			}),
+		);
+		stripe_mock.customers.search.mockResolvedValue({ data: [] });
+
+		const event = makeEvent({ method: 'GET', path: '/subscription', locals });
+		const response = await handleBillingRoute(event, config, '/subscription', 'GET', {});
+
+		expect(await response.json()).toEqual({ subscription: null });
+		expect(stripe_mock.subscriptions.list).not.toHaveBeenCalled();
+	});
+
+	it('keeps a cached customer that carries no ownership metadata (created outside the package)', async () => {
+		const setOrgState = vi.fn();
+		const locals = baseLocals({
+			org_state: { customer_id: 'cus_imported' },
+			setOrgState,
+		});
+		stripe_mock.customers.retrieve.mockResolvedValue({
+			id: 'cus_imported',
+			metadata: { crm_id: 'crm_42' },
+		});
+		stripe_mock.invoices.list.mockResolvedValue({ data: [] });
+
+		const event = makeEvent({ method: 'GET', path: '/invoice', locals });
+		await handleBillingRoute(event, config, '/invoice', 'GET', {});
+
+		expect(stripe_mock.invoices.list).toHaveBeenCalledWith(
+			expect.objectContaining({ customer: 'cus_imported' }),
+		);
+		expect(stripe_mock.customers.search).not.toHaveBeenCalled();
+		expect(stripe_mock.customers.create).not.toHaveBeenCalled();
+		expect(stripe_mock.customers.update).not.toHaveBeenCalled();
+		expect(setOrgState).not.toHaveBeenCalled();
+	});
+
+	for (const [label, customer] of [
+		['names only a user', { id: 'cus_other', metadata: { user_id: 'user_9' } }],
+		['is deleted', { id: 'cus_other', deleted: true }],
+	] as const) {
+		it(`treats a cached customer that ${label} as a mismatch`, async () => {
+			const setOrgState = vi.fn();
+			const locals = baseLocals({ org_state: { customer_id: 'cus_other' }, setOrgState });
+			stripe_mock.customers.retrieve.mockResolvedValue(customer);
+			stripe_mock.customers.search.mockResolvedValue({ data: [{ id: 'cus_mine' }] });
+			stripe_mock.invoices.list.mockResolvedValue({ data: [] });
+
+			const event = makeEvent({ method: 'GET', path: '/invoice', locals });
+			await handleBillingRoute(event, config, '/invoice', 'GET', {});
+
+			expect(stripe_mock.invoices.list).toHaveBeenCalledWith(
+				expect.objectContaining({ customer: 'cus_mine' }),
+			);
+			expect(setOrgState).toHaveBeenCalledWith({ customer_id: 'cus_mine' });
+		});
+	}
+
+	it('uses a verified cached customer without searching, verifying it once per request', async () => {
+		const locals = baseLocals();
+		stripe_mock.prices.list.mockResolvedValue({ data: [{ id: 'price_pro' }] });
+		stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+		stripe_mock.subscriptions.create.mockResolvedValue({
+			id: 'sub_new',
+			status: 'active',
+		});
+
+		const event = makeEvent({
+			method: 'POST',
+			path: '/subscription',
+			body: { plan_id: 'pro' },
+			locals,
+		});
+		await handleBillingRoute(event, config, '/subscription', 'POST', {});
+
+		expect(stripe_mock.customers.retrieve).toHaveBeenCalledTimes(1);
+		expect(stripe_mock.customers.retrieve).toHaveBeenCalledWith('cus_me');
+		expect(stripe_mock.customers.search).not.toHaveBeenCalled();
+		expect(stripe_mock.subscriptions.create).toHaveBeenCalledWith(
+			expect.objectContaining({ customer: 'cus_me' }),
+			expect.anything(),
+		);
+	});
+});
+
+describe('route authorization', () => {
+	const STATE_CHANGING: [string, string, unknown?][] = [
+		['POST', '/subscription', { plan_id: 'pro' }],
+		['DELETE', '/subscription'],
+		['POST', '/payment-method', {}],
+		['PATCH', '/payment-method/pm_1', {}],
+		['DELETE', '/payment-method/pm_1'],
+		['POST', '/portal', {}],
+		['POST', '/checkout', { plan_id: 'pro' }],
+		['POST', '/sync'],
+	];
+
+	for (const [method, path, body] of STATE_CHANGING) {
+		it(`rejects ${method} ${path} for a non-admin org member`, async () => {
+			const event = makeEvent({
+				method,
+				path,
+				body,
+				locals: baseLocals({ is_org_admin: false }),
+			});
+			const error = await handleBillingRoute(event, config, path, method, {}).catch(
+				(e: unknown) => e,
+			);
+			expect(error).toMatchObject({ status: 403 });
+			expect(stripe_mock.customers.retrieve).not.toHaveBeenCalled();
+		});
+	}
+
+	it('keeps read-only routes open to non-admin members', async () => {
+		const locals = baseLocals({ is_org_admin: false });
+		stripe_mock.invoices.list.mockResolvedValue({ data: [] });
+		stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+		stripe_mock.paymentMethods.list.mockResolvedValue({ data: [] });
+
+		for (const path of [
+			'/plan',
+			'/config',
+			'/subscription',
+			'/invoice',
+			'/payment-method',
+		]) {
+			const event = makeEvent({ method: 'GET', path, locals });
+			const response = await handleBillingRoute(event, config, path, 'GET', {});
+			expect(response.status).toBe(200);
+		}
+	});
+
+	it('allows state-changing routes when is_org_admin is true or not set (older auth)', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+
+		for (const is_org_admin of [true, undefined]) {
+			const event = makeEvent({
+				method: 'POST',
+				path: '/sync',
+				locals: baseLocals({ is_org_admin }),
+			});
+			const response = await handleBillingRoute(event, config, '/sync', 'POST', {});
+			expect(response.status).toBe(200);
+		}
+	});
+
+	it('does not restrict user-scoped billing by default', async () => {
+		const user_config = defineBillingConfig({
+			secret_key: 'sk_test_routes',
+			publishable_key: 'pk_test_routes',
+			app_url: 'https://app.test',
+			billing_scope: 'user',
+		});
+		stripe_mock.customers.search.mockResolvedValue({ data: [] });
+
+		const event = makeEvent({
+			method: 'POST',
+			path: '/sync',
+			locals: baseLocals({ is_org_admin: false }),
+		});
+		const response = await handleBillingRoute(event, user_config, '/sync', 'POST', {});
+		expect(response.status).toBe(200);
+	});
+
+	it('uses a custom authorize callback with the route action', async () => {
+		const authorize = vi.fn((_event: RequestEvent, action: string) => action !== 'sync');
+		const custom = { ...config, authorize };
+
+		const denied = makeEvent({ method: 'POST', path: '/sync', locals: baseLocals() });
+		await expect(
+			handleBillingRoute(denied, custom, '/sync', 'POST', {}),
+		).rejects.toMatchObject({ status: 403 });
+		expect(authorize).toHaveBeenCalledWith(denied, 'sync');
+
+		// The callback replaces the default is_org_admin rule
+		const allowed = makeEvent({
+			method: 'GET',
+			path: '/plan',
+			locals: baseLocals({ is_org_admin: false }),
+		});
+		const response = await handleBillingRoute(allowed, custom, '/plan', 'GET', {});
+		expect(response.status).toBe(200);
+		expect(authorize).toHaveBeenLastCalledWith(allowed, 'list_plans');
+	});
+
+	it('still returns 404 for unknown routes', async () => {
+		const event = makeEvent({ method: 'GET', path: '/nope', locals: baseLocals() });
+		await expect(
+			handleBillingRoute(event, config, '/nope', 'GET', {}),
+		).rejects.toMatchObject({ status: 404 });
+	});
+});
+
+describe('POST /subscription hardening', () => {
+	function activeSub(status: string) {
+		return {
+			id: `sub_${status}`,
+			status,
+			created: 1000,
+			items: {
+				data: [{ id: 'si_1', price: { product: { metadata: { plan_id: 'pro' } } } }],
+			},
+			current_period_start: 1000,
+			current_period_end: 2000,
+			cancel_at: null,
+			canceled_at: null,
+			trial_start: null,
+			trial_end: null,
+		};
+	}
+
+	beforeEach(() => {
+		stripe_mock.prices.list.mockResolvedValue({ data: [{ id: 'price_pro' }] });
+		stripe_mock.subscriptions.create.mockResolvedValue({
+			id: 'sub_new',
+			status: 'active',
+		});
+		stripe_mock.subscriptions.update.mockImplementation((id: string) =>
+			Promise.resolve({ id, status: 'active' }),
+		);
+	});
+
+	async function subscribe(body: Record<string, unknown>, cfg = config) {
+		const event = makeEvent({
+			method: 'POST',
+			path: '/subscription',
+			body,
+			locals: baseLocals(),
+		});
+		return handleBillingRoute(event, cfg, '/subscription', 'POST', {});
+	}
+
+	it('rejects a client coupon when no allowed_coupons are configured', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+		await expect(subscribe({ plan_id: 'pro', coupon: 'FREE100' })).rejects.toMatchObject({
+			status: 400,
+		});
+		expect(stripe_mock.subscriptions.create).not.toHaveBeenCalled();
+		expect(stripe_mock.customers.create).not.toHaveBeenCalled();
+	});
+
+	it('rejects a coupon that is not in allowed_coupons', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+		const cfg = { ...config, allowed_coupons: ['LAUNCH20'] };
+		await expect(
+			subscribe({ plan_id: 'pro', coupon: 'FREE100' }, cfg),
+		).rejects.toMatchObject({ status: 400 });
+		await expect(
+			subscribe({ plan_id: 'pro', coupon: { id: 'LAUNCH20' } }, cfg),
+		).rejects.toMatchObject({ status: 400 });
+		expect(stripe_mock.subscriptions.create).not.toHaveBeenCalled();
+	});
+
+	it('applies a coupon that is in allowed_coupons', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+		const cfg = { ...config, allowed_coupons: ['LAUNCH20'] };
+		await subscribe({ plan_id: 'pro', coupon: 'LAUNCH20' }, cfg);
+		expect(stripe_mock.subscriptions.create).toHaveBeenCalledWith(
+			expect.objectContaining({ coupon: 'LAUNCH20' }),
+			expect.anything(),
+		);
+	});
+
+	for (const status of ['trialing', 'past_due']) {
+		it(`switches a ${status} subscription instead of creating a second one`, async () => {
+			// Honour the status filter, as Stripe does
+			stripe_mock.subscriptions.list.mockImplementation((params: { status?: string }) =>
+				Promise.resolve({
+					data: [activeSub(status)].filter(
+						(s) =>
+							!params?.status || params.status === 'all' || s.status === params.status,
+					),
+					has_more: false,
+				}),
+			);
+			await subscribe({ plan_id: 'pro' });
+
+			expect(stripe_mock.subscriptions.create).not.toHaveBeenCalled();
+			expect(stripe_mock.subscriptions.update).toHaveBeenCalledWith(
+				`sub_${status}`,
+				expect.objectContaining({
+					items: [{ id: 'si_1', deleted: true }, { price: 'price_pro' }],
+				}),
+			);
+		});
+	}
+
+	it('creates new subscriptions with an idempotency key so a double submit cannot double-subscribe', async () => {
+		vi.useFakeTimers({ now: new Date('2026-01-01T00:00:10Z') });
+		try {
+			stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+			await subscribe({ plan_id: 'pro', payment_method_id: 'pm_1' });
+			vi.setSystemTime(new Date('2026-01-01T00:00:40Z'));
+			await subscribe({ plan_id: 'pro', payment_method_id: 'pm_1' });
+
+			const [first, second] = stripe_mock.subscriptions.create.mock.calls.map(
+				(call) => (call[1] as { idempotencyKey: string }).idempotencyKey,
+			);
+			expect(first).toBe(second);
+			expect(first).toContain('cus_me');
+			expect(first).toContain('price_pro');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
+describe('org scope without an org', () => {
+	for (const [path, body] of [
+		['/subscription', { plan_id: 'pro' }],
+		['/payment-method', {}],
+		['/checkout', { plan_id: 'pro' }],
+	] as const) {
+		it(`POST ${path} returns 400 instead of creating an unlinked customer`, async () => {
+			stripe_mock.prices.list.mockResolvedValue({ data: [{ id: 'price_pro' }] });
+			const event = makeEvent({
+				method: 'POST',
+				path,
+				body,
+				locals: baseLocals({ org_id: null, org: null, org_state: {} }),
+			});
+			await expect(
+				handleBillingRoute(event, config, path, 'POST', {}),
+			).rejects.toMatchObject({ status: 400 });
+			expect(stripe_mock.customers.create).not.toHaveBeenCalled();
+		});
+	}
 });

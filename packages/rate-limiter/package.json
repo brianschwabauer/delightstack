@@ -39,8 +39,9 @@
 	"scripts": {
 		"build": "svelte-package -i src",
 		"dev": "svelte-package -w -i src",
+		"check": "tsgo --noEmit",
 		"typecheck": "tsgo --noEmit",
-		"test": "vitest"
+		"test": "vitest run"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^4.20251120.0",

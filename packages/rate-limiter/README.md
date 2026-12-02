@@ -35,7 +35,7 @@ Token bucket rate limiter for Cloudflare Workers, implemented as a Durable Objec
   │  │  "upload"  → { count: 3, last_refill: 1708300020 }  │        │
   │  └─────────────────────────────────────────────────────┘        │
   │                                                                 │
-  │  setOptions()  check()  consume()  getStatus()  reset()         │
+  │  consumeIfAllowed()  consume()  check()  getStatus()  reset()   │
   └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -68,24 +68,25 @@ new_classes = ["RateLimiterServer"]
 ### 3. Use in your Worker
 
 ```typescript
+import { rateLimitKey } from '@delightstack/rate-limiter';
+
 export default {
 	async fetch(request: Request, env: Env) {
-		const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-		const limiter = env.LIMITER.get(env.LIMITER.idFromName(ip));
+		const ip = rateLimitKey(request.headers.get('CF-Connecting-IP') || 'unknown');
+		const limiter = env.LIMITER.get(env.LIMITER.idFromName(`api:${ip}`));
 
-		// Configure: 10 requests per 60 seconds
-		await limiter.setOptions({ max_tokens: 10, refill_every_seconds: 60 });
-
-		// Try to consume a token
-		const allowed = await limiter.consume('api', 1);
-		if (!allowed) {
-			const status = await limiter.getStatus('api');
+		// 10 requests per minute: a burst of 10, then one token every 6 seconds
+		const result = await limiter.consumeIfAllowed('api', 1, {
+			max_tokens: 10,
+			refill_every_seconds: 6,
+		});
+		if (!result.allowed) {
 			return new Response('Too Many Requests', {
 				status: 429,
 				headers: {
-					'Retry-After': String(Math.ceil(status.reset_in_ms / 1000)),
-					'X-RateLimit-Limit': String(status.limit),
-					'X-RateLimit-Remaining': String(status.remaining),
+					'Retry-After': String(Math.ceil(result.reset_in_ms / 1000)),
+					'X-RateLimit-Limit': String(result.limit),
+					'X-RateLimit-Remaining': String(result.remaining),
 				},
 			});
 		}
@@ -125,11 +126,11 @@ Bucket:  [■ ■ ■ ■ ■]  5/5 tokens (full)
 
 Tokens refill one at a time at a fixed interval. The refill is calculated lazily on each `check()` or `consume()` call rather than using timers, so there is no background overhead. Sub-interval progress is preserved -- if 15 seconds pass with a 10-second interval, one token is added and the remaining 5 seconds count toward the next token.
 
+`max_tokens` is the burst size; `refill_every_seconds` sets the sustained rate. To allow N requests per minute over time, use `refill_every_seconds: 60 / N` (fractions are fine): `{ max_tokens: 100, refill_every_seconds: 0.6 }` sustains 100 per minute.
+
 ## API Reference
 
-### `setOptions(options: RateLimiterOptions): void`
-
-Configures the rate limiter. Only the provided fields are updated; omitted fields keep their current values.
+### Options
 
 ```typescript
 interface RateLimiterOptions {
@@ -140,34 +141,56 @@ interface RateLimiterOptions {
 }
 ```
 
-```typescript
-// Set both
-await limiter.setOptions({ max_tokens: 100, refill_every_seconds: 60 });
+`consumeIfAllowed()`, `consume()`, `check()` and `getStatus()` take the options as their last argument. Options passed for a key are remembered for that key; omitted fields fall back to the instance default. Pass the same options on every call for a key -- that way two usage patterns that reach the same Durable Object never change each other's limits.
 
-// Update only one (the other keeps its current value)
-await limiter.setOptions({ max_tokens: 50 });
-```
+### `setOptions(options: RateLimiterOptions): void`
 
-### `check(key: string, cost: number): boolean`
-
-Returns `true` if the bucket has at least `cost` tokens available. Does **not** consume any tokens. Use this when you want to inspect the limit without affecting it.
+Sets the instance default, used for keys that never receive options per call. Only the provided fields are updated. It is per instance and in memory, so if two parts of your app share a Durable Object name, pass options per call instead.
 
 ```typescript
-const can_proceed = await limiter.check('login', 1);
+await limiter.setOptions({ max_tokens: 100, refill_every_seconds: 0.6 });
 ```
 
-### `consume(key: string, cost: number): boolean`
+### `consumeIfAllowed(key: string, cost = 1, options?: RateLimiterOptions): RateLimiterResult`
+
+Consumes `cost` tokens if the bucket has them, and returns the outcome together with the bucket's status in one RPC. Nothing is consumed when `allowed` is `false`. Use this for login-style limits: because the check and the consume happen in one call, parallel attempts cannot all pass a check before any of them is counted.
+
+```typescript
+interface RateLimiterResult extends RateLimiterStatus {
+	allowed: boolean;
+}
+```
+
+```typescript
+const result = await limiter.consumeIfAllowed('login', 1, { max_tokens: 5, refill_every_seconds: 60 });
+if (!result.allowed) {
+	return new Response('Too many login attempts', {
+		status: 429,
+		headers: { 'Retry-After': String(Math.ceil(result.reset_in_ms / 1000)) },
+	});
+}
+```
+
+### `check(key: string, cost: number, options?: RateLimiterOptions): boolean`
+
+Returns `true` if the bucket has at least `cost` tokens available. Does **not** consume any tokens. Use this when you want to inspect the limit without affecting it. A `check()` followed by a separate `consume()` is two RPCs, and other requests can run in between; use `consumeIfAllowed()` to enforce a limit.
+
+```typescript
+const can_proceed = await limiter.check('export', 1, options);
+```
+
+### `consume(key: string, cost: number, options?: RateLimiterOptions): boolean`
 
 Attempts to consume `cost` tokens from the bucket. Returns `true` if the tokens were consumed, `false` if there were not enough tokens (no tokens are consumed on failure).
 
 ```typescript
-const allowed = await limiter.consume('api', 1);
+const allowed = await limiter.consume('api', 1, options);
 if (!allowed) {
 	return new Response('Too Many Requests', { status: 429 });
 }
 ```
 
-### `getStatus(key: string): RateLimiterStatus`
+### `getStatus(key: string, options?: RateLimiterOptions): RateLimiterStatus`
 
 Returns the current state of a bucket. Useful for populating rate-limit response headers.
 
@@ -183,7 +206,7 @@ interface RateLimiterStatus {
 ```
 
 ```typescript
-const status = await limiter.getStatus('api');
+const status = await limiter.getStatus('api', options);
 response.headers.set('X-RateLimit-Limit', String(status.limit));
 response.headers.set('X-RateLimit-Remaining', String(status.remaining));
 response.headers.set('X-RateLimit-Reset', String(Math.ceil(status.reset_in_ms / 1000)));
@@ -197,54 +220,73 @@ Clears a bucket, restoring it to full capacity on the next access. Useful for un
 await limiter.reset('login');
 ```
 
+### `rateLimitKey(ip: string): string`
+
+Turns a client IP into a rate-limit identity. IPv6 addresses become their /64 prefix, since one client usually controls a whole /64 and could otherwise rotate addresses to get fresh buckets. IPv4 addresses (and IPv4-mapped IPv6) are returned as the plain IPv4 address.
+
+```typescript
+import { rateLimitKey } from '@delightstack/rate-limiter';
+
+rateLimitKey('203.0.113.7'); // '203.0.113.7'
+rateLimitKey('2001:db8:abcd:12:1:2:3:4'); // '2001:db8:abcd:12::/64'
+```
+
 ## Usage Patterns
 
 ### Per-IP rate limiting
 
 ```typescript
-const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-const limiter = env.LIMITER.get(env.LIMITER.idFromName(ip));
-await limiter.setOptions({ max_tokens: 60, refill_every_seconds: 1 });
-const allowed = await limiter.consume('request', 1);
+const ip = rateLimitKey(request.headers.get('CF-Connecting-IP') || 'unknown');
+const limiter = env.LIMITER.get(env.LIMITER.idFromName(`request:${ip}`));
+
+// Bursts of 60, one more token every second
+const { allowed } = await limiter.consumeIfAllowed('request', 1, {
+	max_tokens: 60,
+	refill_every_seconds: 1,
+});
 ```
 
 ### Per-user with separate limits per action
 
 ```typescript
-const limiter = env.LIMITER.get(env.LIMITER.idFromName(user.id));
-await limiter.setOptions({ max_tokens: 100, refill_every_seconds: 60 });
+const limiter = env.LIMITER.get(env.LIMITER.idFromName(`user:${user.id}`));
 
-// Different keys for different actions within the same limiter
-await limiter.consume('api', 1); // 100 API calls/minute
-await limiter.consume('upload', 10); // 10 uploads/minute (costs 10 tokens each)
+// Different keys for different actions, each with its own options
+await limiter.consumeIfAllowed('api', 1, { max_tokens: 100, refill_every_seconds: 0.6 }); // 100 API calls/minute
+await limiter.consumeIfAllowed('upload', 1, { max_tokens: 10, refill_every_seconds: 6 }); // 10 uploads/minute
 ```
 
 ### Login brute-force protection
 
+Count every attempt before checking the password, in one call. A separate `check()` and `consume()` would let a burst of parallel attempts all pass the check before any of them was counted.
+
 ```typescript
-const limiter = env.LIMITER.get(env.LIMITER.idFromName(ip));
-await limiter.setOptions({ max_tokens: 5, refill_every_seconds: 300 });
+const ip = rateLimitKey(request.headers.get('CF-Connecting-IP') || 'unknown');
+// Its own Durable Object name, so no other limit can change these options
+const limiter = env.LIMITER.get(env.LIMITER.idFromName(`login:${ip}`));
 
-// Check before attempting login
-const allowed = await limiter.check('login', 1);
-if (!allowed) {
-	return new Response('Too many login attempts. Try again later.', { status: 429 });
+const result = await limiter.consumeIfAllowed('login', 1, {
+	max_tokens: 5,
+	refill_every_seconds: 300,
+});
+if (!result.allowed) {
+	return new Response('Too many login attempts. Try again later.', {
+		status: 429,
+		headers: { 'Retry-After': String(Math.ceil(result.reset_in_ms / 1000)) },
+	});
 }
 
-// Only consume on failed attempt
 const success = await authenticate(email, password);
-if (!success) {
-	await limiter.consume('login', 1);
-}
 ```
 
 ### Weighted costs
 
 ```typescript
 // Different operations cost different amounts of tokens
-await limiter.consume('api', 1); // Read: 1 token
-await limiter.consume('api', 5); // Write: 5 tokens
-await limiter.consume('api', 10); // Bulk operation: 10 tokens
+const options = { max_tokens: 100, refill_every_seconds: 0.6 };
+await limiter.consumeIfAllowed('api', 1, options); // Read: 1 token
+await limiter.consumeIfAllowed('api', 5, options); // Write: 5 tokens
+await limiter.consumeIfAllowed('api', 10, options); // Bulk operation: 10 tokens
 ```
 
 ## Design Decisions
@@ -271,11 +313,13 @@ Using `idFromName(ip_address)` creates one DO instance per IP. A single global D
 
 ## Exports
 
-| Export               | Description                                     |
-| -------------------- | ----------------------------------------------- |
-| `RateLimiterServer`  | Durable Object class -- re-export from your app |
-| `RateLimiterOptions` | Type for `setOptions()` parameter               |
-| `RateLimiterStatus`  | Type for `getStatus()` return value             |
+| Export               | Description                                        |
+| -------------------- | -------------------------------------------------- |
+| `RateLimiterServer`  | Durable Object class -- re-export from your app    |
+| `rateLimitKey`       | Client IP to rate-limit key (IPv6 /64 prefix)      |
+| `RateLimiterOptions` | Bucket options (per call, or `setOptions()`)       |
+| `RateLimiterStatus`  | Type for `getStatus()` return value                |
+| `RateLimiterResult`  | Type for `consumeIfAllowed()` return value         |
 
 ## Project Structure
 
@@ -287,5 +331,5 @@ packages/rate-limiter/
   src/
     index.ts                        # Barrel export
     rate-limiter.server.ts          # RateLimiterServer class
-    rate-limiter.server.test.ts     # Tests (28 cases)
+    rate-limiter.server.test.ts     # Tests
 ```

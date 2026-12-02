@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { RequestEvent } from '@sveltejs/kit';
+import RealStripe from 'stripe';
 import type Stripe from 'stripe';
 import { DelightError } from '@delightstack/utilities';
 import { defineBillingConfig, type WebhookEventStore } from './billing.config.js';
@@ -7,7 +8,7 @@ import { handleWebhook, resetWebhookSecretCache } from './billing.webhook.js';
 
 const { stripe_mock } = vi.hoisted(() => ({
 	stripe_mock: {
-		webhooks: { constructEvent: vi.fn() },
+		webhooks: { constructEvent: vi.fn(), constructEventAsync: vi.fn() },
 		customers: { retrieve: vi.fn() },
 		subscriptions: { list: vi.fn() },
 		webhookEndpoints: { list: vi.fn(), create: vi.fn(), del: vi.fn() },
@@ -62,16 +63,23 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
 	});
 }
 
-/** Makes constructEvent return the given event for 'valid_sig', throw otherwise */
+/** Makes constructEventAsync resolve the given event for 'valid_sig', reject otherwise */
 function signEvent(stripe_event: FakeStripeEvent) {
-	stripe_mock.webhooks.constructEvent.mockImplementation((_body: string, sig: string) => {
-		if (sig !== 'valid_sig') throw new Error('Invalid signature');
-		return stripe_event;
-	});
+	stripe_mock.webhooks.constructEventAsync.mockImplementation(
+		async (_body: string, sig: string) => {
+			if (sig !== 'valid_sig') throw new Error('Invalid signature');
+			return stripe_event;
+		},
+	);
 }
 
 beforeEach(() => {
 	stripe_mock.webhooks.constructEvent.mockReset();
+	stripe_mock.webhooks.constructEventAsync.mockReset();
+	// The sync variant cannot run on Workers' SubtleCrypto provider
+	stripe_mock.webhooks.constructEvent.mockImplementation(() => {
+		throw new Error('SubtleCryptoProvider cannot be used in a synchronous context.');
+	});
 	stripe_mock.customers.retrieve.mockReset();
 	stripe_mock.subscriptions.list.mockReset();
 	stripe_mock.webhookEndpoints.list.mockReset();
@@ -111,6 +119,52 @@ describe('webhook signature handling', () => {
 		signEvent(makeStripeEvent('some.unhandled.event', {}));
 		const response = await handleWebhook(makeRequestEvent(), config, {});
 		expect(response.status).toBe(200);
+	});
+
+	it('verifies with constructEventAsync and the SubtleCrypto provider, never the sync variant', async () => {
+		const config = makeConfig();
+		signEvent(makeStripeEvent('some.unhandled.event', {}));
+		await handleWebhook(makeRequestEvent(), config, {});
+
+		expect(stripe_mock.webhooks.constructEvent).not.toHaveBeenCalled();
+		expect(stripe_mock.webhooks.constructEventAsync).toHaveBeenCalledWith(
+			'{}',
+			'valid_sig',
+			'whsec_test',
+			undefined,
+			expect.any(RealStripe.createSubtleCryptoProvider().constructor),
+		);
+	});
+
+	it('accepts a real Web Crypto signature and rejects a tampered body', async () => {
+		const real = new RealStripe('sk_test_webhook');
+		stripe_mock.webhooks.constructEventAsync.mockImplementation(
+			(...args: Parameters<Stripe['webhooks']['constructEventAsync']>) =>
+				real.webhooks.constructEventAsync(...args),
+		);
+		const payload = JSON.stringify({ id: 'evt_real', type: 'some.unhandled.event' });
+		const header = await real.webhooks.generateTestHeaderStringAsync({
+			payload,
+			secret: 'whsec_test',
+			cryptoProvider: RealStripe.createSubtleCryptoProvider(),
+		});
+
+		const signed = (body: string) =>
+			({
+				request: new Request('https://app.test/api/billing/webhook', {
+					method: 'POST',
+					body,
+					headers: { 'stripe-signature': header },
+				}),
+				url: new URL('https://app.test/api/billing/webhook'),
+			}) as unknown as RequestEvent;
+
+		const response = await handleWebhook(signed(payload), makeConfig(), {});
+		expect(response.status).toBe(200);
+
+		await expect(
+			handleWebhook(signed(payload.replace('evt_real', 'evt_fake')), makeConfig(), {}),
+		).rejects.toThrow('Invalid webhook signature');
 	});
 });
 
@@ -461,24 +515,64 @@ describe('webhook secret auto-registration', () => {
 		expect(stripe_mock.webhookEndpoints.create).toHaveBeenCalledTimes(1);
 	});
 
-	it('throws a clear setup error in production when a webhook exists but no secret is configured', async () => {
+	it('fails with a configuration error outside dev mode and never auto-registers', async () => {
 		const config = makeConfig({ webhook_secret: undefined, dev: false });
 		signEvent(makeStripeEvent('some.unhandled.event', {}));
 
+		const error = await handleWebhook(makeRequestEvent(), config, {}).catch(
+			(e: unknown) => e,
+		);
+		expect(error).toBeInstanceOf(DelightError);
+		expect(error).toMatchObject({ status: 500, code: 'billing/webhook_secret_missing' });
+		expect((error as DelightError).message).toContain('webhook_secret');
+		expect(stripe_mock.webhookEndpoints.list).not.toHaveBeenCalled();
+		expect(stripe_mock.webhookEndpoints.del).not.toHaveBeenCalled();
+		expect(stripe_mock.webhookEndpoints.create).not.toHaveBeenCalled();
+	});
+
+	it('does not re-register (delete and recreate) once this isolate holds a secret', async () => {
+		const config = makeConfig({ webhook_secret: undefined, dev: true });
+		signEvent(makeStripeEvent('some.unhandled.event', {}));
+
+		const endpoint = {
+			id: 'we_dev',
+			url: 'https://app.test/api/billing/webhook',
+			status: 'enabled',
+		};
+		stripe_mock.webhookEndpoints.list.mockResolvedValue({ data: [], has_more: false });
+		stripe_mock.webhookEndpoints.create.mockResolvedValue({
+			...endpoint,
+			secret: 'whsec_dev',
+		});
+		await handleWebhook(makeRequestEvent(), config, {});
+
+		// The endpoint now exists in Stripe; later webhooks must keep using it
 		stripe_mock.webhookEndpoints.list.mockResolvedValue({
-			data: [
-				{
-					id: 'we_existing',
-					url: 'https://app.test/api/billing/webhook',
-					status: 'enabled',
-				},
-			],
+			data: [endpoint],
 			has_more: false,
 		});
+		await handleWebhook(makeRequestEvent(), config, {});
+		await handleWebhook(makeRequestEvent(), config, {});
 
-		await expect(handleWebhook(makeRequestEvent(), config, {})).rejects.toMatchObject({
-			code: 'billing/webhook_secret_missing',
-		});
+		expect(stripe_mock.webhookEndpoints.list).toHaveBeenCalledTimes(1);
+		expect(stripe_mock.webhookEndpoints.create).toHaveBeenCalledTimes(1);
+		expect(stripe_mock.webhookEndpoints.del).not.toHaveBeenCalled();
+		expect(stripe_mock.webhooks.constructEventAsync).toHaveBeenLastCalledWith(
+			'{}',
+			'valid_sig',
+			'whsec_dev',
+			undefined,
+			expect.anything(),
+		);
+	});
+
+	it('does not call Stripe for an unsigned request in dev mode', async () => {
+		const config = makeConfig({ webhook_secret: undefined, dev: true });
+
+		await expect(handleWebhook(makeRequestEvent(null), config, {})).rejects.toThrow(
+			'Missing Stripe signature',
+		);
+		expect(stripe_mock.webhookEndpoints.list).not.toHaveBeenCalled();
 		expect(stripe_mock.webhookEndpoints.create).not.toHaveBeenCalled();
 	});
 });

@@ -8,6 +8,7 @@ export {
 	type AuthOrgRecord,
 	type WebsocketRpc,
 	type WebhookEventStore,
+	type BillingAction,
 } from './billing.config.js';
 export {
 	durableObjectEventStore,

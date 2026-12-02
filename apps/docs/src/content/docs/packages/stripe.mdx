@@ -80,6 +80,63 @@ import { reportMeterEvent } from '@delightstack/stripe/server';
 await reportMeterEvent(billing, { meter: 'ai-tokens', value: 1200, customer });
 ```
 
+## Who can change billing
+
+Every billing route except the webhook needs a signed-in session. In org scope, routes that change
+billing state (`change_subscription`, `cancel_subscription`, `add_payment_method`,
+`set_default_payment_method`, `remove_payment_method`, `create_portal_session`,
+`create_checkout_session`, `sync`) return 403 when `locals.is_org_admin` is `false`. Read-only
+routes (`read_subscription`, `list_invoices`, `list_payment_methods`, `list_plans`, `read_config`)
+stay open to every member. When `is_org_admin` is `undefined` (the auth config has no admin
+permission, or the auth version does not set the flag) every route stays open. User-scoped billing is not restricted. `is_org_admin` is the admin permission bit from the
+session token, so an org owner whose admin permission was removed is refused too; pass `authorize`
+if ownership alone should count.
+
+To decide yourself, pass `authorize`. It replaces the default rule and runs in both scopes:
+
+```ts
+defineBillingConfig({
+	// ...
+	authorize: (event, action) =>
+		action.startsWith('list_') || action.startsWith('read_') || isBillingManager(event),
+});
+```
+
+In org scope, routes that create a Stripe customer (`POST /subscription`, `/checkout`,
+`/payment-method`) return 400 when the request has no `org_id`.
+
+The `customer_id` cached in the `org_state` cookie is checked against Stripe before use. It is
+used when the customer's metadata names the current org (org scope) or user (user scope), or
+carries neither `org_id` nor `user_id`. When the metadata names another org or user, or the
+customer is deleted or missing, the package finds the customer by that metadata instead and
+rewrites the cache. Give customers created outside the package (imported, or made in the Stripe
+dashboard) the same `org_id` / `user_id` metadata keys: the metadata search only finds customers
+that carry them.
+
+## Coupons
+
+`POST /subscription` applies a client-supplied `coupon` only when it is listed in
+`allowed_coupons`; any other coupon is a 400, and with no list every coupon is a 400.
+
+```ts
+defineBillingConfig({
+	// ...
+	allowed_coupons: ['LAUNCH20'],
+});
+```
+
+A customer with an `active`, `trialing` or `past_due` subscription is switched to the new plan
+rather than given a second subscription. New subscriptions are created with an idempotency key, so
+a double submit returns the same subscription.
+
+## Webhook secret
+
+Set `webhook_secret` to the endpoint's signing secret from the Stripe dashboard. Outside dev mode
+(`dev: false`, the default) a missing secret makes every webhook fail with a 500 whose `code` is
+`billing/webhook_secret_missing`; nothing is registered with Stripe. In dev mode the endpoint is
+registered on the first signed webhook, and each isolate keeps the secret it got. Signatures are
+checked with `constructEventAsync` and Web Crypto, which is what Cloudflare Workers supports.
+
 ## How plan bits are written
 
 A subscription sync writes the org's `plan` integer through the auth RPC. The package owns only
