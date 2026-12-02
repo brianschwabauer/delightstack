@@ -174,3 +174,71 @@ describe('Button naming and parts', () => {
 		expect(sizes).toEqual(['0.625rem', '0.6875rem']);
 	});
 });
+
+describe('Button with its own menu', () => {
+	it('is a plain link with an href even when it opens a menu', () => {
+		const link = render({
+			href: '/reports',
+			menu: text('Menu'),
+			children: text('Reports'),
+		}).querySelector('a')!;
+		expect(link.hasAttribute('role')).toBe(false);
+	});
+
+	it('hides its tooltip while the menu is open', async () => {
+		const target = render({
+			tooltip: 'Filter',
+			menu: text('Menu'),
+			children: text('Filter'),
+		});
+		const wrapper = target.querySelector<HTMLElement>('.button')!;
+		const tooltips = () => document.querySelectorAll('#tooltips [role="tooltip"]').length;
+
+		wrapper.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }));
+		expect(tooltips()).toBe(1);
+
+		target.querySelector('button')!.click();
+		flushSync();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		flushSync();
+		expect(target.querySelector('button')!.getAttribute('aria-expanded')).toBe('true');
+		expect(tooltips()).toBe(0);
+
+		wrapper.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }));
+		expect(tooltips()).toBe(0);
+	});
+});
+
+describe('Button tooltip beside a popover it opened', () => {
+	it('hides its tooltip while the consumer marks it aria-expanded', () => {
+		const target = render({
+			tooltip: 'About file review',
+			icon: true,
+			'aria-expanded': true,
+			'aria-haspopup': 'dialog',
+			children: text('?'),
+		});
+		const wrapper = target.querySelector<HTMLElement>('.button')!;
+		wrapper.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }));
+		expect(document.querySelectorAll('#tooltips [role="tooltip"]')).toHaveLength(0);
+		// The consumer's popup state reaches the button itself
+		const button = target.querySelector('button')!;
+		expect(button.getAttribute('aria-expanded')).toBe('true');
+		// It still names the icon button
+		expect(button.getAttribute('aria-haspopup')).toBe('dialog');
+		expect(button.getAttribute('aria-label')).toBe('About file review');
+	});
+
+	it('names the split chevron with dropdown_label', () => {
+		const chevron = () => document.querySelector('.dropdown-trigger')!;
+		render({ dropdown: text('More'), children: text('Export') });
+		expect(chevron().getAttribute('aria-label')).toBe('Toggle dropdown');
+		document.body.innerHTML = '';
+		render({
+			dropdown: text('More'),
+			dropdown_label: 'More export options',
+			children: text('Export'),
+		});
+		expect(chevron().getAttribute('aria-label')).toBe('More export options');
+	});
+});

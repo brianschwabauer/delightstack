@@ -169,6 +169,9 @@
 		/** Whether the dropdown menu should be disabled (and the secondary downdown button hidden) */
 		disable_dropdown = false,
 
+		/** The accessible name of the split button's chevron (when `dropdown` is set) */
+		dropdown_label = 'Toggle dropdown',
+
 		/** Whether the dropdown menu should close when the user clicks a button like element inside of it */
 		popover_close_on_inside_click = false,
 
@@ -437,6 +440,16 @@
 		}, remaining);
 	}
 
+	/** Something this button opened is showing: its own `menu` or `dropdown`, or
+	 *  a separate popover the consumer marks with `aria-expanded`. The tooltip
+	 *  steps aside so it doesn't sit over what opened. */
+	const expanded = $derived(
+		menuActive ||
+			dropdownActive ||
+			rest['aria-expanded'] === true ||
+			rest['aria-expanded'] === 'true',
+	);
+
 	function closeMenu() {
 		if (menuActive) menuActive = false;
 		if (dropdownActive) dropdownActive = false;
@@ -475,7 +488,7 @@
 	style:font-size={resolvedSize === undefined
 		? null
 		: (SIZE_FONTS[resolvedSize] ?? `var(--font-size-${resolvedSize})`)}
-	{@attach tooltip(tooltip_message)}>
+	{@attach tooltip(expanded ? '' : tooltip_message)}>
 	{#if badge}
 		<div class="badge" class:dot={badge === true}>
 			{#if badge !== true}{badge}{/if}
@@ -503,8 +516,8 @@
 		aria-busy={isLoading ? 'true' : null}
 		aria-pressed={isOption ? isSelected : null}
 		{value}
-		aria-haspopup={!!menu}
-		aria-expanded={menu ? menuActive : null}
+		aria-haspopup={menu ? true : (rest['aria-haspopup'] ?? null)}
+		aria-expanded={menu ? menuActive : (rest['aria-expanded'] ?? null)}
 		bind:this={button_element}
 		onclick={handleClick}>
 		<!-- The transition divs must sit DIRECTLY inside the {#if} that toggles
@@ -546,7 +559,7 @@
 			type="button"
 			aria-haspopup="true"
 			aria-expanded={dropdownActive}
-			aria-label="Toggle dropdown"
+			aria-label={dropdown_label}
 			title="Open for more actions"
 			disabled={resolvedDisabled}
 			{@attach ripple({
@@ -646,7 +659,6 @@
 			corner-shape: var(--_corner-shape);
 			border-radius: calc(var(--_radius) * var(--_corner-scale));
 		}
-		perspective: 100px;
 
 		&.pill {
 			--_radius: var(--radius-full);
@@ -698,6 +710,25 @@
 			--color-text-disabled: var(--color-warning-text-disabled);
 		}
 
+		/* Disabled labels on outline, transparent and translucent buttons: the
+		   button's own hue drained to low chroma, at a lightness that keeps 3:1
+		   against the page in either scheme (the solid fills take theirs from the
+		   --color-*-disabled tokens). */
+		--_tint: var(--color-action);
+		--_disabled-ink: oklch(from var(--_tint) 0.6 min(calc(c * 0.35), 0.06) h);
+		&.accent {
+			--_tint: var(--color-accent);
+		}
+		&.error {
+			--_tint: var(--color-error);
+		}
+		&.success {
+			--_tint: var(--color-success);
+		}
+		&.warning {
+			--_tint: var(--color-warning);
+		}
+
 		&.outline:not(.transparent):not(.translucent) {
 			--color-bg: transparent;
 			--color-bg-disabled: transparent;
@@ -709,14 +740,11 @@
 				oklch(from var(--color-action) min(l, 0.5) c h),
 				oklch(from var(--color-action) max(l, 0.65) c h)
 			);
-			--color-text-disabled: light-dark(
-				oklch(from var(--color-action) min(l + 0.1, 0.6) calc(c - 0.05) h),
-				oklch(from var(--color-action) max(l - 0.1, 0.55) calc(c - 0.05) h)
-			);
 			--color-text-active: light-dark(
 				oklch(from var(--color-action) min(l - 0.2, 0.3) c h),
 				oklch(from var(--color-action) max(l + 0.1, 0.75) c h)
 			);
+			--color-text-disabled: var(--_disabled-ink);
 
 			&.accent {
 				/* In dark mode the accent ink is near-white, so a full-strength
@@ -733,10 +761,6 @@
 					oklch(from var(--color-accent) min(l, 0.5) c h),
 					oklch(from var(--color-accent) max(l, 0.65) c h)
 				);
-				--color-text-disabled: light-dark(
-					oklch(from var(--color-accent) min(l + 0.1, 0.6) calc(c - 0.05) h),
-					oklch(from var(--color-accent) max(l - 0.1, 0.55) calc(c - 0.05) h)
-				);
 				--color-text-active: light-dark(
 					oklch(from var(--color-accent) min(l - 0.1, 0.4) c h),
 					oklch(from var(--color-accent) max(l + 0.1, 0.75) c h)
@@ -747,10 +771,6 @@
 				--color-text: light-dark(
 					oklch(from var(--color-error) min(l, 0.55) c h),
 					oklch(from var(--color-error) max(l, 0.65) c h)
-				);
-				--color-text-disabled: light-dark(
-					oklch(from var(--color-error) min(l + 0.1, 0.65) calc(c - 0.05) h),
-					oklch(from var(--color-error) max(l - 0.1, 0.55) calc(c - 0.05) h)
 				);
 				--color-text-active: light-dark(
 					oklch(from var(--color-error) min(l - 0.1, 0.45) c h),
@@ -763,10 +783,6 @@
 					oklch(from var(--color-success) min(l, 0.5) c h),
 					oklch(from var(--color-success) max(l, 0.65) c h)
 				);
-				--color-text-disabled: light-dark(
-					oklch(from var(--color-success) min(l + 0.1, 0.6) calc(c - 0.05) h),
-					oklch(from var(--color-success) max(l - 0.1, 0.55) calc(c - 0.05) h)
-				);
 				--color-text-active: light-dark(
 					oklch(from var(--color-success) min(l - 0.1, 0.4) c h),
 					oklch(from var(--color-success) max(l + 0.1, 0.75) c h)
@@ -775,10 +791,6 @@
 			&.warning {
 				--color-bg-active: rgb(from var(--color-warning) r g b / 0.1);
 				--color-text: var(--color-warning-fg);
-				--color-text-disabled: light-dark(
-					oklch(from var(--color-warning-fg) calc(l + 0.15) calc(c - 0.05) h),
-					oklch(from var(--color-warning-fg) calc(l - 0.15) calc(c - 0.05) h)
-				);
 				--color-text-active: light-dark(
 					oklch(from var(--color-warning-fg) calc(l - 0.08) c h),
 					oklch(from var(--color-warning-fg) calc(l + 0.08) c h)
@@ -834,28 +846,21 @@
 			   — a currentColor-relative dim — resolves against the *inherited* color.
 			   Nested in a muted container (e.g. Breadcrumbs' trail) that compounds and
 			   washes the disabled label into the background. Derive it from the
-			   button's own full-contrast --color-text instead; the accent/error/success
-			   variants below override with their own disabled tokens. */
+			   button's own colour instead (--_disabled-ink, which follows the
+			   accent/error/success/warning variant through --_tint). */
 			--color-text: light-dark(
 				oklch(from var(--color-action) min(l, 0.5) c h),
 				oklch(from var(--color-action) max(l, 0.65) c h)
-			);
-			--color-text-disabled: light-dark(
-				oklch(from var(--color-action) min(l + 0.1, 0.6) calc(c - 0.05) h),
-				oklch(from var(--color-action) max(l - 0.1, 0.55) calc(c - 0.05) h)
 			);
 			--color-text-active: light-dark(
 				oklch(from var(--color-action) min(l - 0.2, 0.3) c h),
 				oklch(from var(--color-action) max(l + 0.1, 0.75) c h)
 			);
+			--color-text-disabled: var(--_disabled-ink);
 			&.accent {
 				--color-text: light-dark(
 					oklch(from var(--color-accent) min(l, 0.5) c h),
 					oklch(from var(--color-accent) max(l, 0.65) c h)
-				);
-				--color-text-disabled: light-dark(
-					oklch(from var(--color-accent) min(l + 0.1, 0.6) calc(c - 0.05) h),
-					oklch(from var(--color-accent) max(l - 0.1, 0.55) calc(c - 0.05) h)
 				);
 				--color-text-active: light-dark(
 					oklch(from var(--color-accent) min(l - 0.1, 0.4) c h),
@@ -867,10 +872,6 @@
 					oklch(from var(--color-error) min(l, 0.55) c h),
 					oklch(from var(--color-error) max(l, 0.65) c h)
 				);
-				--color-text-disabled: light-dark(
-					oklch(from var(--color-error) min(l + 0.1, 0.65) calc(c - 0.05) h),
-					oklch(from var(--color-error) max(l - 0.1, 0.55) calc(c - 0.05) h)
-				);
 				--color-text-active: light-dark(
 					oklch(from var(--color-error) min(l - 0.1, 0.45) c h),
 					oklch(from var(--color-error) max(l + 0.1, 0.75) c h)
@@ -881,10 +882,6 @@
 					oklch(from var(--color-success) min(l, 0.5) c h),
 					oklch(from var(--color-success) max(l, 0.65) c h)
 				);
-				--color-text-disabled: light-dark(
-					oklch(from var(--color-success) min(l + 0.1, 0.6) calc(c - 0.05) h),
-					oklch(from var(--color-success) max(l - 0.1, 0.55) calc(c - 0.05) h)
-				);
 				--color-text-active: light-dark(
 					oklch(from var(--color-success) min(l - 0.1, 0.4) c h),
 					oklch(from var(--color-success) max(l + 0.1, 0.75) c h)
@@ -892,10 +889,6 @@
 			}
 			&.warning {
 				--color-text: var(--color-warning-fg);
-				--color-text-disabled: light-dark(
-					oklch(from var(--color-warning-fg) calc(l + 0.15) calc(c - 0.05) h),
-					oklch(from var(--color-warning-fg) calc(l - 0.15) calc(c - 0.05) h)
-				);
 				--color-text-active: light-dark(
 					oklch(from var(--color-warning-fg) calc(l - 0.08) c h),
 					oklch(from var(--color-warning-fg) calc(l + 0.08) c h)
@@ -1185,7 +1178,8 @@
 				background-color 300ms,
 				color 300ms,
 				box-shadow 300ms ease,
-				translate 200ms ease;
+				translate 200ms ease,
+				scale 200ms ease;
 			box-shadow: inset 0px 0px 0px 0px var(--color-text);
 			gap: 0.5em;
 
@@ -1211,10 +1205,18 @@
 				color: var(--color-text-active);
 				border: var(--button-border-active);
 				text-decoration: none;
-				transition: translate 200ms ease;
+				transition:
+					translate 200ms ease,
+					scale 200ms ease;
 			}
+			/* The press recedes by the depth a 100px perspective gives a 2–10px
+			   push away (more for small buttons), drawn as a flat scale:
+			   100 / (100 + depth). A real `perspective` on the wrapper made every
+			   button a 3D context, and Chrome then skipped painting buttons inside
+			   an animated dialog (Alert's Delete and Cancel stayed blank). */
 			&:active:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']) {
-				translate: 0px 1px clamp(-10px, calc(0.2em - 12px), -2px);
+				translate: 0px 1px;
+				scale: calc(1 / (1 + tan(atan2(clamp(2px, calc(12px - 0.2em), 10px), 100px))));
 			}
 		}
 
@@ -1693,7 +1695,8 @@
 				}
 				&:disabled,
 				&[aria-disabled='true'] {
-					color: rgba(255, 255, 255, 0.65);
+					color: rgba(255, 255, 255, 0.5);
+					background-color: rgba(0, 0, 0, 0.55);
 				}
 				&:focus-visible:not(:disabled):not(
 						[aria-disabled='true']:not([aria-busy='true'])

@@ -129,12 +129,15 @@ html {
 		oklch(from var(--color-primary) clamp(0.3, l, 0.5) min(0.3, c) h),
 		oklch(from var(--color-primary) clamp(0.4, l, 0.5) min(0.3, c) h)
 	);
-	/* Disabled fills drain toward the neutral ramp (low chroma, low contrast
-	   with the page) — a brighter, still-saturated fill read as MORE active
-	   than the enabled button beside it. */
+	/* Disabled fills drain toward the page (low chroma, low contrast with it)
+	   — a brighter, still-saturated fill read as MORE active than the enabled
+	   button beside it. Every filled colour (action, accent, error, success,
+	   warning) uses this same recipe: a pale chip in light mode and a deep one
+	   in dark, keeping a faint trace of its own hue (a disabled red is still
+	   faintly red), with a label at 3:1 or more against it. */
 	--color-action-disabled: light-dark(
-		oklch(from var(--color-action) 0.86 calc(c * 0.3) h),
-		oklch(from var(--color-action) 0.3 calc(c * 0.35) h)
+		oklch(from var(--color-action) 0.88 min(calc(c * 0.3), 0.04) h),
+		oklch(from var(--color-action) 0.3 min(calc(c * 0.35), 0.05) h)
 	);
 	--color-action-active: light-dark(
 		oklch(from var(--color-action) calc(l - 0.06) calc(c + 0.02) h),
@@ -145,8 +148,8 @@ html {
 		oklch(from var(--color-primary) 96% min(0.05, c) h)
 	);
 	--color-action-text-disabled: light-dark(
-		oklch(from var(--color-primary) 56% min(0.04, c) h),
-		oklch(from var(--color-primary) 60% min(0.04, c) h)
+		oklch(from var(--color-action) 0.52 min(calc(c * 0.35), 0.06) h),
+		oklch(from var(--color-action) 0.64 min(calc(c * 0.35), 0.06) h)
 	);
 	--color-action-text-active: light-dark(
 		oklch(from var(--color-primary) 100% min(0.03, c) h),
@@ -180,8 +183,8 @@ html {
 		oklch(from var(--color-secondary) 0.9 min(0.02, c) h)
 	);
 	--color-accent-disabled: light-dark(
-		oklch(from var(--color-accent) calc(l + 0.32) calc(c * 0.6) h),
-		oklch(from var(--color-accent) calc(l - 0.45) calc(c * 0.6) h)
+		oklch(from var(--color-accent) 0.88 min(calc(c * 0.3), 0.04) h),
+		oklch(from var(--color-accent) 0.3 min(calc(c * 0.35), 0.05) h)
 	);
 	--color-accent-active: light-dark(
 		oklch(from var(--color-accent) calc(l + 0.08) c h),
@@ -192,8 +195,8 @@ html {
 		oklch(from var(--color-secondary) 20% min(0.02, c) h)
 	);
 	--color-accent-text-disabled: light-dark(
-		oklch(from var(--color-secondary) 92% min(0.01, c) h),
-		oklch(from var(--color-secondary) 62% min(0.02, c) h)
+		oklch(from var(--color-accent) 0.52 min(calc(c * 0.35), 0.06) h),
+		oklch(from var(--color-accent) 0.64 min(calc(c * 0.35), 0.06) h)
 	);
 	--color-accent-text-active: light-dark(
 		oklch(from var(--color-secondary) 100% 0 h),
@@ -211,8 +214,8 @@ html {
 	   variants below — they lift lightness in dark mode. */
 	--color-error: light-dark(oklch(0.5 0.19 27), oklch(0.5 0.18 25));
 	--color-error-disabled: light-dark(
-		oklch(from var(--color-error) calc(l + 0.05) calc(c - 0.03) h),
-		oklch(from var(--color-error) calc(l - 0.05) calc(c - 0.03) h)
+		oklch(from var(--color-error) 0.88 min(calc(c * 0.3), 0.04) h),
+		oklch(from var(--color-error) 0.3 min(calc(c * 0.35), 0.05) h)
 	);
 	--color-error-active: oklch(from var(--color-error) calc(l - 0.05) calc(c + 0.01) h);
 	--color-error-text: light-dark(
@@ -220,15 +223,15 @@ html {
 		oklch(from var(--color-error) 100% 0.15 h)
 	);
 	--color-error-text-disabled: light-dark(
-		oklch(from var(--color-error) 92% 0.05 h),
-		oklch(from var(--color-error) 92% 0.05 h)
+		oklch(from var(--color-error) 0.52 min(calc(c * 0.35), 0.06) h),
+		oklch(from var(--color-error) 0.64 min(calc(c * 0.35), 0.06) h)
 	);
 	--color-error-text-active: white;
 
 	--color-success: light-dark(oklch(0.5 0.115 168), oklch(0.5 0.105 168));
 	--color-success-disabled: light-dark(
-		oklch(from var(--color-success) calc(l + 0.05) calc(c - 0.03) h),
-		oklch(from var(--color-success) calc(l - 0.05) calc(c - 0.03) h)
+		oklch(from var(--color-success) 0.88 min(calc(c * 0.3), 0.04) h),
+		oklch(from var(--color-success) 0.3 min(calc(c * 0.35), 0.05) h)
 	);
 	--color-success-active: oklch(
 		from var(--color-success) calc(l - 0.05) calc(c + 0.01) h
@@ -238,8 +241,8 @@ html {
 		oklch(from var(--color-success) 100% 0.15 h)
 	);
 	--color-success-text-disabled: light-dark(
-		oklch(from var(--color-success) 92% 0.05 h),
-		oklch(from var(--color-success) 92% 0.05 h)
+		oklch(from var(--color-success) 0.52 min(calc(c * 0.35), 0.06) h),
+		oklch(from var(--color-success) 0.64 min(calc(c * 0.35), 0.06) h)
 	);
 	--color-success-text-active: white;
 
@@ -247,14 +250,17 @@ html {
 	/* Amber can't carry a light label at any lightness that still reads as
 	   amber, so a filled warning surface takes DARK ink instead. */
 	--color-warning-disabled: light-dark(
-		oklch(from var(--color-warning) calc(l + 0.08) calc(c - 0.06) h),
-		oklch(from var(--color-warning) calc(l - 0.2) calc(c - 0.06) h)
+		oklch(from var(--color-warning) 0.88 min(calc(c * 0.3), 0.04) h),
+		oklch(from var(--color-warning) 0.3 min(calc(c * 0.35), 0.05) h)
 	);
 	--color-warning-active: oklch(
 		from var(--color-warning) calc(l - 0.05) calc(c + 0.01) h
 	);
 	--color-warning-text: oklch(from var(--color-warning) 0.24 0.05 h);
-	--color-warning-text-disabled: oklch(from var(--color-warning) 0.45 0.04 h);
+	--color-warning-text-disabled: light-dark(
+		oklch(from var(--color-warning) 0.52 min(calc(c * 0.35), 0.06) h),
+		oklch(from var(--color-warning) 0.64 min(calc(c * 0.35), 0.06) h)
+	);
 	--color-warning-text-active: oklch(from var(--color-warning) 0.16 0.04 h);
 
 	/* Foreground variants of the three feedback colours — see --color-action-fg.
