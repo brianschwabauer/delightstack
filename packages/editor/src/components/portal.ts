@@ -1,7 +1,6 @@
 /**
  * Minimal portal action: moves the element to `document.body` (or a target)
- * so fixed-position menus escape overflow/transform contexts. Local to the
- * editor package because `@delightstack/components` is an optional peer.
+ * so fixed-position menus escape overflow/transform contexts.
  */
 export function portal(el: HTMLElement, target: HTMLElement | string = 'body') {
 	const resolved =

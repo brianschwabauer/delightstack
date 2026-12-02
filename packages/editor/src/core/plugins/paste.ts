@@ -1,5 +1,5 @@
 import { Plugin, PluginKey, TextSelection } from 'prosemirror-state';
-import { Fragment, Node as PMNode, Slice } from 'prosemirror-model';
+import { Fragment, Node as PMNode, Slice, type MarkType } from 'prosemirror-model';
 import type { EditorView } from 'prosemirror-view';
 import type { Editor } from '../editor.svelte.js';
 import { looksLikeMarkdown, parseMarkdown } from '../markdown.js';
@@ -49,6 +49,17 @@ export function paste(
 	return new Plugin({
 		key: pasteKey,
 		props: {
+			// Every pasted or dropped link — HTML, markdown, another editor's
+			// content — goes through the same check the link editor uses
+			transformPasted(slice, view) {
+				const link = view.state.schema.marks.link;
+				if (!link) return slice;
+				return new Slice(
+					checkLinks(slice.content, link, (href) => editor.validateLink(href)),
+					slice.openStart,
+					slice.openEnd,
+				);
+			},
 			transformPastedHTML(html) {
 				const transformed = options.transform_html ? options.transform_html(html) : html;
 				return scrubHTML(transformed);
@@ -66,7 +77,8 @@ export function paste(
 				// --- single URL pastes ---
 				if (text && URL_PATTERN.test(text) && !/\s/.test(text)) {
 					const { selection, schema } = view.state;
-					const link = schema.marks.link;
+					const href = editor.validateLink(text);
+					const link = href ? schema.marks.link : undefined;
 					const parent = selection.$from.parent;
 					const links_allowed = link && parent.type.allowsMarkType(link);
 					// Over a text selection → make it a link
@@ -74,7 +86,7 @@ export function paste(
 						view.dispatch(
 							view.state.tr
 								.removeMark(selection.from, selection.to, link)
-								.addMark(selection.from, selection.to, link.create({ href: text })),
+								.addMark(selection.from, selection.to, link.create({ href })),
 						);
 						return true;
 					}
@@ -96,10 +108,7 @@ export function paste(
 						if (links_allowed) {
 							view.dispatch(
 								view.state.tr
-									.replaceSelectionWith(
-										schema.text(text, [link.create({ href: text })]),
-										false,
-									)
+									.replaceSelectionWith(schema.text(text, [link.create({ href })]), false)
 									// Typing after the pasted link stays plain text
 									.removeStoredMark(link),
 							);
@@ -120,10 +129,12 @@ export function paste(
 							// arrived came off the clipboard whatever its flavour was,
 							// and the block-id plugin's "an id from elsewhere is not an
 							// id" rule has to see it.
-							const parsed_slice = sliceFromNodes(nodes);
-							const slice_to_insert =
-								view.someProp('transformPasted', (f) => f(parsed_slice, view, true)) ??
-								parsed_slice;
+							// Every plugin's hook, in order — `someProp` stops at
+							// the first one that returns a value.
+							let slice_to_insert = sliceFromNodes(nodes);
+							view.someProp('transformPasted', (f) => {
+								slice_to_insert = f(slice_to_insert, view, true);
+							});
 							const tr = view.state.tr.replaceSelection(slice_to_insert);
 							view.dispatch(tr.scrollIntoView());
 							return true;
@@ -136,6 +147,35 @@ export function paste(
 			},
 		},
 	});
+}
+
+/**
+ * Drops link marks whose href `validate` refuses and rewrites the ones it
+ * normalizes. Text is kept either way.
+ */
+function checkLinks(
+	fragment: Fragment,
+	link: MarkType,
+	validate: (href: string) => string | null,
+): Fragment {
+	const nodes: PMNode[] = [];
+	fragment.forEach((node) => {
+		if (!node.isText) {
+			nodes.push(node.copy(checkLinks(node.content, link, validate)));
+			return;
+		}
+		const mark = link.isInSet(node.marks);
+		if (!mark) {
+			nodes.push(node);
+			return;
+		}
+		const href = validate(String(mark.attrs.href ?? ''));
+		const marks = mark.removeFromSet(node.marks);
+		nodes.push(
+			node.mark(href ? link.create({ ...mark.attrs, href }).addToSet(marks) : marks),
+		);
+	});
+	return Fragment.fromArray(nodes);
 }
 
 function parseURL(text: string): URL | null {

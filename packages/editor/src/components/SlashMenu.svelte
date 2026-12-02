@@ -7,13 +7,15 @@
 	} from '../types/index.js';
 	import { portal } from './portal.js';
 	import { surfaceIn, surfaceOut } from './motion.js';
-	import CommandMenu from './CommandMenu.svelte';
+	import CommandMenu, { optionId } from './CommandMenu.svelte';
 
 	interface Props {
 		editor: Editor;
 	}
 
 	let { editor }: Props = $props();
+
+	const menu_id = $props.id();
 
 	let open = $state(false);
 	let query = $state('');
@@ -120,6 +122,25 @@
 		);
 	}
 
+	// The caret stays in the editor while the menu is open, so the editor
+	// element is what points assistive tech at the highlighted option
+	$effect(() => {
+		const dom = editor.view?.dom;
+		if (!dom) return;
+		const active = open && items[selected] ? optionId(menu_id, selected) : null;
+		if (active) {
+			dom.setAttribute('aria-controls', menu_id);
+			dom.setAttribute('aria-activedescendant', active);
+		} else {
+			dom.removeAttribute('aria-controls');
+			dom.removeAttribute('aria-activedescendant');
+		}
+		return () => {
+			dom.removeAttribute('aria-controls');
+			dom.removeAttribute('aria-activedescendant');
+		};
+	});
+
 	// Caret anchor, re-measured on every doc update, scroll, and resize
 	const anchor = $derived.by(() => {
 		void scroll_tick;
@@ -168,6 +189,7 @@
 		bind:offsetHeight={menu_height}
 		use:portal>
 		<CommandMenu
+			id={menu_id}
 			{items}
 			{selected}
 			onhover={(index) => (selected = index)}

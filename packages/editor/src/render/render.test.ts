@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { renderHTML, renderText, slugifyHeading } from './index.js';
+import { isSafeURL, renderHTML, renderText, slugifyHeading } from './index.js';
 import type { JSONContent } from '../types/index.js';
 
 const doc = (...content: JSONContent[]): JSONContent => ({ type: 'doc', content });
@@ -194,6 +194,153 @@ describe('renderHTML', () => {
 
 	it('ignores unknown nodes instead of throwing', () => {
 		expect(renderHTML(doc({ type: 'mystery' }))).toBe('');
+	});
+});
+
+describe('isSafeURL', () => {
+	it('accepts web, mail, phone and relative links', () => {
+		for (const url of [
+			'https://x.co',
+			'HTTP://x.co',
+			'mailto:a@b.co',
+			'tel:+15551234',
+			'/path',
+			'#anchor',
+			'?q=1',
+			'page.html',
+			'docs/a:b',
+		]) {
+			expect(isSafeURL(url), url).toBe(true);
+		}
+	});
+
+	it('rejects script-capable schemes, including whitespace and control-character tricks', () => {
+		for (const url of [
+			'javascript:alert(1)',
+			'JavaScript:alert(1)',
+			' javascript:alert(1)',
+			'\u0001javascript:alert(1)',
+			'java\tscript:alert(1)',
+			'java\nscript:alert(1)',
+			'vbscript:msgbox(1)',
+			'data:text/html,<script>alert(1)</script>',
+			'',
+			'   ',
+		]) {
+			expect(isSafeURL(url), JSON.stringify(url)).toBe(false);
+		}
+		expect(isSafeURL(null)).toBe(false);
+		expect(isSafeURL(42)).toBe(false);
+	});
+
+	it('allows blob: and data:image/ only for images, and only https for embeds', () => {
+		expect(isSafeURL('data:image/png;base64,AAAA', 'image')).toBe(true);
+		expect(isSafeURL('blob:https://x.co/1', 'image')).toBe(true);
+		expect(isSafeURL('data:image/png;base64,AAAA')).toBe(false);
+		expect(isSafeURL('data:text/html,x', 'image')).toBe(false);
+		expect(isSafeURL('blob:https://x.co/1', 'media')).toBe(true);
+		expect(isSafeURL('data:video/mp4,x', 'media')).toBe(false);
+		expect(isSafeURL('https://player.vimeo.com/video/1', 'embed')).toBe(true);
+		expect(isSafeURL('http://player.vimeo.com/video/1', 'embed')).toBe(false);
+		expect(isSafeURL('/same-origin', 'embed')).toBe(false);
+		// No authority: an iframe on an https page resolves these against the host page
+		expect(isSafeURL('https:/admin', 'embed')).toBe(false);
+		expect(isSafeURL('https:admin', 'embed')).toBe(false);
+		expect(isSafeURL('https:///evil.example', 'embed')).toBe(false);
+		expect(isSafeURL(' HTTPS://Example.com/x', 'embed')).toBe(true);
+	});
+});
+
+describe('renderHTML URL safety', () => {
+	const linked = (href: string) =>
+		doc({
+			type: 'paragraph',
+			content: [
+				{ type: 'text', text: 'click', marks: [{ type: 'link', attrs: { href } }] },
+			],
+		});
+
+	it('drops the anchor but keeps the text for a rejected link', () => {
+		for (const href of [
+			'javascript:alert(1)',
+			' javascript:alert(1)',
+			'\tjavascript:alert(1)',
+			'vbscript:x',
+			'data:text/html,<b>x</b>',
+		]) {
+			const html = renderHTML(linked(href));
+			expect(html, JSON.stringify(href)).toBe('<p>click</p>');
+		}
+		expect(renderHTML(linked('/docs'))).toContain('<a href="/docs"');
+	});
+
+	it('renders nothing for media, files and embeds with a rejected src', () => {
+		const bad = 'javascript:alert(1)';
+		for (const type of ['image', 'video', 'audio', 'file', 'embed']) {
+			expect(renderHTML(doc({ type, attrs: { src: bad, name: 'x' } })), type).toBe('');
+		}
+		expect(
+			renderHTML(
+				doc({ type: 'image', attrs: { src: 'data:text/html,<script>x</script>' } }),
+			),
+		).toBe('');
+		const gallery = renderHTML(
+			doc({
+				type: 'gallery',
+				attrs: {
+					items: [
+						{ id: 'a', src: bad },
+						{ id: 'b', src: 'https://x.co/b.jpg' },
+					],
+				},
+			}),
+		);
+		expect(gallery).not.toContain('javascript:');
+		expect(gallery).toContain('src="https://x.co/b.jpg"');
+	});
+
+	it('only embeds https sources, sandboxed and with a referrer policy', () => {
+		expect(renderHTML(doc({ type: 'embed', attrs: { src: 'http://x.co/v' } }))).toBe('');
+		const html = renderHTML(doc({ type: 'embed', attrs: { src: 'https://x.co/v' } }));
+		expect(html).toContain(
+			'sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-presentation allow-forms"',
+		);
+		expect(renderHTML(doc({ type: 'embed', attrs: { src: 'https:/admin' } }))).toBe('');
+		expect(html).toContain('referrerpolicy="strict-origin-when-cross-origin"');
+	});
+
+	it('emits image and gallery dimensions only when they are finite positive numbers', () => {
+		const injected = '1" onerror="alert(1)';
+		const image = renderHTML(
+			doc({ type: 'image', attrs: { src: 'x.jpg', width: injected, height: 10 } }),
+		);
+		expect(image).not.toContain('onerror');
+		expect(image).not.toContain('width="');
+
+		for (const [width, height] of [
+			[0, 10],
+			[-5, 10],
+			[Infinity, 10],
+			[Number.NaN, 10],
+		]) {
+			expect(
+				renderHTML(doc({ type: 'image', attrs: { src: 'x.jpg', width, height } })),
+			).not.toContain('width="');
+		}
+		expect(
+			renderHTML(
+				doc({ type: 'image', attrs: { src: 'x.jpg', width: '800', height: 600 } }),
+			),
+		).toContain(' width="800" height="600"');
+
+		const gallery = renderHTML(
+			doc({
+				type: 'gallery',
+				attrs: { items: [{ id: 'a', src: 'a.jpg', width: injected, height: 5 }] },
+			}),
+		);
+		expect(gallery).not.toContain('onerror');
+		expect(gallery).not.toContain('width="');
 	});
 });
 

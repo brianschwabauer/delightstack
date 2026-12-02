@@ -7,6 +7,7 @@ import {
 } from 'prosemirror-inputrules';
 import type { MarkType, Schema } from 'prosemirror-model';
 import type { Plugin } from 'prosemirror-state';
+import { canJoin, findWrapping } from 'prosemirror-transform';
 
 /**
  * Markdown-style typing shortcuts: `# ` headings, `- ` lists, `> ` quotes,
@@ -56,10 +57,29 @@ export function baseInputRules(schema: Schema): InputRule[] {
 		);
 	}
 	if (schema.nodes.todo_list) {
+		const todo_list = schema.nodes.todo_list;
+		const todo_item = schema.nodes.todo_item;
+		// `wrappingInputRule` would put `checked` on the list, which has no
+		// such attr — it belongs on the item the wrap creates
 		rules.push(
-			wrappingInputRule(/^\s*\[([ xX]?)\]\s$/, schema.nodes.todo_list, (match) => ({
-				checked: /[xX]/.test(match[1]),
-			})),
+			new InputRule(/^\s*\[([ xX]?)\]\s$/, (state, match, start, end) => {
+				const checked = /[xX]/.test(match[1]);
+				const tr = state.tr.delete(start, end);
+				const range = tr.doc.resolve(start).blockRange();
+				const wrapping = range && findWrapping(range, todo_list);
+				if (!range || !wrapping) return null;
+				tr.wrap(
+					range,
+					wrapping.map((wrap) =>
+						wrap.type === todo_item
+							? { type: todo_item, attrs: { ...wrap.attrs, checked } }
+							: wrap,
+					),
+				);
+				const before = tr.doc.resolve(start - 1).nodeBefore;
+				if (before?.type === todo_list && canJoin(tr.doc, start - 1)) tr.join(start - 1);
+				return tr;
+			}),
 		);
 	}
 	if (schema.nodes.code_block) {

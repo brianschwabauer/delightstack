@@ -15,7 +15,35 @@
 	// fiddly and there's no hover for the gutter affordances
 	const small = new MediaQuery('(max-width: 767px)');
 
-	const visible = $derived(small.current && editor.editable && editor.focused);
+	// The bar has to outlive the editor's focus while the user is working in
+	// it: pressing a button, or typing in the "+" menu's search field (which
+	// takes focus, blurring the editor) — otherwise it unmounts and takes the
+	// menu with it.
+	let bar_el = $state<HTMLElement | null>(null);
+	let focus_inside = $state(false);
+	let pressing = $state(false);
+	let menu_open = $state(false);
+
+	const visible = $derived(
+		small.current &&
+			editor.editable &&
+			(editor.focused || focus_inside || pressing || menu_open),
+	);
+
+	// Unmounted from outside (viewport grew, editor went read-only) with
+	// focus still in it: no focusout arrives, so drop the hold here
+	$effect(() => {
+		if (!small.current || !editor.editable) {
+			focus_inside = false;
+			pressing = false;
+		}
+	});
+
+	function release() {
+		if (!pressing) return;
+		// After the click that follows this pointerup has opened the menu
+		setTimeout(() => (pressing = false));
+	}
 
 	// iOS keyboards cover `position: fixed` elements (fixed is laid out
 	// against the layout viewport); track the visual viewport and lift the
@@ -48,13 +76,29 @@
 	}
 </script>
 
+<svelte:window onpointerup={release} onpointercancel={release} />
+
 {#if visible}
 	<div
 		class="mobile-bar"
 		style:transform="translateY(-{keyboard_offset}px)"
 		transition:slideUp
+		bind:this={bar_el}
+		role="presentation"
+		onpointerdown={() => (pressing = true)}
+		onfocusin={() => (focus_inside = true)}
+		onfocusout={(event) => {
+			if (
+				!(event.relatedTarget instanceof Node) ||
+				!bar_el?.contains(event.relatedTarget)
+			)
+				focus_inside = false;
+		}}
 		use:portal>
-		<Toolbar {editor} class="mobile-toolbar" />
+		<Toolbar
+			{editor}
+			class="mobile-toolbar"
+			onmenutoggle={(open) => (menu_open = open)} />
 	</div>
 {/if}
 

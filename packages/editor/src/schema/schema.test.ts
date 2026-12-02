@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildSchema, schemaHash } from './index.js';
+import { defaultBlocks } from '../blocks/index.js';
 import {
 	DOMParser as PMDOMParser,
 	DOMSerializer,
@@ -167,5 +168,47 @@ describe('schemaHash', () => {
 			},
 		]);
 		expect(a).not.toBe(b);
+	});
+});
+
+describe('media block toDOM', () => {
+	it('never serialises an unsafe source from document JSON', () => {
+		const schema = buildSchema(
+			defaultBlocks({ include: ['image', 'video', 'audio', 'file', 'embed'] }),
+		);
+		const bad = 'javascript:alert(1)';
+		const doc = PMNode.fromJSON(schema, {
+			type: 'doc',
+			content: [
+				{ type: 'image', attrs: { src: bad } },
+				{ type: 'video', attrs: { src: bad } },
+				{ type: 'audio', attrs: { src: bad } },
+				{ type: 'file', attrs: { src: bad, name: 'x.pdf' } },
+				{ type: 'embed', attrs: { src: bad } },
+				{ type: 'embed', attrs: { src: 'https:/admin' } },
+			],
+		});
+		const div = document.createElement('div');
+		div.appendChild(DOMSerializer.fromSchema(schema).serializeFragment(doc.content));
+		expect(div.innerHTML).not.toContain('javascript:');
+		expect(div.innerHTML).not.toContain('https:/admin');
+		expect(div.querySelectorAll('[src], [href]')).toHaveLength(0);
+	});
+
+	it('keeps safe sources', () => {
+		const schema = buildSchema(defaultBlocks({ include: ['image', 'embed'] }));
+		const doc = PMNode.fromJSON(schema, {
+			type: 'doc',
+			content: [
+				{ type: 'image', attrs: { src: 'https://x.co/a.jpg' } },
+				{ type: 'embed', attrs: { src: 'https://player.vimeo.com/video/1' } },
+			],
+		});
+		const div = document.createElement('div');
+		div.appendChild(DOMSerializer.fromSchema(schema).serializeFragment(doc.content));
+		expect(div.querySelector('img')?.getAttribute('src')).toBe('https://x.co/a.jpg');
+		expect(div.querySelector('iframe')?.getAttribute('src')).toBe(
+			'https://player.vimeo.com/video/1',
+		);
 	});
 });

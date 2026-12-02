@@ -94,6 +94,34 @@ describe('SvelteNodeView bridge', () => {
 		el.remove();
 	});
 
+	it("keeps a code block's text through a read-only round trip", () => {
+		const { editor, el } = mountEditor({
+			type: 'doc',
+			content: [
+				{
+					type: 'code_block',
+					attrs: { language: 'ts' },
+					content: [{ type: 'text', text: 'const a = 1;' }],
+				},
+			],
+		});
+		const before = el.querySelector('code[data-editor-content]');
+		expect(before?.textContent).toBe('const a = 1;');
+		editor.editable = false;
+		flushSync();
+		editor.editable = true;
+		flushSync();
+		// The same element ProseMirror captured as contentDOM, still holding the text
+		const after = el.querySelector('code[data-editor-content]');
+		expect(after).toBe(before);
+		expect(after?.textContent).toBe('const a = 1;');
+		editor.dispatch(editor.state.tr.insertText('!', 13));
+		flushSync();
+		expect(after?.textContent).toBe('const a = 1;!');
+		editor.destroy();
+		el.remove();
+	});
+
 	it('destroys cleanly', () => {
 		const { editor, el } = mountEditor();
 		editor.destroy();

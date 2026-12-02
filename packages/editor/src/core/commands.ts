@@ -18,12 +18,13 @@ import {
 } from 'prosemirror-schema-list';
 import { NodeSelection, Selection, TextSelection, type Command } from 'prosemirror-state';
 import { findScroller } from './plugins/drop.js';
-import type {
-	Attrs,
-	Node as PMNode,
-	NodeType,
-	ResolvedPos,
-	Schema,
+import {
+	Fragment,
+	type Attrs,
+	type Node as PMNode,
+	type NodeType,
+	type ResolvedPos,
+	type Schema,
 } from 'prosemirror-model';
 
 /**
@@ -72,23 +73,48 @@ export function toggleList(listType: NodeType, itemType: NodeType): Command {
 		if (parentList?.node.type === listType) {
 			return liftListItem(itemType)(state, dispatch, view);
 		}
-		// In a different list type → retype the list node
+		// In a different list type → retype the list and its items together.
+		// One at a time can't work: a todo_item is invalid inside a
+		// bullet_list and a list_item inside a todo_list, so whichever goes
+		// first fails the content check.
 		if (parentList) {
+			const list = parentList.node;
+			const items: PMNode[] = [];
+			list.forEach((item) => {
+				items.push(
+					itemType.create(sharedAttrs(item, itemType), item.content, item.marks),
+				);
+			});
+			if (!listType.validContent(Fragment.from(items))) return false;
 			if (dispatch) {
-				const tr = state.tr.setNodeMarkup(parentList.pos, listType);
-				// Retype the items too (list_item <-> todo_item)
-				const list = tr.doc.nodeAt(parentList.pos);
-				if (list) {
-					const itemPositions: number[] = [];
-					list.forEach((_, offset) => itemPositions.push(parentList.pos + 1 + offset));
-					for (const pos of itemPositions) tr.setNodeMarkup(pos, itemType);
-				}
+				const retyped = listType.create(sharedAttrs(list, listType), items, list.marks);
+				const tr = state.tr.replaceWith(
+					parentList.pos,
+					parentList.pos + list.nodeSize,
+					retyped,
+				);
+				// Same sizes, so every position inside is unchanged — put the
+				// selection back where it was rather than where mapping a
+				// whole-node replace would push it
+				tr.setSelection(Selection.fromJSON(tr.doc, state.selection.toJSON()));
 				dispatch(tr.scrollIntoView());
 			}
 			return true;
 		}
 		return wrapInList(listType)(state, dispatch, view);
 	};
+}
+
+/**
+ * The attrs `node` has in common with `type` (`block_id` above all, so a
+ * retyped list keeps its identity); the rest take `type`'s defaults.
+ */
+function sharedAttrs(node: PMNode, type: NodeType): Attrs {
+	const attrs: Record<string, unknown> = {};
+	for (const name of Object.keys(type.spec.attrs ?? {})) {
+		if (name in node.attrs) attrs[name] = node.attrs[name];
+	}
+	return attrs;
 }
 
 function findParentList(state: Parameters<Command>[0]) {

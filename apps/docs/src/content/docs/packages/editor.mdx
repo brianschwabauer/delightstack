@@ -50,7 +50,7 @@ ${'  '});
 - **Markdown everywhere** — `# `, `- `, `[] `, `> `, ` ``` `, `**bold**` while typing; plain-text
   markdown pastes become rich content; Word/Google Docs pastes are scrubbed to clean semantics.
 - **Optimistic uploads** — placeholder nodes with blob previews and progress; deletion aborts;
-  failures show retryable error states; `getJSON()` never leaks blob URLs.
+  failures show an error state (gallery uploads can retry); `getJSON()` never leaks blob URLs.
 - **Magnetic snap resize** — configurable snap points with gravity easing and hysteresis, labeled
   ghost badges while dragging.
 - **Block system** — `defineBlock()` registers schema + Svelte node view + interactive chrome +
@@ -58,8 +58,8 @@ ${'  '});
 - **Server renderer** — `@delightstack/editor/render` has zero dependencies (no svelte, no
   prosemirror) and runs in Cloudflare Workers.
 - **Collab-ready seams** — isomorphic schema + `schemaHash`, injectable history, wrappable dispatch,
-  stable `block_id` attrs, and an `EditorTransport` interface for the upcoming
-  prosemirror-collab + Durable Object phase.
+  stable `block_id` attrs, and an `EditorTransport` interface for collaboration on the Loro-based
+  `@delightstack/crdt` package.
 
 ## Install
 
@@ -197,10 +197,16 @@ const plaintext = renderText(doc);
 Custom blocks render through the same `render` function declared in their spec — pass them with
 `renderHTML(doc, { blocks: { stat: statRenderer } })`.
 
+Document JSON is treated as untrusted. A link whose `href` is not `http:`, `https:`, `mailto:`,
+`tel:` or relative renders as plain text; an image, video, audio, file or embed with an unsafe
+source renders nothing; embeds need an `https://` URL and come out with the same sandbox as in the
+editor. The same check (`isSafeURL`, exported from `@delightstack/editor` and `/render`) guards
+links and media pasted into the editor, and `link.validate` runs after it wherever a link is added.
+
 ## Roadmap
 
-Designed and planned, landing in phases: collaborative editing (prosemirror-collab with a Durable
-Object authority over [`websocket`](/packages/websocket/)), live cursors via
+Designed and planned, landing in phases: collaborative editing on the Loro-based
+`@delightstack/crdt` package, live cursors via
 [`presence`](/packages/presence/), comments anchored through the step log
 ([`database`](/packages/database/)), version history / time travel, AI writing suggestions via
 [`ai`](/packages/ai/), `@` mentions, and layout/column blocks.

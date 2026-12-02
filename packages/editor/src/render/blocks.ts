@@ -1,4 +1,5 @@
 import type { BlockRenderer, JSONContent, UploadedImage } from '../types/index.js';
+import { isSafeURL } from './url.js';
 
 /**
  * Server-safe renderers for the built-in blocks. Authored here (zero-dep) so
@@ -25,6 +26,18 @@ function sizesFor(attrs: Record<string, unknown>, column_px: number): string {
 	if (attrs.width_mode === 'wide') return '(max-width: 1100px) 100vw, 1100px';
 	const pct = typeof attrs.width_pct === 'number' ? attrs.width_pct : 100;
 	return `(max-width: 768px) 100vw, ${Math.round((column_px * pct) / 100)}px`;
+}
+
+/**
+ * ` width="…" height="…"` when both are finite positive numbers (numeric
+ * strings included), otherwise nothing — the raw attrs are never
+ * interpolated.
+ */
+function sizeAttrs(width: unknown, height: unknown): string {
+	const w = Number(width);
+	const h = Number(height);
+	if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return '';
+	return ` width="${w}" height="${h}"`;
 }
 
 /** data-width-mode + inline width styles shared by all breakout blocks. */
@@ -55,9 +68,9 @@ export const imageRenderer: BlockRenderer = (node, ctx) => {
 	const attrs = node.attrs ?? {};
 	if (attrs.uploading || (!attrs.src && !attrs.image_id)) return '';
 	const src = attrs.src ? String(attrs.src) : ctx.image_url(String(attrs.image_id));
+	if (!isSafeURL(src, 'image')) return '';
 	const width = widthAttrs(attrs);
-	const size =
-		attrs.width && attrs.height ? ` width="${attrs.width}" height="${attrs.height}"` : '';
+	const size = sizeAttrs(attrs.width, attrs.height);
 	const srcset = attrs.srcset
 		? ` srcset="${ctx.esc(attrs.srcset)}" sizes="${ctx.esc(sizesFor(attrs, ctx.column_px))}"`
 		: '';
@@ -74,7 +87,7 @@ export const imageRenderer: BlockRenderer = (node, ctx) => {
 
 export const videoRenderer: BlockRenderer = (node, ctx) => {
 	const attrs = node.attrs ?? {};
-	if (attrs.uploading || !attrs.src) return '';
+	if (attrs.uploading || !attrs.src || !isSafeURL(attrs.src, 'media')) return '';
 	const ratio =
 		typeof attrs.aspect_ratio === 'number' ? `aspect-ratio:${attrs.aspect_ratio}` : '';
 	return `<figure class="${ctx.class_prefix}-video"${widthAttrs(attrs, ratio)}><video src="${ctx.esc(attrs.src)}" controls preload="metadata"></video></figure>`;
@@ -82,21 +95,29 @@ export const videoRenderer: BlockRenderer = (node, ctx) => {
 
 export const audioRenderer: BlockRenderer = (node, ctx) => {
 	const attrs = node.attrs ?? {};
-	if (attrs.uploading || !attrs.src) return '';
+	if (attrs.uploading || !attrs.src || !isSafeURL(attrs.src, 'media')) return '';
 	return `<figure class="${ctx.class_prefix}-audio"><audio src="${ctx.esc(attrs.src)}" controls preload="metadata"></audio></figure>`;
 };
 
 export const fileRenderer: BlockRenderer = (node, ctx) => {
 	const attrs = node.attrs ?? {};
-	if (attrs.uploading || !attrs.src) return '';
+	if (attrs.uploading || !attrs.src || !isSafeURL(attrs.src)) return '';
 	return `<a class="${ctx.class_prefix}-file" href="${ctx.esc(attrs.src)}" download="${ctx.esc(attrs.name ?? '')}">${ctx.esc(attrs.name || 'Download')}</a>`;
 };
 
+/**
+ * The iframe sandbox for embeds, shared by the live block and the renderer so
+ * an embed that works while editing (a form, a "open in new tab" link) works
+ * the same once published.
+ */
+export const EMBED_SANDBOX =
+	'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-presentation allow-forms';
+
 export const embedRenderer: BlockRenderer = (node, ctx) => {
 	const attrs = node.attrs ?? {};
-	if (!attrs.src) return '';
+	if (!attrs.src || !isSafeURL(attrs.src, 'embed')) return '';
 	const ratio = typeof attrs.aspect_ratio === 'number' ? attrs.aspect_ratio : 16 / 9;
-	return `<figure class="${ctx.class_prefix}-embed"${widthAttrs(attrs, `aspect-ratio:${ratio}`)}><iframe src="${ctx.esc(attrs.src)}" title="${ctx.esc(attrs.title ?? '')}" loading="lazy" allowfullscreen></iframe></figure>`;
+	return `<figure class="${ctx.class_prefix}-embed"${widthAttrs(attrs, `aspect-ratio:${ratio}`)}><iframe src="${ctx.esc(attrs.src)}" title="${ctx.esc(attrs.title ?? '')}" loading="lazy" sandbox="${EMBED_SANDBOX}" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></figure>`;
 };
 
 export const galleryRenderer: BlockRenderer = (node, ctx) => {
@@ -107,11 +128,8 @@ export const galleryRenderer: BlockRenderer = (node, ctx) => {
 	const images = items
 		.map((image) => {
 			const src = image.src ?? (image.id ? ctx.image_url(image.id) : '');
-			if (!src) return '';
-			const size =
-				image.width && image.height
-					? ` width="${image.width}" height="${image.height}"`
-					: '';
+			if (!src || !isSafeURL(src, 'image')) return '';
+			const size = sizeAttrs(image.width, image.height);
 			const srcset = image.srcset ? ` srcset="${ctx.esc(image.srcset)}"` : '';
 			const img = `<img src="${ctx.esc(src)}"${srcset} alt="${ctx.esc(image.alt ?? '')}"${size} loading="lazy">`;
 			if (image.caption && captions !== 'none') {

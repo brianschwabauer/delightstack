@@ -1,5 +1,6 @@
 import { Schema, type MarkSpec, type NodeSpec } from 'prosemirror-model';
 import type { BlockSchemaSpec } from '../types/index.js';
+import { isSafeURL } from '../render/url.js';
 
 /**
  * Isomorphic schema construction — safe to import in a Cloudflare Worker
@@ -220,16 +221,20 @@ export const baseMarks: Record<string, MarkSpec> = {
 		parseDOM: [
 			{
 				tag: 'a[href]',
-				getAttrs: (dom: HTMLElement) => ({
-					href: dom.getAttribute('href'),
-					target: dom.getAttribute('target'),
-				}),
+				getAttrs: (dom: HTMLElement) => {
+					const href = dom.getAttribute('href');
+					// A rejected href leaves the text unlinked
+					if (!isSafeURL(href)) return false;
+					return { href, target: dom.getAttribute('target') };
+				},
 			},
 		],
 		toDOM: (mark) => [
 			'a',
 			{
-				href: mark.attrs.href,
+				// Document JSON can arrive from anywhere; never put an unsafe
+				// href into the live DOM
+				href: isSafeURL(mark.attrs.href) ? mark.attrs.href : undefined,
 				target: mark.attrs.target || undefined,
 				rel: 'noopener noreferrer nofollow',
 			},

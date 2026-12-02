@@ -1,4 +1,5 @@
 import type { JSONContent } from '../types/index.js';
+import { isSafeURL } from '../render/url.js';
 
 /**
  * Minimal markdown → editor JSON parser for paste handling. Deliberately
@@ -85,8 +86,30 @@ export function parseMarkdown(text: string): JSONContent[] {
 			const items: JSONContent[] = [];
 			const start = ordered ? Number(ordered[1]) : 1;
 			const flavor = todo ? 'todo' : ordered ? 'ordered' : 'bullet';
+			const base = indentOf(line);
 			while (index < lines.length) {
 				const item = lines[index];
+				// Lines indented under an item (by at least two columns, the
+				// width of `- `) are that item's own blocks: a nested list, or a
+				// continuation paragraph
+				if (items.length && item.trim() && indentOf(item) >= base + 2) {
+					const nested: string[] = [];
+					while (
+						index < lines.length &&
+						lines[index].trim() &&
+						indentOf(lines[index]) >= base + 2
+					) {
+						nested.push(lines[index]);
+						index++;
+					}
+					const depth = Math.min(...nested.map(indentOf));
+					const parent = items[items.length - 1];
+					parent.content = [
+						...(parent.content ?? []),
+						...parseMarkdown(nested.map((text) => dedent(text, depth)).join('\n')),
+					];
+					continue;
+				}
 				const todoMatch = item.match(/^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/);
 				const bulletMatch = item.match(/^\s*[-*+]\s+(.*)$/);
 				const orderedMatch = item.match(/^\s*\d+\.\s+(.*)$/);
@@ -138,28 +161,58 @@ export function parseMarkdown(text: string): JSONContent[] {
 	return blocks;
 }
 
+/** Leading whitespace width, a tab counting as four columns. */
+function indentOf(line: string): number {
+	return (line.match(/^\s*/)?.[0] ?? '').replace(/\t/g, '    ').length;
+}
+
+/** Removes `columns` of leading whitespace. */
+function dedent(line: string, columns: number): string {
+	return line.replace(/^\s*/, (lead) =>
+		' '.repeat(Math.max(0, lead.replace(/\t/g, '    ').length - columns)),
+	);
+}
+
 interface InlineToken {
 	pattern: RegExp;
 	marks: (match: RegExpMatchArray) => { type: string; attrs?: Record<string, unknown> }[];
 	text: (match: RegExpMatchArray) => string;
+	/** The body is literal text: no marks are parsed inside it */
+	literal?: boolean;
 }
 
 const INLINE_TOKENS: InlineToken[] = [
 	{
 		pattern: /\[([^\]]+)\]\(([^)\s]+)\)/,
-		marks: (match) => [{ type: 'link', attrs: { href: match[2], target: null } }],
+		// A rejected href keeps the link text as plain text
+		marks: (match) =>
+			isSafeURL(match[2])
+				? [{ type: 'link', attrs: { href: match[2], target: null } }]
+				: [],
 		text: (match) => match[1],
 	},
 	{
 		// Non-greedy body so nested single-char marks (like _italic_) survive
-		pattern: /(\*\*|__)(.+?)\1/,
+		pattern: /\*\*(.+?)\*\*/,
 		marks: () => [{ type: 'bold' }],
-		text: (match) => match[2],
+		text: (match) => match[1],
 	},
 	{
-		pattern: /(\*|_)([^*_]+)\1/,
+		// Underscores only delimit at a word boundary: `snake__case__name`
+		// and `snake_case_words` are identifiers, not emphasis
+		pattern: /(?<![\p{L}\p{N}_])__(.+?)__(?![\p{L}\p{N}_])/u,
+		marks: () => [{ type: 'bold' }],
+		text: (match) => match[1],
+	},
+	{
+		pattern: /\*([^*_]+)\*/,
 		marks: () => [{ type: 'italic' }],
-		text: (match) => match[2],
+		text: (match) => match[1],
+	},
+	{
+		pattern: /(?<![\p{L}\p{N}_])_([^*_]+)_(?![\p{L}\p{N}_])/u,
+		marks: () => [{ type: 'italic' }],
+		text: (match) => match[1],
 	},
 	{
 		pattern: /~~([^~]+)~~/,
@@ -170,6 +223,7 @@ const INLINE_TOKENS: InlineToken[] = [
 		pattern: /`([^`]+)`/,
 		marks: () => [{ type: 'code' }],
 		text: (match) => match[1],
+		literal: true,
 	},
 ];
 
@@ -199,9 +253,14 @@ export function parseInline(text: string): JSONContent[] | undefined {
 		// Parse nested marks inside the token text (e.g. bold containing italic)
 		const innerText = earliest.token.text(earliest.match);
 		const marks = earliest.token.marks(earliest.match);
-		const inner = parseInline(innerText) ?? [];
+		const inner = earliest.token.literal
+			? [{ type: 'text', text: innerText }]
+			: (parseInline(innerText) ?? []);
 		for (const node of inner) {
-			nodes.push({ ...node, marks: [...(node.marks ?? []), ...marks] });
+			// The schema's `code` mark excludes every other mark, so code
+			// nested inside bold/italic/a link stays code only
+			const is_code = node.marks?.some((mark) => mark.type === 'code');
+			nodes.push(is_code ? node : { ...node, marks: [...(node.marks ?? []), ...marks] });
 		}
 		remaining = remaining.slice(earliest.index + earliest.match[0].length);
 	}

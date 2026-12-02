@@ -64,6 +64,79 @@ describe('parseMarkdown', () => {
 		expect(code?.text).toBe('code');
 	});
 
+	it('leaves underscores inside words alone', () => {
+		const inline = parseInline(
+			'call snake_case_words and snake__case__name, _real_ emphasis',
+		);
+		const italic = inline!.filter((node) =>
+			node.marks?.some((mark) => mark.type === 'italic'),
+		);
+		expect(italic.map((node) => node.text)).toEqual(['real']);
+		expect(inline!.some((node) => node.marks?.some((mark) => mark.type === 'bold'))).toBe(
+			false,
+		);
+		expect(inline!.map((node) => node.text).join('')).toBe(
+			'call snake_case_words and snake__case__name, real emphasis',
+		);
+		const bold = parseInline('__strong__ word');
+		expect(bold?.[0].marks?.map((mark) => mark.type)).toEqual(['bold']);
+	});
+
+	it('gives inline code no other marks, inside or around it', () => {
+		const inline = parseInline('**bold `a_b_c` here** and `**x** _y_`');
+		const codes = inline!.filter((node) =>
+			node.marks?.some((mark) => mark.type === 'code'),
+		);
+		expect(codes.map((node) => node.text)).toEqual(['a_b_c', '**x** _y_']);
+		for (const node of codes) expect(node.marks).toEqual([{ type: 'code' }]);
+		const schema = buildSchema();
+		expect(() =>
+			PMNode.fromJSON(schema, { type: 'paragraph', content: inline }).check(),
+		).not.toThrow();
+	});
+
+	it('drops the link mark for an unsafe href but keeps its text', () => {
+		const inline = parseInline('[a](javascript:alert) [b](vbscript:x) [c](/ok)');
+		const links = inline!.filter((node) =>
+			node.marks?.some((mark) => mark.type === 'link'),
+		);
+		expect(links.map((node) => node.text)).toEqual(['c']);
+		expect(inline!.map((node) => node.text).join('')).toBe('a b c');
+	});
+
+	it('nests indented list items under the item above them', () => {
+		const blocks = parseMarkdown(
+			'- one\n  - one.a\n    - one.a.i\n  - one.b\n- two\n  1. two.1\n  continued\n- three',
+		);
+		expect(blocks).toHaveLength(1);
+		const [one, two, three] = blocks[0].content!;
+		expect(blocks[0].content).toHaveLength(3);
+		expect(one.content?.map((node) => node.type)).toEqual(['paragraph', 'bullet_list']);
+		const nested = one.content![1];
+		expect(nested.content).toHaveLength(2);
+		expect(nested.content![0].content?.[1].type).toBe('bullet_list');
+		expect(
+			nested.content![0].content?.[1].content?.[0].content?.[0].content?.[0].text,
+		).toBe('one.a.i');
+		// The indented plain line is the item's own continuation paragraph
+		expect(two.content?.map((node) => node.type)).toEqual([
+			'paragraph',
+			'ordered_list',
+			'paragraph',
+		]);
+		expect(three.content?.[0].content?.[0].text).toBe('three');
+		const schema = buildSchema();
+		expect(() => PMNode.fromJSON(schema, blocks[0]).check()).not.toThrow();
+	});
+
+	it('nests todos under todos', () => {
+		const [list] = parseMarkdown('- [ ] parent\n  - [x] child');
+		expect(list.type).toBe('todo_list');
+		const child_list = list.content![0].content![1];
+		expect(child_list.type).toBe('todo_list');
+		expect(child_list.content![0].attrs?.checked).toBe(true);
+	});
+
 	it('produces schema-valid nodes', () => {
 		const schema = buildSchema();
 		const blocks = parseMarkdown(

@@ -11,6 +11,7 @@ import {
 	moveBlock,
 	selectLeafBackward,
 	selectLeafForward,
+	toggleList,
 } from './commands.js';
 import type { JSONContent } from '../types/index.js';
 
@@ -357,5 +358,70 @@ describe('moveBlock', () => {
 		expect(list.child(0).textContent).toBe('second');
 		expect(list.child(1).textContent).toBe('first');
 		expect(state.selection.$from.parent.textContent).toBe('first');
+	});
+});
+
+describe('toggleList', () => {
+	const item = (
+		type: string,
+		text: string,
+		block_id: string,
+		attrs = {},
+	): JSONContent => ({
+		type,
+		attrs: { block_id, ...attrs },
+		content: [paragraph(text)],
+	});
+	const list = (
+		type: string,
+		block_id: string,
+		...items: JSONContent[]
+	): JSONContent => ({
+		type,
+		attrs: { block_id },
+		content: items,
+	});
+	const { bullet_list, ordered_list, todo_list, list_item, todo_item } = schema.nodes;
+	// list open(1) + item open(1) + paragraph open(1) → caret in the first item at 3
+	const CARET = 3;
+
+	it('turns a bullet list into a to-do list, keeping every block id', () => {
+		const doc = docFrom([
+			list('bullet_list', 'L', item('list_item', 'a', 'A'), item('list_item', 'b', 'B')),
+		]);
+		const { handled, state } = apply(
+			stateAt(doc, CARET),
+			toggleList(todo_list, todo_item),
+		);
+		expect(handled).toBe(true);
+		const retyped = state.doc.child(0);
+		expect(retyped.type.name).toBe('todo_list');
+		expect(retyped.attrs.block_id).toBe('L');
+		expect(retyped.child(0).type.name).toBe('todo_item');
+		expect([retyped.child(0).attrs.block_id, retyped.child(1).attrs.block_id]).toEqual([
+			'A',
+			'B',
+		]);
+		expect(retyped.child(0).attrs.checked).toBe(false);
+		// The caret stays in the item it was in
+		expect(state.selection.from).toBe(CARET);
+	});
+
+	it('turns a to-do list back into a bullet or numbered list with ids intact', () => {
+		const doc = docFrom([
+			list('todo_list', 'L', item('todo_item', 'a', 'A', { checked: true })),
+		]);
+		const bullet = apply(stateAt(doc, CARET), toggleList(bullet_list, list_item));
+		expect(bullet.handled).toBe(true);
+		expect(bullet.state.doc.child(0).type.name).toBe('bullet_list');
+		expect(bullet.state.doc.child(0).attrs.block_id).toBe('L');
+		expect(bullet.state.doc.child(0).child(0).attrs.block_id).toBe('A');
+
+		const numbered = apply(bullet.state, toggleList(ordered_list, list_item));
+		expect(numbered.handled).toBe(true);
+		expect(numbered.state.doc.child(0).type.name).toBe('ordered_list');
+		expect(numbered.state.doc.child(0).attrs.block_id).toBe('L');
+		expect(numbered.state.doc.child(0).attrs.start).toBe(1);
+		expect(numbered.state.doc.child(0).child(0).attrs.block_id).toBe('A');
 	});
 });

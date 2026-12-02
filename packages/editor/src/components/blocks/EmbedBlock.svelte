@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { BlockProps } from '../../types/index.js';
 	import { icons } from '../../core/icons.js';
+	import { EMBED_SANDBOX } from '../../render/blocks.js';
 
 	type EmbedAttrs = {
 		src: string;
@@ -50,7 +51,7 @@
 			title={attrs.title || 'Embedded content'}
 			loading="lazy"
 			allowfullscreen
-			sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-presentation allow-forms"
+			sandbox={EMBED_SANDBOX}
 			allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture">
 		</iframe>
 		{#if editable}

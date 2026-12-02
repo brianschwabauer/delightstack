@@ -31,7 +31,10 @@ interface ActiveUpload {
  * 3. On success the node is found by `upload_id` and its attrs swapped in
  *    place with `addToHistory: false` (undo never restores a placeholder).
  * 4. Deleting the node mid-upload aborts the request (appendTransaction
- *    watcher). Failures flip the node to an error state with retry/remove.
+ *    watcher). Failures flip the node to an error state with a Remove
+ *    action; the file is not kept, so retrying means uploading it again.
+ * 5. `editor.destroy()` aborts whatever is still in flight and revokes the
+ *    blob previews.
  */
 export function uploads(editor: Editor): Plugin {
 	const active = new Map<string, ActiveUpload>();
@@ -214,7 +217,14 @@ export function uploads(editor: Editor): Plugin {
 		}
 	}
 
-	editor.setUploadHandler(uploadFiles);
+	editor.setUploadHandler(uploadFiles, () => {
+		for (const entry of active.values()) {
+			entry.controller.abort();
+			URL.revokeObjectURL(entry.blob_url);
+		}
+		active.clear();
+		editor.uploads = [];
+	});
 
 	return new Plugin({
 		key: uploadKey,

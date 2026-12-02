@@ -11,6 +11,8 @@
 
 	let { editor, onclose }: Props = $props();
 
+	const error_id = $props.id();
+
 	const existing = $derived.by(() => {
 		const link = editor.active_marks.link;
 		return link && link !== true && typeof link.href === 'string' ? link.href : '';
@@ -20,16 +22,24 @@
 	// typing whenever an unrelated transaction recomputes the active marks
 	let href = $state(untrack(() => existing));
 	let input = $state<HTMLInputElement | null>(null);
+	// Set when the typed URL was refused; cleared as soon as it is edited
+	let invalid = $state(false);
 
 	$effect(() => {
 		input?.focus();
 	});
 
 	function apply() {
-		const value = normalize(href);
+		const normalized = normalize(href);
 		const link = editor.schema.marks.link;
 		const { from, to } = editor.selection;
 		if (!link || from === to) return onclose();
+		const value = normalized ? editor.validateLink(normalized) : null;
+		if (normalized && !value) {
+			invalid = true;
+			input?.focus();
+			return;
+		}
 		if (value) {
 			editor.dispatch(
 				editor.state.tr
@@ -73,6 +83,10 @@
 		placeholder="Paste or type a link…"
 		bind:value={href}
 		bind:this={input}
+		aria-label="Link URL"
+		aria-invalid={invalid || undefined}
+		aria-errormessage={invalid ? error_id : undefined}
+		oninput={() => (invalid = false)}
 		onkeydown={(event) => {
 			if (event.key === 'Escape') {
 				event.preventDefault();
@@ -90,6 +104,9 @@
 		tooltip="Apply">
 		{@html icons.check}
 	</Button>
+	{#if invalid}
+		<span class="sr-only" id={error_id} role="alert">This link can’t be used</span>
+	{/if}
 	{#if existing}
 		<Button
 			icon
@@ -102,6 +119,10 @@
 				if (event.button !== 0) return;
 				event.preventDefault();
 				remove();
+			}}
+			onclick={(event: MouseEvent) => {
+				// Keyboard activation; a pointer press already ran on pointerdown
+				if (event.detail === 0) remove();
 			}}>
 			{@html icons.unlink}
 		</Button>
@@ -132,11 +153,24 @@
 			box-shadow: inset 0 -2px 0 var(--action, var(--color-primary));
 		}
 
+		&[aria-invalid='true'] {
+			box-shadow: inset 0 -2px 0 var(--color-error, oklch(0.58 0.2 25));
+		}
+
 		&::placeholder {
 			color: var(
 				--color-text-disabled,
 				color-mix(in oklab, currentColor 35%, transparent)
 			);
 		}
+	}
+
+	.sr-only {
+		position: absolute;
+		inline-size: 1px;
+		block-size: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 </style>

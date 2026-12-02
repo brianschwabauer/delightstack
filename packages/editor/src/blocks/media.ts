@@ -5,6 +5,18 @@ import VideoBlock from '../components/blocks/VideoBlock.svelte';
 import AudioBlock from '../components/blocks/AudioBlock.svelte';
 import FileBlock from '../components/blocks/FileBlock.svelte';
 import { audioRenderer, fileRenderer, videoRenderer } from '../render/blocks.js';
+import { isSafeURL } from '../render/url.js';
+
+/**
+ * `src` of a pasted/dropped media element, or `false` (no match) when it is
+ * not a playable URL. A `blob:` URL from elsewhere is dead on arrival — the
+ * editor only ever makes its own for upload previews, never as `src`.
+ */
+function mediaSrc(dom: HTMLElement): { src: string } | false {
+	const src = dom.getAttribute('src') ?? '';
+	if (!isSafeURL(src, 'media') || /^\s*blob:/i.test(src)) return false;
+	return { src };
+}
 
 /** Shared attrs for uploaded media nodes (video/audio/file). */
 function mediaAttrs() {
@@ -56,10 +68,18 @@ export const videoBlock = defineBlock<VideoAttrs>({
 		parseDOM: [
 			{
 				tag: 'video[src]',
-				getAttrs: (dom: HTMLElement) => ({ src: dom.getAttribute('src') ?? '' }),
+				getAttrs: (dom: HTMLElement) => mediaSrc(dom),
 			},
 		],
-		toDOM: (node) => ['video', { src: node.attrs.src || undefined, controls: 'true' }],
+		// Document JSON can arrive from anywhere; an unsafe source never
+		// reaches the DOM or the clipboard
+		toDOM: (node) => [
+			'video',
+			{
+				src: isSafeURL(node.attrs.src, 'media') ? node.attrs.src : undefined,
+				controls: 'true',
+			},
+		],
 	},
 	component: VideoBlock,
 	interactive: { resize: { attr: 'width_pct', unit: 'percent', breakout: true } },
@@ -90,10 +110,16 @@ export const audioBlock = defineBlock<MediaAttrs>({
 		parseDOM: [
 			{
 				tag: 'audio[src]',
-				getAttrs: (dom: HTMLElement) => ({ src: dom.getAttribute('src') ?? '' }),
+				getAttrs: (dom: HTMLElement) => mediaSrc(dom),
 			},
 		],
-		toDOM: (node) => ['audio', { src: node.attrs.src || undefined, controls: 'true' }],
+		toDOM: (node) => [
+			'audio',
+			{
+				src: isSafeURL(node.attrs.src, 'media') ? node.attrs.src : undefined,
+				controls: 'true',
+			},
+		],
 	},
 	component: AudioBlock,
 	upload_kind: 'audio',
@@ -123,16 +149,17 @@ export const fileBlock = defineBlock<MediaAttrs>({
 		parseDOM: [
 			{
 				tag: 'a[data-file][href]',
-				getAttrs: (dom: HTMLElement) => ({
-					src: dom.getAttribute('href') ?? '',
-					name: dom.textContent ?? '',
-				}),
+				getAttrs: (dom: HTMLElement) => {
+					const src = dom.getAttribute('href') ?? '';
+					if (!isSafeURL(src)) return false;
+					return { src, name: dom.textContent ?? '' };
+				},
 			},
 		],
 		toDOM: (node) => [
 			'a',
 			{
-				href: node.attrs.src || undefined,
+				href: isSafeURL(node.attrs.src) ? node.attrs.src : undefined,
 				'data-file': 'true',
 				download: node.attrs.name,
 			},

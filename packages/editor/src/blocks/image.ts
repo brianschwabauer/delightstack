@@ -2,6 +2,7 @@ import { defineBlock } from '../core/block-spec.js';
 import { icons } from '../core/icons.js';
 import ImageBlock from '../components/blocks/ImageBlock.svelte';
 import { imageRenderer } from '../render/blocks.js';
+import { isSafeURL } from '../render/url.js';
 
 export interface ImageAttrs extends Record<string, unknown> {
 	src: string;
@@ -63,7 +64,7 @@ export const imageBlock = defineBlock<ImageAttrs>({
 				tag: 'img[src]',
 				getAttrs: (dom: HTMLElement) => {
 					const src = dom.getAttribute('src') ?? '';
-					if (src.startsWith('blob:')) return false;
+					if (/^\s*blob:/i.test(src) || !isSafeURL(src, 'image')) return false;
 					return {
 						src,
 						srcset: dom.getAttribute('srcset'),
@@ -77,7 +78,7 @@ export const imageBlock = defineBlock<ImageAttrs>({
 		toDOM: (node) => [
 			'img',
 			{
-				src: node.attrs.src || undefined,
+				src: isSafeURL(node.attrs.src, 'image') ? node.attrs.src : undefined,
 				srcset: node.attrs.srcset || undefined,
 				alt: node.attrs.alt || '',
 				width: node.attrs.width || undefined,

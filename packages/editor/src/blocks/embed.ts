@@ -2,6 +2,7 @@ import { defineBlock } from '../core/block-spec.js';
 import { icons } from '../core/icons.js';
 import EmbedBlock from '../components/blocks/EmbedBlock.svelte';
 import { embedRenderer } from '../render/blocks.js';
+import { isSafeURL } from '../render/url.js';
 
 export interface EmbedAttrs extends Record<string, unknown> {
 	src: string;
@@ -79,15 +80,21 @@ export const embedBlock = defineBlock<EmbedAttrs>({
 		parseDOM: [
 			{
 				tag: 'iframe[src]',
-				getAttrs: (dom: HTMLElement) => ({
-					src: dom.getAttribute('src') ?? '',
-					title: dom.getAttribute('title') ?? '',
-				}),
+				getAttrs: (dom: HTMLElement) => {
+					const src = dom.getAttribute('src') ?? '';
+					if (!isSafeURL(src, 'embed')) return false;
+					return { src, title: dom.getAttribute('title') ?? '' };
+				},
 			},
 		],
+		// Document JSON can arrive from anywhere; an unsafe source never
+		// reaches the DOM or the clipboard
 		toDOM: (node) => [
 			'iframe',
-			{ src: node.attrs.src || undefined, title: node.attrs.title || undefined },
+			{
+				src: isSafeURL(node.attrs.src, 'embed') ? node.attrs.src : undefined,
+				title: node.attrs.title || undefined,
+			},
 		],
 	},
 	component: EmbedBlock,

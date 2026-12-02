@@ -129,7 +129,9 @@
 	onclick={clickBelowContent}
 	bind:this={container}>
 	{#if !mounted}
-		<div class="content ssr">{@html ssr_html}</div>
+		<!-- `ProseMirror` so the preview picks up the same typography rules as
+		     the live view and nothing shifts when it swaps in -->
+		<div class="content ssr ProseMirror">{@html ssr_html}</div>
 	{/if}
 	<div class="content" {@attach attach}></div>
 	{#if quick_chips.length}
@@ -142,6 +144,13 @@
 					onpointerdown={(event: PointerEvent) => {
 						if (event.button !== 0) return;
 						event.preventDefault();
+						editor.focus();
+						command.run(editor);
+					}}
+					onclick={(event: MouseEvent) => {
+						// Keyboard activation; a pointer press already ran on
+						// pointerdown
+						if (event.detail !== 0) return;
 						editor.focus();
 						command.run(editor);
 					}}>
@@ -175,10 +184,6 @@
 		position: relative;
 		color: var(--color-text);
 		line-height: var(--editor-line-height, 1.7);
-	}
-
-	.ssr {
-		padding-block: var(--space-1, 0.5rem);
 	}
 
 	.sr-announce {
@@ -568,7 +573,10 @@
 				--editor-suggestion-delete-bg,
 				oklch(from var(--tracked-delete) l c h / 0.14)
 			);
-			--tracked-focus: var(--editor-suggestion-focus, var(--action, var(--color-primary)));
+			--tracked-focus: var(
+				--editor-suggestion-focus,
+				var(--action, var(--color-primary))
+			);
 		}
 		.ds-suggestion-del {
 			background: var(--tracked-delete-bg);

@@ -1,3 +1,21 @@
+<script module lang="ts">
+	import type { EditorView } from 'prosemirror-view';
+
+	/**
+	 * What a gutter drag carries: the selected block serialized the way
+	 * ProseMirror's own copy and drag do it, `transformCopied` included. The
+	 * block-id plugin stamps the document onto each id there; without the
+	 * stamp the drop's `transformPasted` takes the ids for foreign ones and
+	 * gives a block that only moved a new identity.
+	 */
+	export function blockDragPayload(view: EditorView) {
+		const { dom, text, slice } = view.serializeForClipboard(
+			view.state.selection.content(),
+		);
+		return { html: dom.innerHTML, text, slice };
+	}
+</script>
+
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import {
@@ -6,7 +24,6 @@
 		type SelectionBookmark,
 	} from 'prosemirror-state';
 	import { dropPoint } from 'prosemirror-transform';
-	import { DOMSerializer } from 'prosemirror-model';
 	import { setDropIndicator } from '../core/plugins/drop-indicator.js';
 	import { findScroller } from '../core/plugins/drop.js';
 	import { Button } from '@delightstack/components';
@@ -351,16 +368,10 @@
 		// cancelled drag can put it back.
 		drag_prior_selection = editor.state.selection.getBookmark();
 		editor.selectNode(block.pos);
-		const slice = editor.state.selection.content();
-		const serializer = DOMSerializer.fromSchema(editor.schema);
-		const holder = document.createElement('div');
-		holder.appendChild(serializer.serializeFragment(slice.content));
+		const { html, text, slice } = blockDragPayload(view);
 		event.dataTransfer.effectAllowed = 'move';
-		event.dataTransfer.setData('text/html', holder.innerHTML);
-		event.dataTransfer.setData(
-			'text/plain',
-			slice.content.textBetween(0, slice.content.size, '\n'),
-		);
+		event.dataTransfer.setData('text/html', html);
+		event.dataTransfer.setData('text/plain', text);
 		const dom = view.nodeDOM(block.pos);
 		if (dom instanceof HTMLElement) {
 			const rect = dom.getBoundingClientRect();

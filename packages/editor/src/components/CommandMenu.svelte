@@ -13,6 +13,11 @@
 			.replace(/ArrowRight/g, '→')
 			.replaceAll('-', IS_MAC ? '' : '+');
 	}
+
+	/** The element id of option `index` in the menu with listbox id `id`. */
+	export function optionId(id: string, index: number): string {
+		return `${id}-${index}`;
+	}
 </script>
 
 <script lang="ts">
@@ -27,6 +32,12 @@
 		onpick: (command: EditorCommand) => void;
 		onhover?: (index: number) => void;
 		empty_message?: string;
+		/**
+		 * Id of the listbox; each option is `${id}-${index}`. A host whose
+		 * focus stays elsewhere (the editor, a search field) points
+		 * `aria-activedescendant` at {@link optionId}.
+		 */
+		id?: string;
 	}
 
 	let {
@@ -36,7 +47,11 @@
 		onpick,
 		onhover = undefined,
 		empty_message = 'No matching commands',
+		id = undefined,
 	}: Props = $props();
+
+	const own_id = $props.id();
+	const list_id = $derived(id ?? own_id);
 
 	// Group items while preserving order; ungrouped items go under ''
 	const groups = $derived.by(() => {
@@ -78,6 +93,7 @@
 	class:flat
 	role="listbox"
 	tabindex="-1"
+	id={list_id}
 	bind:this={list}
 	onkeydown={onListKeydown}>
 	{#if items.length === 0}
@@ -91,6 +107,7 @@
 			<button
 				type="button"
 				role="option"
+				id={optionId(list_id, index)}
 				aria-selected={index === selected}
 				class="item"
 				class:selected={index === selected}

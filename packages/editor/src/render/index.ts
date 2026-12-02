@@ -5,6 +5,7 @@ import type {
 	RenderContext,
 } from '../types/index.js';
 import { defaultBlockRenderers, defaultBlockTextRenderers } from './blocks.js';
+import { isSafeURL } from './url.js';
 
 /**
  * Zero-dependency ProseMirror-JSON → HTML renderer, safe for SvelteKit
@@ -51,6 +52,7 @@ export function renderText(doc: JSONContent, options: RenderOptions = {}): strin
 }
 
 export { defaultBlockRenderers, defaultBlockTextRenderers } from './blocks.js';
+export { isSafeURL, type URLKind } from './url.js';
 
 /**
  * The slug `renderHTML` puts in a heading's `id` — exported so a table of
@@ -93,6 +95,8 @@ const BASE_MARKS: Record<string, MarkRenderer> = {
 	code: (_mark, inner) => `<code>${inner}</code>`,
 	link: (mark, inner, ctx) => {
 		const href = String(mark.attrs?.href ?? '');
+		// A rejected href keeps the text and drops the anchor
+		if (!isSafeURL(href)) return inner;
 		const attrs = (ctx as ContextWithLinks).link_attrs(href);
 		const extra = Object.entries(attrs)
 			.filter(([, value]) => value !== undefined)

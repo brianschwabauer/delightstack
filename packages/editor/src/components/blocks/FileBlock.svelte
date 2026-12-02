@@ -2,6 +2,7 @@
 	import type { BlockProps } from '../../types/index.js';
 	import { icons } from '../../core/icons.js';
 	import MediaUploadFrame from './MediaUploadFrame.svelte';
+	import { isSafeURL } from '../../render/url.js';
 
 	type FileAttrs = {
 		src: string;
@@ -38,7 +39,7 @@
 		file_name={attrs.name}
 		{delete_node}>
 		<a
-			href={attrs.src}
+			href={isSafeURL(attrs.src) ? attrs.src : undefined}
 			download={attrs.name}
 			contenteditable="false"
 			onclick={(event) => {

@@ -59,6 +59,7 @@ export {
 } from './input-rules.js';
 export { markdownClipboard, markdownClipboardKey } from './plugins/markdown-clipboard.js';
 export { looksLikeMarkdown, parseMarkdown, parseInline } from './markdown.js';
+export { isSafeURL, type URLKind } from '../render/url.js';
 export {
 	placeholder,
 	placeholderKey,

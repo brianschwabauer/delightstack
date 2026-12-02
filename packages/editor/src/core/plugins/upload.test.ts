@@ -213,4 +213,25 @@ describe('upload plugin', () => {
 		editor.destroy();
 		el.remove();
 	});
+
+	it('destroy() aborts in-flight uploads and revokes their blob previews', async () => {
+		const uploader = deferredUploader();
+		const { editor, el } = mountEditor(uploader);
+		const revoke = vi.mocked(URL.revokeObjectURL);
+		revoke.mockClear();
+		editor.uploadFiles([imageFile()]);
+		await tick();
+		const placeholder = editor
+			.getJSON({ strip_uploading: false })
+			.content?.find((node) => node.type === 'image');
+		const blob_url = placeholder?.attrs?.blob_url;
+		expect(blob_url).toMatch(/^blob:/);
+		expect(editor.uploads).toHaveLength(1);
+
+		editor.destroy();
+		expect(uploader.aborted()).toBe(true);
+		expect(revoke).toHaveBeenCalledWith(blob_url);
+		expect(editor.uploads).toHaveLength(0);
+		el.remove();
+	});
 });

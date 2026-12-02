@@ -191,7 +191,8 @@ const editor = new Editor({
 ```
 
 A block's own `keymap` still binds tighter — a block that owns a key owns it inside itself — and
-`Mod-z` belongs to whatever the `history` option installed.
+`Mod-z` belongs to whatever the `history` option installed. While the `<Editor>` component's
+floating menu is enabled, `Mod-k` on a text selection opens its link editor.
 
 The block commands the shipped keymap binds are exported (`moveBlock`, `duplicateBlock`,
 `insertLine`, `deleteLine`, beside `toggleMark`, `toggleBlockType`, `toggleList`, `insertNode`
@@ -257,6 +258,29 @@ import { renderHTML, slugifyHeading } from '@delightstack/editor/render';
 
 const toc = headings.map((h) => ({ text: h, href: `#${slugifyHeading(h)}` }));
 ```
+
+### URL safety
+
+Document JSON is untrusted input (API clients, collaborators, pastes), so every URL the package
+reads out of it goes through one check, `isSafeURL(url, kind)` (exported from both
+`@delightstack/editor` and `/render`):
+
+| `kind` | Allowed |
+| --- | --- |
+| `link` (default) | `http:`, `https:`, `mailto:`, `tel:`, relative (`/a`, `#a`, `?a`, `a.html`) |
+| `image` | `http:`, `https:`, relative, `blob:`, `data:image/` |
+| `media` | `http:`, `https:`, relative, `blob:` |
+| `embed` | `https://` followed by a host only (`https:/a` and `https:a` are rejected) |
+
+Control characters and whitespace are stripped before the scheme is read, so ` javascript:` and
+`java\tscript:` are rejected like the plain spelling. `renderHTML` renders a link with a rejected
+`href` as its text alone and drops an image, video, audio, file or embed with a rejected `src`;
+embeds come out with `referrerpolicy` and the same `sandbox` as the live embed block (scripts,
+same-origin, popups that escape the sandbox, presentation and forms), and image sizes are emitted
+only when they are finite positive numbers. In the editor the same check guards the link mark's HTML
+parsing and serialisation, the markdown parser, URL pastes, the link editor and the media blocks'
+HTML parsing and serialisation, and `link.validate`
+runs after it wherever a link is added (`editor.validateLink(href)` is that combined check).
 
 ## Typography (`--editor-*`)
 
@@ -412,6 +436,10 @@ const editor = new Editor({
   history: () => ({ plugins: loroPlugins({ crdt: handle }), undo, redo, canUndo, canRedo }),
 });
 ```
+
+With a factory installed, `setContent()` swaps the document through a transaction (kept out of
+undo unless `add_to_history` is set) instead of building a fresh `EditorState`, which would
+re-initialize the factory's plugin state behind its back.
 
 ## Tracked changes (`suggestionDecorations`)
 
@@ -609,4 +637,4 @@ like:
 
 ## Roadmap (designed, not yet built)
 
-Collaboration (prosemirror-collab + Durable Object authority over `@delightstack/websocket`), presence cursors (`@delightstack/presence`), comments (`@delightstack/database`), version history / time travel, AI suggestions (`@delightstack/ai`), `@` mentions, and layout/columns blocks. The core ships the seams these need: isomorphic schema + `schemaHash`, injectable history, a wrappable dispatch funnel, stable `block_id` attrs, the generic trigger-menu plugin, multi-source decorations, read-only state swap, and `EditorTransport`.
+Collaboration (on the Loro-based `@delightstack/crdt`, whose `@delightstack/crdt/prosemirror` binding plugs in through the `history` option), presence cursors (`@delightstack/presence`), comments (`@delightstack/database`), version history / time travel, AI suggestions (`@delightstack/ai`), `@` mentions, and layout/columns blocks. The core ships the seams these need: isomorphic schema + `schemaHash`, injectable history, a wrappable dispatch funnel, stable `block_id` attrs, the generic trigger-menu plugin, multi-source decorations, read-only state swap, and `EditorTransport`.

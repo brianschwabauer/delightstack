@@ -54,6 +54,24 @@
 		props.settings_open = true;
 	}
 
+	function toggleSettings() {
+		if (props.settings_open) props.settings_open = false;
+		else openSettings();
+	}
+
+	/**
+	 * Keyboard activation for chrome buttons: Enter/Space arrive as a click
+	 * with detail 0. Pointer presses already ran on pointerdown (which keeps
+	 * the editor's selection), so their follow-up click is ignored.
+	 */
+	function onKeyActivate(run: () => void) {
+		return (event: MouseEvent) => {
+			if (event.detail !== 0) return;
+			event.stopPropagation();
+			run();
+		};
+	}
+
 	$effect(() => {
 		if (props.settings_open && !settings_anchor) {
 			settings_anchor = chrome_el?.getBoundingClientRect() ?? null;
@@ -421,7 +439,8 @@
 							event.preventDefault();
 							event.stopPropagation();
 							action.run(action_ctx);
-						}}>
+						}}
+						onclick={onKeyActivate(() => action.run(action_ctx))}>
 						{@html action.icon}
 					</Button>
 				{/each}
@@ -440,7 +459,8 @@
 						event.preventDefault();
 						event.stopPropagation();
 						active_mode?.exit(action_ctx);
-					}}>
+					}}
+					onclick={onKeyActivate(() => active_mode?.exit(action_ctx))}>
 					{@html icons.check}
 				</Button>
 			{:else}
@@ -459,7 +479,8 @@
 								event.preventDefault();
 								event.stopPropagation();
 								setWidthMode(entry.value);
-							}}>
+							}}
+							onclick={onKeyActivate(() => setWidthMode(entry.value))}>
 							{@html entry.icon}
 						</Button>
 					{/each}
@@ -477,7 +498,8 @@
 							event.preventDefault();
 							event.stopPropagation();
 							action.run(action_ctx);
-						}}>
+						}}
+						onclick={onKeyActivate(() => action.run(action_ctx))}>
 						{@html action.icon}
 					</Button>
 				{/each}
@@ -492,9 +514,9 @@
 						onpointerdown={(event: PointerEvent) => {
 							event.preventDefault();
 							event.stopPropagation();
-							if (props.settings_open) props.settings_open = false;
-							else openSettings();
-						}}>
+							toggleSettings();
+						}}
+						onclick={onKeyActivate(toggleSettings)}>
 						{@html icons.settings}
 					</Button>
 				{/if}
@@ -510,7 +532,8 @@
 							event.preventDefault();
 							event.stopPropagation();
 							props.delete_node();
-						}}>
+						}}
+						onclick={onKeyActivate(() => props.delete_node())}>
 						{@html icons.trash}
 					</Button>
 				{/if}

@@ -60,8 +60,11 @@
 	}
 </script>
 
-{#if editable}
-	<figure class="code-block">
+<!-- The content element stays mounted across the editable toggle: ProseMirror
+     captured it as the node's contentDOM, and a recreated one would come back
+     empty. Read-only mode only hides it. -->
+<figure class="code-block" hidden={!editable}>
+	{#if editable}
 		<figcaption contenteditable="false">
 			<Select
 				dense
@@ -75,9 +78,10 @@
 				{copied ? 'Copied' : 'Copy'}
 			</Button>
 		</figcaption>
-		<pre><code {@attach content}></code></pre>
-	</figure>
-{:else}
+	{/if}
+	<pre><code {@attach content}></code></pre>
+</figure>
+{#if !editable}
 	<div class="readonly" contenteditable="false">
 		<Code
 			code={code_text}

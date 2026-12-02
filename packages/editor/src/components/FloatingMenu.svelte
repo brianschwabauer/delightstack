@@ -1,5 +1,8 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button } from '@delightstack/components';
+	import { TextSelection } from 'prosemirror-state';
+	import { keymap } from 'prosemirror-keymap';
 	import type { Editor } from '../core/editor.svelte.js';
 	import { icons } from '../core/icons.js';
 	import { portal } from './portal.js';
@@ -16,6 +19,9 @@
 	let pointer_down = $state(false);
 	let menu_el = $state<HTMLElement | null>(null);
 	let link_open = $state(false);
+	// Focus moved into the menu itself (a keyboard or assistive-tech user
+	// reaching its buttons) — the editor blurring must not take it away
+	let focus_inside = $state(false);
 	// Reactive dimensions (Svelte backs these with a ResizeObserver): the
 	// menu re-clamps when its content changes size, e.g. when the link
 	// editor swaps in and the panel grows
@@ -30,7 +36,7 @@
 	const visible = $derived(
 		!editor.selection.empty &&
 			editor.selection.type === 'text' &&
-			(editor.focused || link_open) &&
+			(editor.focused || link_open || focus_inside) &&
 			editor.editable &&
 			!pointer_down,
 	);
@@ -106,7 +112,29 @@
 	});
 
 	$effect(() => {
-		if (!visible) link_open = false;
+		if (!visible) {
+			link_open = false;
+			focus_inside = false;
+		}
+	});
+
+	// Mod-k opens the link editor on the current text selection
+	$effect(() => {
+		const plugin = keymap({
+			'Mod-k': (state) => {
+				const link = state.schema.marks.link;
+				const { selection } = state;
+				if (!link || !editor.editable) return false;
+				if (selection.empty || !(selection instanceof TextSelection)) return false;
+				if (!selection.$from.parent.type.allowsMarkType(link)) return false;
+				link_open = true;
+				return true;
+			},
+		});
+		// Reconfiguring the state notifies listeners synchronously; keep their
+		// reads out of this effect's dependencies
+		untrack(() => editor.registerPlugins([plugin], { prepend: true }));
+		return () => untrack(() => editor.removePlugins([plugin]));
 	});
 
 	function onWindowPointer(down: boolean) {
@@ -147,6 +175,11 @@
 			if (event.button !== 0) return;
 			event.preventDefault();
 			command.run(editor);
+		}}
+		onclick={(event: MouseEvent) => {
+			// Enter/Space arrive as a click with detail 0; a pointer press
+			// already ran on pointerdown
+			if (event.detail === 0) command.run(editor);
 		}}>
 		{#if typeof command.icon === 'string'}
 			{@html command.icon}
@@ -168,6 +201,14 @@
 		bind:this={menu_el}
 		bind:offsetWidth={menu_width}
 		bind:offsetHeight={menu_height}
+		onfocusin={() => (focus_inside = true)}
+		onfocusout={(event) => {
+			if (
+				!(event.relatedTarget instanceof Node) ||
+				!menu_el?.contains(event.relatedTarget)
+			)
+				focus_inside = false;
+		}}
 		use:portal>
 		{#if link_open}
 			<LinkEditor {editor} onclose={() => (link_open = false)} />
@@ -195,6 +236,9 @@
 						if (event.button !== 0) return;
 						event.preventDefault();
 						link_open = true;
+					}}
+					onclick={(event: MouseEvent) => {
+						if (event.detail === 0) link_open = true;
 					}}>
 					{@html icons.link}
 				</Button>

@@ -34,6 +34,7 @@ import { paste, type PasteOptions } from './plugins/paste.js';
 import { markdownClipboard } from './plugins/markdown-clipboard.js';
 import { animateBlockMoves, captureBlockRects, dragAutoScroll } from './plugins/drop.js';
 import { renderText } from '../render/index.js';
+import { isSafeURL } from '../render/url.js';
 import { inputRules, type InputRule } from 'prosemirror-inputrules';
 import { CommandRegistry } from './registry.svelte.js';
 import { keymap } from 'prosemirror-keymap';
@@ -160,7 +161,11 @@ export interface EditorOptions {
 	 */
 	keymap?: (ctx: { schema: Schema; editor: Editor }) => Record<string, PMCommand>;
 	link?: {
-		/** Normalize/validate an href; return null to reject */
+		/**
+		 * Normalize/validate an href; return null to reject. Runs after the
+		 * built-in scheme check (see `isSafeURL`) wherever a link enters the
+		 * editor: the link editor, pasted URLs, pasted HTML and markdown.
+		 */
 		validate?: (href: string) => string | null;
 	};
 }
@@ -360,7 +365,12 @@ export class Editor {
 		this.#focused = false;
 	}
 
+	/**
+	 * Unmounts for good: in-flight uploads are aborted and the blob previews
+	 * the editor made for them are revoked.
+	 */
 	destroy(): void {
+		this.#uploadTeardown?.();
 		this.unmount();
 		this.#listeners.clear();
 	}
@@ -369,12 +379,17 @@ export class Editor {
 
 	setContent(content: JSONContent | null, opts: { add_to_history?: boolean } = {}): void {
 		const doc = this.#parseContent(content);
-		if (opts.add_to_history) {
+		// A `history` factory's plugins (a CRDT binding, rebase-aware undo)
+		// keep state that a fresh EditorState would silently re-initialize,
+		// so with one installed the swap is always a transaction they see.
+		const external_history = typeof this.#options.history === 'function';
+		if (opts.add_to_history || external_history) {
 			const tr = this.#pmState.tr.replaceWith(
 				0,
 				this.#pmState.doc.content.size,
 				doc.content,
 			);
+			if (!opts.add_to_history) tr.setMeta('addToHistory', false);
 			this.dispatch(tr);
 			return;
 		}
@@ -444,6 +459,20 @@ export class Editor {
 		return this.exec(toggleMark(mark, attrs as Attrs));
 	}
 
+	/**
+	 * The href a new link may carry, or `null` to refuse it: the package's URL
+	 * policy (`isSafeURL`) first, then the app's `link.validate`, whose result
+	 * is checked again so a normalizer cannot hand back an unsafe URL.
+	 */
+	validateLink(href: string): string | null {
+		const trimmed = href.trim();
+		if (!isSafeURL(trimmed)) return null;
+		const validate = this.#options.link?.validate;
+		if (!validate) return trimmed;
+		const result = validate(trimmed);
+		return result && isSafeURL(result) ? result : null;
+	}
+
 	/** Sets the selected textblock(s) to a type, toggling back to paragraph. */
 	setBlock(name: string, attrs?: Record<string, unknown>): boolean {
 		const type = this.schema.nodes[name];
@@ -499,10 +528,18 @@ export class Editor {
 	}
 
 	#uploadHandler: ((files: File[], pos?: number) => void) | null = null;
+	#uploadTeardown: (() => void) | null = null;
 
-	/** @internal — the upload plugin registers itself here */
-	setUploadHandler(handler: ((files: File[], pos?: number) => void) | null): void {
+	/**
+	 * @internal — the upload plugin registers itself here, with the cleanup
+	 * `destroy()` runs
+	 */
+	setUploadHandler(
+		handler: ((files: File[], pos?: number) => void) | null,
+		teardown: (() => void) | null = null,
+	): void {
 		this.#uploadHandler = handler;
+		this.#uploadTeardown = teardown;
 	}
 
 	// ---- transaction funnel ----

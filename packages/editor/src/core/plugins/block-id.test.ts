@@ -4,6 +4,7 @@ import { TextSelection } from 'prosemirror-state';
 import { Editor } from '../editor.svelte.js';
 import { blockIdKey } from './block-id.js';
 import { duplicateBlock } from '../commands.js';
+import { blockDragPayload } from '../../components/BlockGutter.svelte';
 
 /** The clipboard props live on the plugin; a headless test has no EditorView. */
 function clipboard(editor: Editor) {
@@ -97,9 +98,12 @@ describe('block-id plugin', () => {
 		expect(second).not.toBe('ORIG');
 	});
 
-	it('keeps the first block\'s id when two blocks are joined', () => {
+	it("keeps the first block's id when two blocks are joined", () => {
 		const editor = new Editor({
-			content: { type: 'doc', content: [paragraph('aaa', 'FIRST'), paragraph('bbb', 'SECOND')] },
+			content: {
+				type: 'doc',
+				content: [paragraph('aaa', 'FIRST'), paragraph('bbb', 'SECOND')],
+			},
 		});
 		editor.dispatch(editor.state.tr.join(5));
 		expect(texts(editor)).toEqual(['aaabbb']);
@@ -131,7 +135,10 @@ describe('block-id plugin', () => {
 
 	it('keeps the id of a block moved within the same document', () => {
 		const editor = new Editor({
-			content: { type: 'doc', content: [paragraph('one', 'ONE'), paragraph('two', 'TWO')] },
+			content: {
+				type: 'doc',
+				content: [paragraph('one', 'ONE'), paragraph('two', 'TWO')],
+			},
 			doc_id: 'doc-a',
 		});
 		const cut = clipboard(editor).copy(blockSlice(editor, 0));
@@ -149,13 +156,48 @@ describe('block-id plugin', () => {
 		expect(ids(editor)).toEqual(['TWO', 'ONE']);
 	});
 
+	it("keeps a block's id when it is dragged by the gutter handle within the document", () => {
+		const editor = new Editor({
+			content: {
+				type: 'doc',
+				content: [paragraph('one', 'ONE'), paragraph('two', 'TWO')],
+			},
+			doc_id: 'doc-a',
+		});
+		const el = document.createElement('div');
+		editor.mount(el);
+		const view = editor.view!;
+		// What the gutter does at dragstart: select the block, hand the payload
+		// to view.dragging
+		editor.selectNode(0);
+		const { slice, html } = blockDragPayload(view);
+		expect(html).toContain('data-block-id="doc-a:ONE"');
+		// The drop: ProseMirror runs the dragged slice through transformPasted,
+		// deletes the moved original and inserts the slice at the target
+		const dropped = clipboard(editor).paste(slice);
+		editor.dispatch(editor.state.tr.delete(0, 5));
+		editor.dispatch(
+			editor.state.tr.replaceWith(
+				editor.state.doc.content.size,
+				editor.state.doc.content.size,
+				dropped.content,
+			),
+		);
+		expect(texts(editor)).toEqual(['two', 'one']);
+		expect(ids(editor)).toEqual(['TWO', 'ONE']);
+		editor.destroy();
+	});
+
 	it('regenerates ids on HTML pasted from outside any editor', () => {
 		const editor = new Editor({
 			content: { type: 'doc', content: [paragraph('local', 'LOCAL')] },
 		});
 		// A foreign app whose HTML happens to carry data-block-id: no stamp.
 		const type = editor.state.schema.nodes.paragraph;
-		const foreign = type.create({ block_id: 'FOREIGN' }, editor.state.schema.text('outside'));
+		const foreign = type.create(
+			{ block_id: 'FOREIGN' },
+			editor.state.schema.text('outside'),
+		);
 		const pasted = clipboard(editor).paste(new Slice(Fragment.from(foreign), 0, 0));
 		editor.dispatch(editor.state.tr.replaceSelection(pasted));
 
@@ -165,8 +207,12 @@ describe('block-id plugin', () => {
 	});
 
 	it('generates creation-ordered base62 ids', () => {
-		const editor = new Editor({ content: { type: 'doc', content: [paragraph('a', '')] } });
-		editor.dispatch(editor.state.tr.insert(0, editor.state.schema.nodes.paragraph.create()));
+		const editor = new Editor({
+			content: { type: 'doc', content: [paragraph('a', '')] },
+		});
+		editor.dispatch(
+			editor.state.tr.insert(0, editor.state.schema.nodes.paragraph.create()),
+		);
 		for (const id of ids(editor)) {
 			expect(id).toMatch(/^[0-9A-Za-z]{12}$/);
 		}

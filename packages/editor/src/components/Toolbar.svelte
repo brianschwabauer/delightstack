@@ -1,10 +1,10 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import { Button } from '@delightstack/components';
 	import type { Editor } from '../core/editor.svelte.js';
 	import type { EditorCommand } from '../types/index.js';
 	import { icons } from '../core/icons.js';
-	import CommandMenu from './CommandMenu.svelte';
+	import CommandMenu, { optionId } from './CommandMenu.svelte';
 
 	interface Props {
 		editor: Editor;
@@ -15,6 +15,8 @@
 		/** Custom content replaces the default button row */
 		children?: Snippet;
 		class?: string;
+		/** Called with `true` when the add-block (+) menu opens and `false` when it closes */
+		onmenutoggle?: (open: boolean) => void;
 	}
 
 	let {
@@ -23,7 +25,10 @@
 		show_add_block = true,
 		children = undefined,
 		class: class_name = '',
+		onmenutoggle = undefined,
 	}: Props = $props();
+
+	const add_menu_id = $props.id();
 
 	// The simplified toolbar: 90% of the time users are doing plain text
 	// manipulation, so it's marks + headings only. Every block type (lists,
@@ -94,6 +99,11 @@
 					if (event.button !== 0) return;
 					event.preventDefault();
 					editor.undo();
+				}}
+				onclick={(event: MouseEvent) => {
+					// Enter/Space arrive as a click with detail 0; a pointer
+					// press already ran on pointerdown
+					if (event.detail === 0) editor.undo();
 				}}>
 				{@html icons.undo}
 			</Button>
@@ -109,6 +119,9 @@
 					if (event.button !== 0) return;
 					event.preventDefault();
 					editor.redo();
+				}}
+				onclick={(event: MouseEvent) => {
+					if (event.detail === 0) editor.redo();
 				}}>
 				{@html icons.redo}
 			</Button>
@@ -146,6 +159,12 @@
 			type="text"
 			placeholder="Search blocks…"
 			aria-label="Search blocks"
+			role="combobox"
+			aria-expanded="true"
+			aria-controls={add_menu_id}
+			aria-activedescendant={add_results[add_selected]
+				? optionId(add_menu_id, add_selected)
+				: undefined}
 			bind:value={add_query}
 			oninput={() => (add_selected = 0)}
 			onkeydown={(event) => onAddSearchKeydown(event, close)}
@@ -154,10 +173,13 @@
 				add_query = '';
 				add_selected = 0;
 				el.focus();
+				untrack(() => onmenutoggle?.(true));
+				return () => untrack(() => onmenutoggle?.(false));
 			}} />
 	</div>
 	<div class="add-menu">
 		<CommandMenu
+			id={add_menu_id}
 			items={add_results}
 			selected={add_selected}
 			flat
@@ -181,6 +203,9 @@
 			if (event.button !== 0) return;
 			event.preventDefault();
 			command.run(editor);
+		}}
+		onclick={(event: MouseEvent) => {
+			if (event.detail === 0) command.run(editor);
 		}}>
 		{#if typeof command.icon === 'string'}
 			{@html command.icon}
