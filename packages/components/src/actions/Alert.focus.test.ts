@@ -8,6 +8,7 @@
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync } from 'svelte';
+import { preloadFocusTrap } from '@delightstack/utilities';
 import { alert } from './Alert.svelte';
 
 /** focus-trap defers both initial focus and return focus by a macrotask; `alert()` opens on
@@ -19,6 +20,10 @@ const settle = async () => {
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	flushSync();
 };
+
+// focus-trap loads on first use. Overlays warm it on mount while the page is idle, which a
+// test that opens straight away never waits for, so load it up front.
+beforeAll(() => preloadFocusTrap());
 
 // happy-dom has no Web Animations API, which Svelte transitions drive. Nothing here is under
 // test — the stubs only keep the modal mountable.

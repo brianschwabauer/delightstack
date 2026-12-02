@@ -1,6 +1,10 @@
 <script lang="ts">
-	import { type Snippet, tick, untrack } from 'svelte';
-	import { focusTrap, type FocusTrapOptions } from '@delightstack/utilities';
+	import { onMount, type Snippet, tick, untrack } from 'svelte';
+	import {
+		focusTrap,
+		preloadFocusTrap,
+		type FocusTrapOptions,
+	} from '@delightstack/utilities';
 	import { portal } from '../actions/Portal.svelte';
 	import { scrollbar } from '../actions/scrollbar.js';
 	import { registerOverlay } from '../actions/overlay-stack.js';
@@ -625,6 +629,13 @@
 
 	// --- Visibility: keep mounted through the close animation ---
 	const visible = $derived(open || offset > 0);
+
+	// focus-trap loads on first use; warm it while the page is idle so the
+	// first open traps focus in the same frame
+	onMount(() => {
+		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
+		else setTimeout(() => preloadFocusTrap(), 200);
+	});
 </script>
 
 <svelte:window onkeydown={open ? onKeyDown : undefined} />

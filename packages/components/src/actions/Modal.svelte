@@ -23,10 +23,11 @@
 <script lang="ts">
 	import { crossfade, fade, scale } from 'svelte/transition';
 	import { quartOut } from 'svelte/easing';
-	import { type Snippet } from 'svelte';
+	import { onMount, type Snippet } from 'svelte';
 	import {
 		focusTrap,
 		generateID,
+		preloadFocusTrap,
 		ripple,
 		type FocusTrapOptions,
 	} from '@delightstack/utilities';
@@ -195,6 +196,13 @@
 			},
 		};
 	}
+
+	// focus-trap loads on first use; warm it while the page is idle so the
+	// first open traps focus in the same frame
+	onMount(() => {
+		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
+		else setTimeout(() => preloadFocusTrap(), 200);
+	});
 </script>
 
 <svelte:window onkeydown={handleEscapeKey} />

@@ -19,8 +19,8 @@
 <script lang="ts">
 	import { scale } from 'svelte/transition';
 	import { backOut, backIn } from 'svelte/easing';
-	import { focusTrap } from '@delightstack/utilities';
-	import { tick, untrack, type Snippet } from 'svelte';
+	import { focusTrap, preloadFocusTrap } from '@delightstack/utilities';
+	import { onMount, tick, untrack, type Snippet } from 'svelte';
 	import Portal from './Portal.svelte';
 	import { scrollbar } from './scrollbar.js';
 
@@ -1092,6 +1092,13 @@
 			);
 		});
 		popoverIndex = highestIndex + 1;
+	});
+
+	// focus-trap loads on first use; warm it while the page is idle so the
+	// first open traps focus in the same frame
+	onMount(() => {
+		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
+		else setTimeout(() => preloadFocusTrap(), 200);
 	});
 </script>
 

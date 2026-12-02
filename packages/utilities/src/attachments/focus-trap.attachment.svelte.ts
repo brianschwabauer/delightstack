@@ -1,4 +1,6 @@
-import { createFocusTrap } from 'focus-trap';
+// Types only: the package itself is loaded on first use (see `loadFocusTrap()`),
+// so focus-trap and tabbable stay out of the startup bundle of every app that
+// imports an overlay component or this package.
 import type { Options, FocusTrap } from 'focus-trap';
 import type { Attachment } from 'svelte/attachments';
 
@@ -6,8 +8,53 @@ export interface FocusTrapOptions extends Options {
 	/** Whether the focus trap should be enabled. @default true */
 	enabled?: boolean;
 
-	/** Called when the focus trap is initialized */
+	/**
+	 * Called when the focus trap is created. The focus-trap package is loaded on
+	 * first use, so on the very first attach this can fire after the load rather
+	 * than during the attach.
+	 */
 	oninit?: (event: FocusTrap) => void;
+}
+
+type FocusTrapModule = typeof import('focus-trap');
+
+/** The loaded focus-trap module, once the first load has resolved */
+let focus_trap_module: FocusTrapModule | undefined;
+/** The one in-flight (or settled) load, shared by every caller */
+let focus_trap_loading: Promise<FocusTrapModule> | undefined;
+
+/** Loads focus-trap once. A failed load is forgotten so the next caller retries. */
+function loadFocusTrap() {
+	focus_trap_loading ??= import('focus-trap').then(
+		(module) => (focus_trap_module = module),
+		(error: unknown) => {
+			focus_trap_loading = undefined;
+			throw error;
+		},
+	);
+	return focus_trap_loading;
+}
+
+/** What `preloadFocusTrap()` hands back in the browser, so repeat calls share it */
+let preload_promise: Promise<void> | undefined;
+
+/**
+ * Starts loading the focus-trap package, so a later `focusTrap()` attach can
+ * create and activate its trap synchronously. Call it ahead of the first
+ * overlay opening (on mount, in an idle callback). Idempotent: every call
+ * shares one load, and on the server it does nothing. The returned promise
+ * settles when the load does and never rejects; a failed load is logged.
+ */
+export function preloadFocusTrap(): Promise<void> {
+	if (typeof window === 'undefined') return Promise.resolve();
+	preload_promise ??= loadFocusTrap().then(
+		() => undefined,
+		(error: unknown) => {
+			preload_promise = undefined;
+			console.error('[delightstack] focus-trap could not be loaded', error);
+		},
+	);
+	return preload_promise;
 }
 
 /**
@@ -25,6 +72,12 @@ export interface FocusTrapOptions extends Options {
  * initial focus. Holding focus on the container bridges that window; the real
  * tabbable children are picked up by the next `updateTabbableNodes()` (any
  * focusin, or the first Tab).
+ *
+ * The focus-trap package is loaded on first use. Once it has loaded (see
+ * `preloadFocusTrap()`), every attach creates and activates its trap in the
+ * same run. An attach that arrives before then starts the load and creates the
+ * trap when it lands, provided it is still attached at that point, with the
+ * `enabled` value current at that moment.
  *
  * @example
  * ```svelte
@@ -44,26 +97,48 @@ export function focusTrap(options?: FocusTrapOptions): Attachment<HTMLElement> {
 			el.setAttribute('tabindex', '-1');
 			added_tabindex = true;
 		}
-		if (!trap) {
-			trap = createFocusTrap(el, {
-				...options,
-				fallbackFocus: options?.fallbackFocus ?? el,
-			});
-			options?.oninit?.(trap);
-		}
-		const shouldEnable = options?.enabled ?? true;
-		if (shouldEnable && !trap.active) {
-			try {
-				trap.activate();
-			} catch (error) {
-				// Never swallow this: activation is all-or-nothing, so a trap
-				// that failed here is a modal the keyboard can walk straight
-				// out of, with nothing else to show for it.
-				console.error('[delightstack] focusTrap could not activate', error, el);
+		/** Cleared by this run's teardown, so a load that lands later leaves it alone */
+		let attached = true;
+		const applyTrap = ({ createFocusTrap }: FocusTrapModule) => {
+			if (!trap) {
+				trap = createFocusTrap(el, {
+					...options,
+					fallbackFocus: options?.fallbackFocus ?? el,
+				});
+				options?.oninit?.(trap);
 			}
+			const should_enable = options?.enabled ?? true;
+			if (should_enable && !trap.active) {
+				try {
+					trap.activate();
+				} catch (error) {
+					// Never swallow this: activation is all-or-nothing, so a trap
+					// that failed here is a modal the keyboard can walk straight
+					// out of, with nothing else to show for it.
+					console.error('[delightstack] focusTrap could not activate', error, el);
+				}
+			}
+			if (!should_enable && trap.active) trap.deactivate();
+		};
+		if (focus_trap_module) {
+			applyTrap(focus_trap_module);
+		} else {
+			// Read `enabled` now as well, so a reactive `enabled` is still tracked
+			// by this run and a change re-runs the attachment while the load is
+			// in flight. `applyTrap()` reads it again once the module is here.
+			void options?.enabled;
+			loadFocusTrap().then(
+				(module) => {
+					if (attached) applyTrap(module);
+				},
+				(error: unknown) => {
+					if (attached)
+						console.error('[delightstack] focus-trap could not be loaded', error, el);
+				},
+			);
 		}
-		if (!shouldEnable && trap.active) trap.deactivate();
 		return () => {
+			attached = false;
 			trap?.deactivate();
 			if (added_tabindex) {
 				el.removeAttribute('tabindex');

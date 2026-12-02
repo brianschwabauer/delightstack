@@ -260,9 +260,9 @@
 </script>
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { fade, scale } from 'svelte/transition';
-	import { focusTrap, ripple } from '@delightstack/utilities';
+	import { focusTrap, preloadFocusTrap, ripple } from '@delightstack/utilities';
 	import { portal } from './Portal.svelte';
 	import { scrollbar } from './scrollbar.js';
 	import Shortcut from './Shortcut.svelte';
@@ -564,6 +564,13 @@
 	function getSegments(command: CommandOption): TextSegment[] {
 		return segments_map.get(command.id) || [{ text: command.title, highlighted: false }];
 	}
+
+	// focus-trap loads on first use; warm it while the page is idle so the
+	// first open traps focus in the same frame
+	onMount(() => {
+		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
+		else setTimeout(() => preloadFocusTrap(), 200);
+	});
 </script>
 
 {#if open}

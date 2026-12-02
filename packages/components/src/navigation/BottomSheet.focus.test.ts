@@ -7,7 +7,12 @@
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { preloadFocusTrap } from '@delightstack/utilities';
 import Harness from './BottomSheetHarness.test.svelte';
+
+// focus-trap loads on first use. The sheet warms it on mount while the page is idle, which
+// a test that opens straight away never waits for, so load it up front.
+beforeAll(() => preloadFocusTrap());
 
 // happy-dom has no Web Animations API; the stubs only keep transitions mountable.
 beforeAll(() => {

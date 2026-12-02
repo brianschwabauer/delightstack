@@ -61,7 +61,12 @@
 	import { circInOut } from 'svelte/easing';
 	import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { focusTrap, intersectionObserver, ripple } from '@delightstack/utilities';
+	import {
+		focusTrap,
+		intersectionObserver,
+		preloadFocusTrap,
+		ripple,
+	} from '@delightstack/utilities';
 
 	// Minimal subset of the focus-trap instance we use, declared locally so the
 	// 'focus-trap' package doesn't need to be a direct dep of this package.
@@ -525,6 +530,13 @@
 			document.removeEventListener('mozfullscreenchange', listener);
 			document.removeEventListener('msfullscreenchange', listener);
 		};
+	});
+
+	// focus-trap loads on first use; warm it while the page is idle so the
+	// lightbox's first open traps focus in the same frame
+	onMount(() => {
+		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
+		else setTimeout(() => preloadFocusTrap(), 200);
 	});
 
 	/** Animates the scale of the gallery item on dismiss */
