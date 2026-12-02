@@ -23,16 +23,32 @@ function statusForCode(code: ErrorCode): number {
 	}
 }
 
-/** Construct a DelightError for a given image error code */
+/** User-facing message for each image error code */
+const MESSAGES: Record<ErrorCode, string> = {
+	FILE_NOT_FOUND: 'Image file not found',
+	FILE_TOO_LARGE: 'Image file is too large',
+	DIMENSIONS_TOO_LARGE: 'Image dimensions are too large',
+	UNSUPPORTED_FORMAT: 'Unsupported image format',
+	TOO_MANY_FRAMES: 'Animated image has too many frames',
+	CORRUPTED_FILE: 'Image file is corrupt or unreadable',
+	SVG_MALICIOUS: 'SVG contains unsafe content',
+	PROCESSING_TIMEOUT: 'Image processing timed out',
+	CONTAINER_UNAVAILABLE: 'Image processor is unavailable',
+	INTERNAL_ERROR: 'Image processing failed',
+};
+
+/**
+ * Construct a DelightError for a given image error code. The message is a
+ * readable sentence; the structured details go to `detail` as JSON.
+ */
 export function createError(
 	code: ErrorCode,
 	details?: Record<string, unknown>,
 ): DelightError {
-	const detail = details ? JSON.stringify(details) : undefined;
 	return new DelightError({
-		message: `${code}${detail ? `: ${detail}` : ''}`,
+		message: MESSAGES[code] ?? MESSAGES.INTERNAL_ERROR,
 		status: statusForCode(code),
 		code,
-		detail,
+		detail: details ? JSON.stringify(details) : undefined,
 	});
 }

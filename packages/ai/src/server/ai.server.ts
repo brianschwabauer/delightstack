@@ -1,5 +1,6 @@
 import type { DatabaseServer } from '@delightstack/database';
-import type { WebsocketMessage } from '@delightstack/websocket/types';
+import type { ErrorMessage, WebsocketMessage } from '@delightstack/websocket/types';
+import { DelightError } from '@delightstack/utilities';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyDatabaseServer = DatabaseServer<any>;
@@ -42,6 +43,8 @@ export interface AiServerOptions extends AiProcessingOptions {
 /** In-memory buffer for a streaming response, enabling resumability */
 interface StreamBuffer {
 	stream_id: string;
+	/** The user who started the stream; null for streams started by server code */
+	user_id: string | null;
 	accumulated: string;
 	done: boolean;
 	cancelled: boolean;
@@ -66,17 +69,29 @@ export interface AiServer {
 
 	/**
 	 * Stream a completion over WebSocket to all clients in the room.
-	 * Buffers chunks in memory for resumability.
+	 * Buffers chunks in memory for resumability. `options.user_id` is recorded
+	 * as the stream's owner.
 	 * Returns the stream_id for client-side tracking.
 	 */
 	streamToClient(options: CompletionOptions): Promise<{ stream_id: string }>;
 	/**
 	 * Resume a previously interrupted stream from a given offset.
 	 * Returns the replay message to send back to the requesting client.
+	 *
+	 * Pass the requesting user's ID (null when anonymous): a stream that has
+	 * an owner can only be resumed by that owner, anyone else gets a 403
+	 * DelightError. Omit it only for trusted server-side calls.
 	 */
-	resumeStream(stream_id: string, last_offset: number): AiStreamChunkMessage | null;
-	/** Cancel an active stream */
-	cancelStream(stream_id: string): void;
+	resumeStream(
+		stream_id: string,
+		last_offset: number,
+		user_id?: string | null,
+	): AiStreamChunkMessage | null;
+	/**
+	 * Cancel an active stream. The same ownership rule as `resumeStream`
+	 * applies to `user_id`.
+	 */
+	cancelStream(stream_id: string, user_id?: string | null): void;
 
 	/** Check if entity needs re-embedding and schedule if so */
 	scheduleIfChanged(
@@ -102,6 +117,22 @@ const ACTIVE_BUFFER_TTL = 30 * 60 * 1000;
 
 /** Maximum number of stream buffers to keep in memory */
 const MAX_BUFFERS = 100;
+
+/**
+ * Refuse a caller who is not the stream's owner. `undefined` is a trusted
+ * server-side call; `null` is an anonymous caller.
+ */
+function assertStreamOwner(
+	buffer: StreamBuffer,
+	user_id: string | null | undefined,
+): void {
+	if (user_id === undefined || buffer.user_id === null) return;
+	if (user_id !== buffer.user_id) {
+		throw DelightError.forbidden('Only the user who started this stream can use it', {
+			code: 'STREAM_FORBIDDEN',
+		});
+	}
+}
 
 // ── Factory ─────────────────────────────────────────────────────────────────
 
@@ -229,6 +260,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 			// Create buffer
 			const buffer: StreamBuffer = {
 				stream_id,
+				user_id: opts.user_id ?? null,
 				accumulated: '',
 				done: false,
 				cancelled: false,
@@ -238,10 +270,15 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 			streamBuffers.set(stream_id, buffer);
 			ensureCleanupInterval();
 
-			// Process stream in the background (non-blocking)
+			// Process stream in the background (non-blocking).
+			// Chunks go to the whole room: the WebSocket server has no way to
+			// address one user's connections.
 			(async () => {
 				try {
 					for await (const chunk of streamGen) {
+						// Cancelled: stop relaying at once, even if the provider
+						// already produced more
+						if (buffer.cancelled) break;
 						buffer.accumulated = chunk.accumulated;
 
 						// Only send delta per chunk; send accumulated + metadata on final chunk
@@ -279,20 +316,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 						}
 					}
 				} catch (error: unknown) {
-					buffer.done = true;
-					buffer.abort = null;
-
-					if (buffer.cancelled) {
-						// Cancelled streams complete cleanly — no error broadcast
-						ws.broadcast({
-							event: 'ai:stream:chunk',
-							stream_id,
-							delta: '',
-							accumulated: buffer.accumulated,
-							done: true,
-							finish_reason: 'stop',
-						} satisfies AiStreamChunkMessage);
-					} else {
+					if (!buffer.cancelled) {
 						const code: AiErrorCode =
 							(error as { code?: AiErrorCode })?.code ?? 'STREAM_INTERRUPTED';
 						const message = error instanceof Error ? error.message : 'Stream interrupted';
@@ -306,6 +330,21 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 					}
 				}
 
+				buffer.done = true;
+				buffer.abort = null;
+
+				if (buffer.cancelled) {
+					// Cancelled streams complete cleanly — no error broadcast
+					ws.broadcast({
+						event: 'ai:stream:chunk',
+						stream_id,
+						delta: '',
+						accumulated: buffer.accumulated,
+						done: true,
+						finish_reason: 'stop',
+					} satisfies AiStreamChunkMessage);
+				}
+
 				// Schedule cleanup
 				setTimeout(() => cleanBuffers(), BUFFER_TTL);
 			})();
@@ -313,9 +352,14 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 			return { stream_id };
 		},
 
-		resumeStream(stream_id: string, last_offset: number): AiStreamChunkMessage | null {
+		resumeStream(
+			stream_id: string,
+			last_offset: number,
+			user_id?: string | null,
+		): AiStreamChunkMessage | null {
 			const buffer = streamBuffers.get(stream_id);
 			if (!buffer) return null;
+			assertStreamOwner(buffer, user_id);
 
 			// Replay missed content from the buffer
 			const missed = buffer.accumulated.slice(last_offset);
@@ -342,8 +386,9 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 			return null;
 		},
 
-		cancelStream(stream_id: string): void {
+		cancelStream(stream_id: string, user_id?: string | null): void {
 			const buffer = streamBuffers.get(stream_id);
+			if (buffer) assertStreamOwner(buffer, user_id);
 			if (buffer?.abort) {
 				buffer.cancelled = true;
 				buffer.abort();
@@ -379,9 +424,17 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 export type AiMessageHandlerResult = {
 	/** Whether the message was an AI event (consumed by this handler) */
 	handled: true;
-	/** Optional reply to send back to the requesting client */
-	reply?: AiStreamChunkMessage;
+	/**
+	 * Optional reply to send back to the requesting client: a replay chunk,
+	 * or a 403 `error` when the session does not own the stream
+	 */
+	reply?: AiStreamChunkMessage | ErrorMessage;
 } | null;
+
+/** The part of a WebSocket session the message handler reads */
+export interface AiMessageSession {
+	meta?: { user_id?: string };
+}
 
 /**
  * Creates an onMessage handler that wires AI-specific WebSocket messages
@@ -397,31 +450,47 @@ export type AiMessageHandlerResult = {
  *
  *   super({
  *     onMessage: (msg, session, server) => {
- *       const result = aiMessageHandler(msg);
+ *       const result = aiMessageHandler(msg, session);
  *       if (result) return result.reply;
  *
  *       // Handle other messages...
  *     },
  *   }, ctx, env);
+ *
+ * Pass the session: resume and cancel are only allowed for the user who
+ * started the stream (`session.meta.user_id`), so without it they are
+ * refused for every stream that has an owner.
  */
 export function createAiMessageHandler(ai: AiServer) {
-	return (msg: { event: string; [key: string]: unknown }): AiMessageHandlerResult => {
-		switch (msg.event) {
-			case 'ai:stream:resume': {
-				if (typeof msg.stream_id === 'string' && typeof msg.last_offset === 'number') {
-					const replay = ai.resumeStream(msg.stream_id, msg.last_offset);
-					return { handled: true, reply: replay ?? undefined };
+	return (
+		msg: { event: string; [key: string]: unknown },
+		session?: AiMessageSession,
+	): AiMessageHandlerResult => {
+		const user_id = session?.meta?.user_id ?? null;
+		try {
+			switch (msg.event) {
+				case 'ai:stream:resume': {
+					if (typeof msg.stream_id === 'string' && typeof msg.last_offset === 'number') {
+						const replay = ai.resumeStream(msg.stream_id, msg.last_offset, user_id);
+						return { handled: true, reply: replay ?? undefined };
+					}
+					return { handled: true };
 				}
-				return { handled: true };
-			}
-			case 'ai:stream:cancel': {
-				if (typeof msg.stream_id === 'string') {
-					ai.cancelStream(msg.stream_id);
+				case 'ai:stream:cancel': {
+					if (typeof msg.stream_id === 'string') {
+						ai.cancelStream(msg.stream_id, user_id);
+					}
+					return { handled: true };
 				}
-				return { handled: true };
+				default:
+					return null;
 			}
-			default:
-				return null;
+		} catch (error: unknown) {
+			const err = DelightError.from(error);
+			return {
+				handled: true,
+				reply: { event: 'error', message: err.message, status: err.status },
+			};
 		}
 	};
 }

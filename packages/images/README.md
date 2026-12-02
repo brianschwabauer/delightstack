@@ -11,7 +11,7 @@ Cloudflare Container-based image processing for Cloudflare Workers. Upload an im
 - **Face-aware avatar cropping** -- MediaPipe BlazeFace detection for intelligent square crops
 - **Watermarks** -- Text or image overlays with repeat/center/corner layouts, opacity, rotation, and gap control
 - **Special format handling** -- SVG sanitization, PDF first-page rendering, animated GIF/WebP/APNG preservation
-- **CDN serving** -- SvelteKit hook with ETag/304, immutable caching, and SVG 404 placeholder
+- **CDN serving** -- SvelteKit hook with ETag/304, immutable caching, an image-only content-type allow-list, and SVG 404 placeholder
 - **Svelte 5 component** -- Three-tier progressive loading with background color, ThumbHash blur-up, and smooth fade
 - **Two integration modes** -- Async database-backed processing (Mode 1) or synchronous standalone calls (Mode 2)
 
@@ -129,6 +129,17 @@ const image = await db.images.upload(file, {
 // Processing happens asynchronously via Durable Object alarm
 ```
 
+Options that decide what happens to the original (set them on `imageProcessing()` as defaults, or per `upload()`; `avatar` is per upload only):
+
+| Option                    | Default | Effect                                                                                                                                                               |
+| ------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `keep_original`           | `true`  | Store an `original` variant. `false` keeps only the resized variants                                                                                                 |
+| `compress_original`       | `true`  | Re-encode the original at full resolution (AVIF, or WebP when animated). `false` stores the uploaded file byte for byte                                              |
+| `strip_original_metadata` | `true`  | Drop EXIF (including GPS) and XMP from the re-encoded original, keeping its ICC profile and applying its orientation. `false` keeps all metadata                     |
+| `avatar`                  | `false` | Face-aware square crop with a single 640px `thumbnail` and no original. Options you pass explicitly still apply; the `imageProcessing()` defaults do not override it |
+
+The `original` variant is public to anyone with the image ID. Metadata extracted into the record (`date_taken`, `gps`) is captured before stripping and is unaffected by `strip_original_metadata`. With `compress_original: false` the original is the uploaded file itself, metadata included.
+
 **5. Serve via CDN hook:**
 
 ```typescript
@@ -158,9 +169,9 @@ export const handle = sequence(imageHandle, ...otherHandles);
 ```
 upload(file, opts)
   │
-  ├── 1. Generate unique ID (timestamp-based)
-  ├── 2. Upload original to R2 at {prefix}/{id}/original
-  ├── 3. Create database record (status: 'pending')
+  ├── 1. Reject uploads over 100 MB (FILE_TOO_LARGE)
+  ├── 2. Create database record (status: 'pending')
+  ├── 3. Store the raw upload at {prefix}-raw/{id} (application/octet-stream, never served as an image)
   ├── 4. Schedule DO alarm (fires in ~100ms)
   └── 5. Return record immediately
          │
@@ -169,13 +180,18 @@ processAlarm()
   │
   ├── 1. Query pending images from SQLite
   ├── 2. Update status to 'processing'
-  ├── 3. Send original bytes to image processing container via RPC
-  ├── 4. Container returns: metadata + thumbhash + variant binaries
-  ├── 5. Upload each variant to R2 (parallel)
-  ├── 6. Update database record with all metadata
-  ├── 7. Set status to 'processed'
-  └── 8. If more pending images exist, schedule another alarm
+  ├── 3. Check the raw upload's size (over 100 MB fails without reading it)
+  ├── 4. Send the raw bytes to the image processing container via RPC
+  ├── 5. Container returns: metadata + thumbhash + variant binaries
+  ├── 6. Upload each variant to R2 (parallel)
+  ├── 7. Delete the raw upload
+  ├── 8. Update database record with all metadata, status 'processed'
+  └── 9. If more pending images exist, schedule another alarm
 ```
+
+Failed attempts are retried up to 5 times. When an image fails for good because of the file itself (too large, unsupported, corrupt, unsafe SVG), its raw upload is deleted. When it fails for a transient reason (container unavailable, timeout), the raw upload is kept and `retry(id)` starts a fresh set of attempts; `retry()` throws `FILE_NOT_FOUND` once the upload is gone.
+
+Uploads stored by earlier versions at `{prefix}/{id}/original` that are still pending are read from there.
 
 ## Quickstart (Mode 2: Standalone)
 
@@ -202,19 +218,23 @@ The `createImageHandle()` function returns a SvelteKit `Handle` that serves imag
 ```
 GET /cdn/image/{id}/{variant}
   │
-  ├── If-None-Match header present?
-  │   └── Yes: HEAD request to R2, compare ETag → 304 Not Modified
-  │
-  ├── GET from R2 at {prefix}/{id}/{variant}
-  │   ├── Found → 200 with immutable cache headers
-  │   └── Not found → 404 SVG placeholder (Cache-Control: no-cache)
+  ├── Conditional GET from R2 at {prefix}/{id}/{variant} (onlyIf: request headers)
+  │   ├── Not found → 404 SVG placeholder (Cache-Control: no-cache)
+  │   ├── Stored type not a web image → 200 download (application/octet-stream, attachment)
+  │   ├── If-None-Match / If-Modified-Since matched → 304 Not Modified (web images only)
+  │   └── Found → 200 with immutable cache headers
   │
   └── Headers set:
       ├── Cache-Control: public, max-age=31536000, immutable
       ├── ETag: (from R2 object)
+      ├── X-Content-Type-Options: nosniff
+      ├── Content-Security-Policy (SVG only): default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox
       ├── X-Image-Width / X-Image-Height (from R2 custom metadata)
-      └── Content-Disposition (for 'original' variant, preserves filename)
+      └── Content-Disposition (inline for an 'original' image, attachment for a download;
+          ASCII filename plus UTF-8 filename*)
 ```
+
+Only objects stored as `image/jpeg`, `image/png`, `image/webp`, `image/avif`, `image/gif` or `image/svg+xml` are served inline. Anything else under the prefix, such as an original kept as HEIC, TIFF or RAW, or one an older version stored as `application/octet-stream`, is sent as a download: `Content-Type: application/octet-stream`, `Content-Disposition: attachment` with the stored filename, and `X-Content-Type-Options: nosniff`. Raw uploads at `{prefix}-raw/{id}` are outside the served tree, so they are never served as an image or inline. With a nested upload prefix the raw key can fall under a shorter handle prefix (`images/avatars-raw/{id}` under a handle serving `images`), where it is reachable only as such a download.
 
 The 404 placeholder uses `Cache-Control: no-cache` so the browser retries once processing completes. Once the image exists, it gets `immutable` caching -- the ID is unique, so the content never changes.
 
@@ -279,14 +299,15 @@ Input file
   ├── Detect MIME type (magic bytes, not file extension)
   │
   ├─── SVG?
-  │    ├── Sanitize (remove scripts, event handlers, data: URLs, external refs)
+  │    ├── Sanitize (remove scripts, event handlers, external refs, DOCTYPE;
+  │    │   repeat until stable, then refuse anything dangerous left or any DTD entity)
   │    ├── Extract dimensions from viewBox/width/height
   │    ├── Generate ThumbHash (rasterize to 100px, resize to 32x32)
   │    └── Store sanitized SVG as-is (no variant encoding)
   │
   ├─── PDF?
   │    ├── Render first page to PNG (150 DPI via Poppler)
-  │    └── Process rendered PNG through the image pipeline below
+  │    └── Resize, watermark and encode the rendered page like a static image
   │
   └─── Image (JPEG, PNG, WebP, AVIF, HEIC, GIF, APNG, TIFF, RAW...)
        │
@@ -306,6 +327,7 @@ Input file
        │   └── Encode to target format
        │
        └── Compressed original? Re-encode at full resolution as AVIF
+           (EXIF/GPS/XMP dropped, ICC kept, unless strip_original_metadata: false)
 ```
 
 ### Default variants
@@ -317,7 +339,7 @@ When no custom variants are specified:
 | `default`   | 2048px        | AVIF   | 50      | inside |
 | `thumbnail` | 640px         | AVIF   | 50      | cover  |
 
-Plus an `original` variant (the uploaded file preserved as-is) and optionally a compressed original (full-resolution AVIF re-encode).
+Plus an `original` variant when `keep_original` is on: a full-resolution AVIF re-encode by default, or the uploaded file as-is with `compress_original: false`. Watermarks apply to the configured variants, not to `original`.
 
 **Fit strategies:**
 
@@ -356,12 +378,12 @@ Plus an `original` variant (the uploaded file preserved as-is) and optionally a 
 | Code                    | Status | When                                                       |
 | ----------------------- | ------ | ---------------------------------------------------------- |
 | `FILE_NOT_FOUND`        | 404    | R2 key doesn't exist                                       |
-| `FILE_TOO_LARGE`        | 400    | Exceeds size limit for its format                          |
+| `FILE_TOO_LARGE`        | 400    | Exceeds size limit for its format (or 100 MB on upload)    |
 | `DIMENSIONS_TOO_LARGE`  | 400    | Exceeds pixel or single-side limit                         |
 | `UNSUPPORTED_FORMAT`    | 400    | Unrecognized or blocked MIME type                          |
 | `TOO_MANY_FRAMES`       | 400    | Animated image exceeds frame limit                         |
 | `CORRUPTED_FILE`        | 400    | Can't decode the image data                                |
-| `SVG_MALICIOUS`         | 400    | SVG contains scripts, event handlers, or dangerous content |
+| `SVG_MALICIOUS`         | 400    | SVG declares DTD entities, has javascript: URLs, or still holds scripts, handlers or external references after sanitizing |
 | `PROCESSING_TIMEOUT`    | 504    | Processing exceeded 60 seconds                             |
 | `CONTAINER_UNAVAILABLE` | 503    | Container failed to start                                  |
 | `INTERNAL_ERROR`        | 500    | Unexpected error                                           |

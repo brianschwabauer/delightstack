@@ -2,7 +2,10 @@ import { DelightError } from '@delightstack/utilities';
 import type {
 	RequestEventLike,
 	CompletionOptions,
+	ConversationMessage,
 	EmbeddingOptions,
+	ToolCall,
+	ToolDefinition,
 } from '../types/index.js';
 import type { AiServer } from './ai.server.js';
 
@@ -30,24 +33,141 @@ export interface AiHandleOptions {
 	getAi: (event: RequestEventLike) => AiServer | undefined;
 
 	/**
-	 * Authorization hook. Return true to allow, false to reject with 403.
+	 * Authorization hook. Return true to allow, false to reject with 401.
 	 * Default: checks event.locals.session is truthy.
 	 */
 	authorize?: (event: RequestEventLike) => boolean | Promise<boolean>;
 
 	/**
-	 * Model validation hook. Called before any completion or stream request.
-	 * Throw or return false to reject the model. Use this to restrict
-	 * which models clients can access (e.g. block expensive models).
+	 * Model validation hook. Called before any completion, stream, or embed
+	 * request. Throw or return false to reject the model (403). Use this to
+	 * restrict which models clients can access (e.g. block expensive models).
 	 * Default: allows all models.
 	 */
 	validateModel?: (model: string, event: RequestEventLike) => boolean | Promise<boolean>;
+
+	/**
+	 * The authenticated user's ID, sent to AI Gateway as `user_id` and recorded
+	 * as the owner of each stream (only the owner may resume or cancel it).
+	 * Never read from the request body.
+	 * Default: `locals.session.uid`, then `locals.session.user_id`.
+	 */
+	getUserId?: (event: RequestEventLike) => string | null | undefined;
+
+	/**
+	 * Accept `tools` and `metadata` from the client. Off by default: tool
+	 * definitions steer what the model may ask your app to run, and metadata
+	 * feeds AI Gateway logging and routing. Default: false
+	 */
+	allow_client_tools?: boolean;
+
+	/**
+	 * Accept a `system` string from the client. When off, a client-sent
+	 * `system` is ignored. When on, it counts toward `max_message_chars` like
+	 * message content. Default: false
+	 */
+	allow_client_system?: boolean;
+
+	/** Most messages accepted in one completion request (400 beyond). Default: 200 */
+	max_messages?: number;
+
+	/** Most characters of message content in one completion request (400 beyond). Default: 200,000 */
+	max_message_chars?: number;
+
+	/** Most inputs in one embed request (400 beyond). Default: 100 */
+	max_embed_inputs?: number;
+
+	/** Most characters across all inputs of one embed request (400 beyond). Default: 200,000 */
+	max_embed_chars?: number;
 }
 
 // ── Validation helpers ──────────────────────────────────────────────────────
 
 /** Maximum allowed max_tokens to prevent accidental budget burns */
 const MAX_TOKENS_LIMIT = 128_000;
+
+const DEFAULT_MAX_MESSAGES = 200;
+const DEFAULT_MAX_MESSAGE_CHARS = 200_000;
+const DEFAULT_MAX_EMBED_INPUTS = 100;
+const DEFAULT_MAX_EMBED_CHARS = 200_000;
+
+/** The gateway's embedding model when the request names none (see ai.gateway.ts) */
+const DEFAULT_EMBEDDING_MODEL = '@cf/baai/bge-base-en-v1.5';
+
+/** Default user ID lookup: `@delightstack/auth` sessions carry it as `uid` */
+function sessionUserId(event: RequestEventLike): string | null {
+	const session = event.locals.session as
+		| { uid?: unknown; user_id?: unknown }
+		| undefined;
+	if (typeof session?.uid === 'string' && session.uid) return session.uid;
+	if (typeof session?.user_id === 'string' && session.user_id) return session.user_id;
+	return null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validateToolCalls(value: unknown): ToolCall[] {
+	if (!Array.isArray(value)) {
+		throw DelightError.badRequest('tool_calls must be an array');
+	}
+	return value.map((call) => {
+		const fn = isRecord(call) ? call.function : undefined;
+		if (
+			!isRecord(call) ||
+			typeof call.id !== 'string' ||
+			!isRecord(fn) ||
+			typeof fn.name !== 'string' ||
+			typeof fn.arguments !== 'string'
+		) {
+			throw DelightError.badRequest(
+				'Each tool call must have an id and a function with a name and string arguments',
+			);
+		}
+		return {
+			id: call.id,
+			type: 'function',
+			function: { name: fn.name, arguments: fn.arguments },
+		};
+	});
+}
+
+function validateTools(value: unknown): ToolDefinition[] {
+	if (!Array.isArray(value)) {
+		throw DelightError.badRequest('tools must be an array');
+	}
+	return value.map((tool) => {
+		const fn = isRecord(tool) ? tool.function : undefined;
+		if (
+			!isRecord(tool) ||
+			tool.type !== 'function' ||
+			!isRecord(fn) ||
+			typeof fn.name !== 'string' ||
+			(fn.description != null && typeof fn.description !== 'string') ||
+			(fn.parameters != null && !isRecord(fn.parameters))
+		) {
+			throw DelightError.badRequest(
+				"Each tool must be { type: 'function', function: { name, description?, parameters? } }",
+			);
+		}
+		return {
+			type: 'function',
+			function: {
+				name: fn.name,
+				description: (fn.description as string | undefined) ?? '',
+				parameters: (fn.parameters as Record<string, unknown> | undefined) ?? {},
+			},
+		};
+	});
+}
+
+function validateMetadata(value: unknown): Record<string, string> {
+	if (!isRecord(value) || Object.values(value).some((v) => typeof v !== 'string')) {
+		throw DelightError.badRequest('metadata must be an object of string values');
+	}
+	return { ...(value as Record<string, string>) };
+}
 
 /** Safely parse JSON from a request, returning a clean error on invalid JSON */
 async function parseJsonBody(request: Request): Promise<unknown> {
@@ -58,7 +178,16 @@ async function parseJsonBody(request: Request): Promise<unknown> {
 	}
 }
 
-function validateCompletionOptions(body: unknown): CompletionOptions {
+/**
+ * Build completion options from the client-settable fields only. Anything
+ * else in the body (`user_id`, `signal`, `system` unless `allow_client_system`
+ * is on, and `tools`/`metadata` unless `allow_client_tools` is on) is dropped,
+ * never forwarded.
+ */
+function validateCompletionOptions(
+	body: unknown,
+	handleOpts: AiHandleOptions,
+): CompletionOptions {
 	if (!body || typeof body !== 'object') {
 		throw DelightError.badRequest('Request body must be a JSON object');
 	}
@@ -67,6 +196,11 @@ function validateCompletionOptions(body: unknown): CompletionOptions {
 
 	if (!Array.isArray(obj.messages) || obj.messages.length === 0) {
 		throw DelightError.badRequest('messages must be a non-empty array');
+	}
+
+	const max_messages = handleOpts.max_messages ?? DEFAULT_MAX_MESSAGES;
+	if (obj.messages.length > max_messages) {
+		throw DelightError.badRequest(`messages must have at most ${max_messages} entries`);
 	}
 
 	if (typeof obj.model !== 'string' || !obj.model.trim()) {
@@ -101,7 +235,33 @@ function validateCompletionOptions(body: unknown): CompletionOptions {
 		}
 	}
 
-	// Validate each message has role + content
+	if (
+		obj.response_format != null &&
+		!(
+			isRecord(obj.response_format) &&
+			(obj.response_format.type === 'text' || obj.response_format.type === 'json_object')
+		)
+	) {
+		throw DelightError.badRequest("response_format.type must be 'text' or 'json_object'");
+	}
+
+	// Validate each message has role + content, copying only known fields
+	const max_chars = handleOpts.max_message_chars ?? DEFAULT_MAX_MESSAGE_CHARS;
+	let total_chars = 0;
+	let system: string | undefined;
+	if (handleOpts.allow_client_system && obj.system != null) {
+		if (typeof obj.system !== 'string') {
+			throw DelightError.badRequest('system must be a string');
+		}
+		system = obj.system;
+		total_chars += system.length;
+		if (total_chars > max_chars) {
+			throw DelightError.badRequest(
+				`messages must have at most ${max_chars} characters of content in total`,
+			);
+		}
+	}
+	const messages: ConversationMessage[] = [];
 	for (const msg of obj.messages) {
 		if (!msg || typeof msg !== 'object') {
 			throw DelightError.badRequest('Each message must be an object');
@@ -123,12 +283,51 @@ function validateCompletionOptions(body: unknown): CompletionOptions {
 		} else if (typeof m.content !== 'string') {
 			throw DelightError.badRequest('Each message must have string content');
 		}
+
+		const message: ConversationMessage = {
+			role: m.role as ConversationMessage['role'],
+			content: (m.content as string | null | undefined) ?? null,
+		};
+		total_chars += message.content?.length ?? 0;
+		if (m.tool_call_id != null) {
+			if (typeof m.tool_call_id !== 'string') {
+				throw DelightError.badRequest('tool_call_id must be a string');
+			}
+			message.tool_call_id = m.tool_call_id;
+		}
+		if (m.tool_calls != null) {
+			message.tool_calls = validateToolCalls(m.tool_calls);
+			for (const call of message.tool_calls) {
+				total_chars += call.function.name.length + call.function.arguments.length;
+			}
+		}
+		if (total_chars > max_chars) {
+			throw DelightError.badRequest(
+				`messages must have at most ${max_chars} characters of content in total`,
+			);
+		}
+		messages.push(message);
 	}
 
-	return obj as unknown as CompletionOptions;
+	const options: CompletionOptions = { messages, model: obj.model as string };
+	if (obj.max_tokens != null) options.max_tokens = obj.max_tokens as number;
+	if (obj.temperature != null) options.temperature = obj.temperature as number;
+	if (obj.top_p != null) options.top_p = obj.top_p as number;
+	if (obj.response_format != null) {
+		options.response_format = obj.response_format as CompletionOptions['response_format'];
+	}
+	if (system !== undefined) options.system = system;
+	if (handleOpts.allow_client_tools) {
+		if (obj.tools != null) options.tools = validateTools(obj.tools);
+		if (obj.metadata != null) options.metadata = validateMetadata(obj.metadata);
+	}
+	return options;
 }
 
-function validateEmbeddingOptions(body: unknown): EmbeddingOptions {
+function validateEmbeddingOptions(
+	body: unknown,
+	handleOpts: AiHandleOptions,
+): EmbeddingOptions {
 	if (!body || typeof body !== 'object') {
 		throw DelightError.badRequest('Request body must be a JSON object');
 	}
@@ -159,7 +358,44 @@ function validateEmbeddingOptions(body: unknown): EmbeddingOptions {
 		}
 	}
 
-	return obj as unknown as EmbeddingOptions;
+	if (obj.model != null && (typeof obj.model !== 'string' || !obj.model.trim())) {
+		throw DelightError.badRequest('model must be a non-empty string');
+	}
+
+	const input = obj.input as string | string[];
+	const inputs = Array.isArray(input) ? input : [input];
+	const max_inputs = handleOpts.max_embed_inputs ?? DEFAULT_MAX_EMBED_INPUTS;
+	if (inputs.length > max_inputs) {
+		throw DelightError.badRequest(`input must have at most ${max_inputs} entries`);
+	}
+	const max_chars = handleOpts.max_embed_chars ?? DEFAULT_MAX_EMBED_CHARS;
+	if (inputs.reduce((sum, item) => sum + item.length, 0) > max_chars) {
+		throw DelightError.badRequest(
+			`input must have at most ${max_chars} characters in total`,
+		);
+	}
+
+	const options: EmbeddingOptions = { input };
+	if (typeof obj.model === 'string') options.model = obj.model;
+	return options;
+}
+
+async function checkModel(
+	model: string,
+	event: RequestEventLike,
+	handleOpts: AiHandleOptions,
+): Promise<void> {
+	if (!handleOpts.validateModel) return;
+	const allowed = await handleOpts.validateModel(model, event);
+	if (!allowed) {
+		throw DelightError.forbidden(`Model '${model}' is not allowed`);
+	}
+}
+
+function userIdFor(event: RequestEventLike, handleOpts: AiHandleOptions): string | null {
+	return (
+		(handleOpts.getUserId ? handleOpts.getUserId(event) : sessionUserId(event)) ?? null
+	);
 }
 
 function validateStreamId(body: unknown): { stream_id: string } {
@@ -238,11 +474,11 @@ export function createAiHandle(options: AiHandleOptions): Handle {
 				case '/complete':
 					return await handleComplete(event, ai, options);
 				case '/embed':
-					return await handleEmbed(event, ai);
+					return await handleEmbed(event, ai, options);
 				case '/stream':
 					return await handleStream(event, ai, options);
 				case '/cancel':
-					return await handleCancel(event, ai);
+					return await handleCancel(event, ai, options);
 				default:
 					return new Response(JSON.stringify({ status: 404, message: 'Not found' }), {
 						status: 404,
@@ -264,22 +500,24 @@ async function handleComplete(
 	handleOpts: AiHandleOptions,
 ): Promise<Response> {
 	const body = await parseJsonBody(event.request);
-	const options = validateCompletionOptions(body);
+	const options = validateCompletionOptions(body, handleOpts);
+	await checkModel(options.model, event, handleOpts);
 
-	if (handleOpts.validateModel) {
-		const allowed = await handleOpts.validateModel(options.model, event);
-		if (!allowed) {
-			throw DelightError.forbidden(`Model '${options.model}' is not allowed`);
-		}
-	}
+	const user_id = userIdFor(event, handleOpts);
+	if (user_id) options.user_id = user_id;
 
 	const result = await ai.complete(options);
 	return Response.json(result);
 }
 
-async function handleEmbed(event: RequestEventLike, ai: AiServer): Promise<Response> {
+async function handleEmbed(
+	event: RequestEventLike,
+	ai: AiServer,
+	handleOpts: AiHandleOptions,
+): Promise<Response> {
 	const body = await parseJsonBody(event.request);
-	const options = validateEmbeddingOptions(body);
+	const options = validateEmbeddingOptions(body, handleOpts);
+	await checkModel(options.model ?? DEFAULT_EMBEDDING_MODEL, event, handleOpts);
 	const result = await ai.embed(options);
 	return Response.json(result);
 }
@@ -290,22 +528,24 @@ async function handleStream(
 	handleOpts: AiHandleOptions,
 ): Promise<Response> {
 	const body = await parseJsonBody(event.request);
-	const options = validateCompletionOptions(body);
+	const options = validateCompletionOptions(body, handleOpts);
+	await checkModel(options.model, event, handleOpts);
 
-	if (handleOpts.validateModel) {
-		const allowed = await handleOpts.validateModel(options.model, event);
-		if (!allowed) {
-			throw DelightError.forbidden(`Model '${options.model}' is not allowed`);
-		}
-	}
+	const user_id = userIdFor(event, handleOpts);
+	if (user_id) options.user_id = user_id;
 
 	const result = await ai.streamToClient(options);
 	return Response.json(result);
 }
 
-async function handleCancel(event: RequestEventLike, ai: AiServer): Promise<Response> {
+async function handleCancel(
+	event: RequestEventLike,
+	ai: AiServer,
+	handleOpts: AiHandleOptions,
+): Promise<Response> {
 	const body = await parseJsonBody(event.request);
 	const { stream_id } = validateStreamId(body);
-	ai.cancelStream(stream_id);
+	// null (not undefined) so an anonymous caller is checked, not trusted
+	ai.cancelStream(stream_id, userIdFor(event, handleOpts));
 	return Response.json({ ok: true });
 }

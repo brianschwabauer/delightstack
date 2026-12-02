@@ -22,6 +22,8 @@ interface ContainerProcessOptions {
 	 * inside the container when absent.
 	 */
 	keep_original?: boolean;
+	/** Drop EXIF/GPS/XMP from the re-encoded original. Defaults to true inside the container. */
+	strip_original_metadata?: boolean;
 	avatar?: boolean;
 	/**
 	 * R2 bucket for fetching watermark images. Only used for standalone
@@ -210,6 +212,7 @@ export class ImageProcessorContainer extends Container {
 			variants: options?.variants,
 			compress_original: options?.compress_original,
 			keep_original: options?.keep_original,
+			strip_original_metadata: options?.strip_original_metadata,
 			avatar: options?.avatar,
 		};
 

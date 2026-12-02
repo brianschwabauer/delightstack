@@ -17,9 +17,24 @@ function createMockR2Object(overrides: any = {}) {
 	};
 }
 
+/** R2 `get` with `onlyIf`: a matching If-None-Match returns the object without a body */
 function createMockBucket(objects: Record<string, any> = {}) {
 	return {
-		get: vi.fn(async (key: string) => objects[key] ?? null),
+		get: vi.fn(
+			async (
+				key: string,
+				options?: { onlyIf?: { get(name: string): string | null } },
+			) => {
+				const object = objects[key];
+				if (!object) return null;
+				const if_none_match = options?.onlyIf?.get('If-None-Match');
+				if (if_none_match && if_none_match === object.httpEtag) {
+					const { body: _body, ...without_body } = object;
+					return without_body;
+				}
+				return object;
+			},
+		),
 		head: vi.fn(async (key: string) =>
 			objects[key] ? { httpEtag: objects[key].httpEtag } : null,
 		),
@@ -188,7 +203,7 @@ describe('createImageHandle', () => {
 
 			await handle({ event, resolve });
 
-			expect(bucket.get).toHaveBeenCalledWith('images/abc/default');
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/default', expect.anything());
 		});
 
 		it('uses custom default variant', async () => {
@@ -200,7 +215,7 @@ describe('createImageHandle', () => {
 
 			await handle({ event, resolve });
 
-			expect(bucket.get).toHaveBeenCalledWith('images/abc/large');
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/large', expect.anything());
 		});
 	});
 
@@ -221,7 +236,23 @@ describe('createImageHandle', () => {
 			const res = await handle({ event, resolve });
 
 			expect(res.headers.get('Content-Disposition')).toBe(
-				'inline; filename="vacation-photo.jpg"',
+				`inline; filename="vacation-photo.jpg"; filename*=UTF-8''vacation-photo.jpg`,
+			);
+		});
+
+		it('gives non-ASCII names an ASCII fallback plus an RFC 5987 filename*', async () => {
+			const r2Obj = createMockR2Object({
+				customMetadata: { 'original-filename': 'Fötó "beach"\\.jpg' },
+			});
+			bucket = createMockBucket({ 'images/abc/original': r2Obj });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/original');
+			patchRequestHeaders(event, {});
+
+			const res = await handle({ event, resolve });
+
+			expect(res.headers.get('Content-Disposition')).toBe(
+				`inline; filename="F_t_ _beach__.jpg"; filename*=UTF-8''F%C3%B6t%C3%B3%20%22beach%22%5C.jpg`,
 			);
 		});
 
@@ -251,9 +282,30 @@ describe('createImageHandle', () => {
 			const res = await handle({ event, resolve });
 
 			expect(res.status).toBe(304);
-			expect(bucket.head).toHaveBeenCalledWith('images/abc/default');
-			// Should use head() not get() for conditional requests
-			expect(bucket.get).not.toHaveBeenCalled();
+			expect(res.headers.get('ETag')).toBe('"abc123"');
+			// One conditional R2 read, not a HEAD followed by a GET
+			expect(bucket.get).toHaveBeenCalledTimes(1);
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/default', {
+				onlyIf: event.request.headers,
+			});
+			expect(bucket.head).not.toHaveBeenCalled();
+		});
+
+		it('returns 412 when an If-Match precondition fails', async () => {
+			const r2Obj = createMockR2Object();
+			bucket = createMockBucket({ 'images/abc/default': r2Obj });
+			// R2 answers a failed precondition with the object minus its body
+			bucket.get.mockImplementationOnce(async () => {
+				const { body: _body, ...without_body } = r2Obj;
+				return without_body;
+			});
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, { 'if-match': '"other"' });
+
+			const res = await handle({ event, resolve });
+
+			expect(res.status).toBe(412);
 		});
 
 		it('serves full response when If-None-Match does not match', async () => {
@@ -328,7 +380,23 @@ describe('createImageHandle', () => {
 
 			await handle({ event, resolve });
 
-			expect(bucket.get).toHaveBeenCalledWith('images/abc/thumb');
+			expect(bucket.get).toHaveBeenCalledWith('images/abc/thumb', expect.anything());
+		});
+
+		it('never reads the raw-upload prefix', async () => {
+			bucket = createMockBucket({ 'images-raw/abc': createMockR2Object() });
+			const handle = createHandle();
+			for (const pathname of ['/cdn/image/abc', '/cdn/image/abc/original']) {
+				const event = createMockEvent(pathname);
+				patchRequestHeaders(event, {});
+
+				const res = await handle({ event, resolve });
+
+				expect(res.status).toBe(404);
+			}
+			for (const [key] of bucket.get.mock.calls) {
+				expect(key).toMatch(/^images\/abc\//);
+			}
 		});
 
 		it('uses custom prefix', async () => {
@@ -339,7 +407,139 @@ describe('createImageHandle', () => {
 
 			await handle({ event, resolve });
 
-			expect(bucket.get).toHaveBeenCalledWith('media/photos/abc/thumb');
+			expect(bucket.get).toHaveBeenCalledWith(
+				'media/photos/abc/thumb',
+				expect.anything(),
+			);
+		});
+	});
+
+	describe('content-type allow-list', () => {
+		for (const content_type of [
+			'text/html',
+			'application/octet-stream',
+			'application/xhtml+xml',
+			'application/pdf',
+			'image/heic',
+			'image/tiff',
+			'',
+		]) {
+			it(`serves a stored '${content_type || '(none)'}' object as an octet-stream download`, async () => {
+				const r2Obj = createMockR2Object({
+					httpMetadata: { contentType: content_type },
+					customMetadata: { 'original-filename': 'IMG_0001.heic' },
+				});
+				bucket = createMockBucket({ 'images/abc/original': r2Obj });
+				const handle = createHandle();
+				const event = createMockEvent('/cdn/image/abc/original');
+				patchRequestHeaders(event, {});
+
+				const res = await handle({ event, resolve });
+
+				expect(res.status).toBe(200);
+				expect(res.headers.get('Content-Type')).toBe('application/octet-stream');
+				expect(res.headers.get('Content-Disposition')).toBe(
+					`attachment; filename="IMG_0001.heic"; filename*=UTF-8''IMG_0001.heic`,
+				);
+				expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+				expect(res.headers.get('Content-Security-Policy')).toBeNull();
+			});
+		}
+
+		it('sends a download without a stored filename as a bare attachment', async () => {
+			const r2Obj = createMockR2Object({ httpMetadata: { contentType: 'image/tiff' } });
+			bucket = createMockBucket({ 'images/abc/large': r2Obj });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/large');
+			patchRequestHeaders(event, {});
+
+			const res = await handle({ event, resolve });
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get('Content-Type')).toBe('application/octet-stream');
+			expect(res.headers.get('Content-Disposition')).toBe('attachment');
+		});
+
+		it('does not answer a conditional request for a download with 304', async () => {
+			const r2Obj = createMockR2Object({
+				httpEtag: '"html"',
+				httpMetadata: { contentType: 'text/html' },
+			});
+			bucket = createMockBucket({ 'images/abc/original': r2Obj });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/original');
+			patchRequestHeaders(event, { 'if-none-match': '"html"' });
+
+			const res = await handle({ event, resolve });
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get('Content-Type')).toBe('application/octet-stream');
+			expect(res.headers.get('Content-Disposition')).toBe('attachment');
+		});
+
+		it('serves every image type the pipeline produces', async () => {
+			for (const content_type of [
+				'image/jpeg',
+				'image/png',
+				'image/webp',
+				'image/avif',
+				'image/gif',
+				'image/svg+xml',
+			]) {
+				const r2Obj = createMockR2Object({ httpMetadata: { contentType: content_type } });
+				bucket = createMockBucket({ 'images/abc/default': r2Obj });
+				const handle = createHandle();
+				const event = createMockEvent('/cdn/image/abc/default');
+				patchRequestHeaders(event, {});
+
+				const res = await handle({ event, resolve });
+
+				expect(res.status, content_type).toBe(200);
+				expect(res.headers.get('Content-Type')).toBe(content_type);
+			}
+		});
+	});
+
+	describe('SVG responses', () => {
+		const SVG_CSP =
+			"default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+
+		it('sends a sandboxing Content-Security-Policy with every SVG', async () => {
+			const r2Obj = createMockR2Object({
+				httpMetadata: { contentType: 'image/svg+xml; charset=utf-8' },
+			});
+			bucket = createMockBucket({ 'images/abc/original': r2Obj });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/original');
+			patchRequestHeaders(event, {});
+
+			const res = await handle({ event, resolve });
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get('Content-Type')).toBe('image/svg+xml');
+			expect(res.headers.get('Content-Security-Policy')).toBe(SVG_CSP);
+		});
+
+		it('sends the same policy with the SVG 404 placeholder', async () => {
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/missing/default');
+			patchRequestHeaders(event, {});
+
+			const res = await handle({ event, resolve });
+
+			expect(res.status).toBe(404);
+			expect(res.headers.get('Content-Security-Policy')).toBe(SVG_CSP);
+		});
+
+		it('does not send the SVG policy with raster images', async () => {
+			bucket = createMockBucket({ 'images/abc/default': createMockR2Object() });
+			const handle = createHandle();
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, {});
+
+			const res = await handle({ event, resolve });
+
+			expect(res.headers.get('Content-Security-Policy')).toBeNull();
 		});
 	});
 });

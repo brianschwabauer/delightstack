@@ -191,7 +191,11 @@ export async function generateVariants(
 	input: Buffer,
 	metadata: MetadataResult,
 	configs: VariantConfig[],
-	options: { compress_original: boolean; keep_original: boolean },
+	options: {
+		compress_original: boolean;
+		keep_original: boolean;
+		strip_original_metadata?: boolean;
+	},
 ): Promise<GeneratedVariant[]> {
 	const resized = await resizeVariants(input, metadata, configs);
 	const results: GeneratedVariant[] = [];
@@ -202,26 +206,37 @@ export async function generateVariants(
 
 	// Compressed original
 	if (options.compress_original && options.keep_original) {
-		const compressed = await generateCompressedOriginal(input, metadata.is_animated);
+		const compressed = await generateCompressedOriginal(
+			input,
+			metadata.is_animated,
+			options.strip_original_metadata ?? true,
+		);
 		results.push(compressed);
 	}
 
 	return results;
 }
 
+/**
+ * Re-encode the original at full resolution. `rotate()` bakes in the EXIF
+ * orientation; with `strip_metadata` only the ICC profile is carried over
+ * (EXIF, GPS and XMP are dropped), otherwise all metadata is kept.
+ */
 export async function generateCompressedOriginal(
 	input: Buffer,
 	is_animated: boolean,
+	strip_metadata = true,
 ): Promise<GeneratedVariant> {
 	const format = is_animated ? 'webp' : 'avif';
 	const sharpOpts = is_animated ? { animated: true } : {};
 
 	let pipeline = sharp(input, sharpOpts).rotate();
+	pipeline = strip_metadata ? pipeline.keepIccProfile() : pipeline.keepMetadata();
 
 	if (format === 'avif') {
-		pipeline = pipeline.keepMetadata().avif({ quality: 50, effort: 4 });
+		pipeline = pipeline.avif({ quality: 50, effort: 4 });
 	} else {
-		pipeline = pipeline.keepMetadata().webp({ quality: 75 });
+		pipeline = pipeline.webp({ quality: 75 });
 	}
 
 	const result = await pipeline.toBuffer({ resolveWithObject: true });

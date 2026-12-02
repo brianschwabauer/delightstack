@@ -9,6 +9,29 @@ import type {
 import { RESERVED_IMAGE_FIELDS } from './types.js';
 import type { ImageProcessorContainer } from './container.js';
 import type { DatabaseServer } from '@delightstack/database';
+import { DelightError } from '@delightstack/utilities';
+import { createError } from './errors.js';
+
+/**
+ * The largest input any format may be (the camera RAW limit in
+ * container/src/validation.ts). Checked against the object's size before any
+ * bytes are read, so an oversized upload never lands in Durable Object memory.
+ */
+const MAX_INPUT_BYTES = 100 * 1024 * 1024;
+
+/**
+ * Failures caused by the input itself. Retrying cannot fix them, so once the
+ * record is marked failed the stored upload is deleted. Transient failures
+ * (timeouts, an unavailable container) keep the upload so `retry()` can run.
+ */
+const INPUT_ERROR_CODES = new Set([
+	'FILE_TOO_LARGE',
+	'DIMENSIONS_TOO_LARGE',
+	'UNSUPPORTED_FORMAT',
+	'TOO_MANY_FRAMES',
+	'CORRUPTED_FILE',
+	'SVG_MALICIOUS',
+]);
 
 /** Map ImageMetadata to database record fields */
 function metadataToRecord(metadata: ImageMetadata): Record<string, unknown> {
@@ -55,6 +78,29 @@ function r2Key(base_path: string, id: string, name: string): string {
 }
 
 /**
+ * Where the unprocessed upload waits for the alarm: a sibling prefix
+ * (`images` → `images-raw/{id}`), outside the `{prefix}/{id}/{variant}` tree
+ * the CDN handle serves, so an upload is never served as an image before the
+ * pipeline has validated and re-encoded it. A nested prefix (`images/avatars`)
+ * puts this key under a handle serving a shorter one (`images`); stored as
+ * `application/octet-stream`, it is then only ever sent as an attachment.
+ */
+function rawKey(base_path: string, id: string): string {
+	const prefix = base_path === '/' ? '' : base_path.slice(1);
+	return `${prefix || 'images'}-raw/${id}`;
+}
+
+/** Byte size of upload data when it is known without reading a stream */
+function knownSize(
+	data: File | Blob | ArrayBuffer | Uint8Array | ReadableStream,
+): number | null {
+	if (data instanceof Blob) return data.size;
+	if (data instanceof ArrayBuffer) return data.byteLength;
+	if (ArrayBuffer.isView(data)) return data.byteLength;
+	return null;
+}
+
+/**
  * Schedule an alarm for processing. Sets the alarm to now if there isn't one
  * already scheduled for the future — i.e. if no alarm exists, or the existing
  * alarm is already in the past (meaning it should fire or refire immediately).
@@ -97,6 +143,7 @@ async function prefetchWatermarkImages(
 interface ProcessingData {
 	keep_original?: boolean;
 	compress_original?: boolean;
+	strip_original_metadata?: boolean;
 	variants?: VariantConfig[];
 	avatar?: boolean;
 	retry_count?: number;
@@ -142,6 +189,7 @@ export function imageProcessing(
 	const prefix = options.prefix ?? 'images';
 	const defaultKeepOriginal = options.keep_original ?? true;
 	const defaultCompressOriginal = options.compress_original ?? true;
+	const defaultStripOriginalMetadata = options.strip_original_metadata ?? true;
 	const defaultVariants = options.variants;
 	const storage = options.storage;
 	const MAX_RETRIES = 5;
@@ -159,23 +207,42 @@ export function imageProcessing(
 			if (uploadOptions?.data) {
 				for (const key of Object.keys(uploadOptions.data)) {
 					if (RESERVED_IMAGE_FIELDS.has(key as never)) {
-						throw new Error(
-							`Cannot use reserved field name '${key}' in uploadOptions.data. ` +
-								`Reserved fields are managed by the image processor.`,
+						throw DelightError.badRequest(
+							`'${key}' is managed by the image processor and cannot be set in upload data`,
+							{
+								code: 'RESERVED_FIELD',
+								detail: JSON.stringify({ field: key }),
+							},
 						);
 					}
 				}
+			}
+
+			const size = knownSize(data);
+			if (size !== null && size > MAX_INPUT_BYTES) {
+				throw createError('FILE_TOO_LARGE', {
+					max_bytes: MAX_INPUT_BYTES,
+					actual_bytes: size,
+				});
 			}
 
 			// Extract file_name from File object if available
 			const file_name =
 				uploadOptions?.file_name ?? (data instanceof File ? data.name : null);
 
-			// Store processing options for processAlarm
-			const processing = {
-				keep_original: uploadOptions?.keep_original ?? defaultKeepOriginal,
-				compress_original: uploadOptions?.compress_original ?? defaultCompressOriginal,
-				variants: uploadOptions?.variants ?? defaultVariants,
+			// Store processing options for processAlarm. Avatar uploads leave
+			// unset options unset so the container's avatar preset applies —
+			// the factory defaults would otherwise always win over it.
+			const avatar = uploadOptions?.avatar === true;
+			const processing: ProcessingData = {
+				keep_original:
+					uploadOptions?.keep_original ?? (avatar ? undefined : defaultKeepOriginal),
+				compress_original:
+					uploadOptions?.compress_original ??
+					(avatar ? undefined : defaultCompressOriginal),
+				strip_original_metadata:
+					uploadOptions?.strip_original_metadata ?? defaultStripOriginalMetadata,
+				variants: uploadOptions?.variants ?? (avatar ? undefined : defaultVariants),
 				avatar: uploadOptions?.avatar,
 			};
 
@@ -209,23 +276,30 @@ export function imageProcessing(
 				...uploadOptions?.data,
 			} as any) as any;
 
-			// Write original to R2
+			// Write the raw upload outside the served tree. The client-supplied
+			// type is not trusted for anything: the pipeline detects the format
+			// from the bytes.
 			const bucket = options.bucket();
-			const originalKey = r2Key(basePath, created.id, 'original');
-			const httpMetadata: R2HTTPMetadata = {
-				contentType:
-					data instanceof File
-						? data.type
-						: data instanceof Blob
-							? data.type
-							: 'application/octet-stream', // ArrayBuffer, Uint8Array, ReadableStream
-			};
+			const raw_key = rawKey(basePath, created.id);
 			const customMetadata: Record<string, string> = {};
 			if (file_name) {
 				customMetadata['original-filename'] = file_name;
 			}
 
-			await bucket.put(originalKey, data, { httpMetadata, customMetadata });
+			const stored = await bucket.put(raw_key, data, {
+				httpMetadata: { contentType: 'application/octet-stream' },
+				customMetadata,
+			});
+
+			// A stream's size is only known once R2 has it
+			if (stored && stored.size > MAX_INPUT_BYTES) {
+				await bucket.delete(raw_key);
+				db.delete('image', created.id);
+				throw createError('FILE_TOO_LARGE', {
+					max_bytes: MAX_INPUT_BYTES,
+					actual_bytes: stored.size,
+				});
+			}
 
 			// Schedule alarm
 			await scheduleAlarm(storage);
@@ -276,6 +350,11 @@ export function imageProcessing(
 
 			for (const image of pending) {
 				const proc = parseProcessing(image._processing);
+				const raw_key = rawKey(image.base_path, image.id);
+				const original_key = r2Key(image.base_path, image.id, 'original');
+				// Uploads made before raw uploads moved out of the served tree
+				// still wait at the 'original' key; read those from there.
+				let source_key = raw_key;
 
 				try {
 					// Mark as processing atomically
@@ -283,34 +362,57 @@ export function imageProcessing(
 						processing_status: 'processing',
 					} as any);
 
-					// Read original from R2
-					const originalKey = r2Key(image.base_path, image.id, 'original');
-					const object = await bucket.get(originalKey);
-					if (!object) {
+					let head = await bucket.head(raw_key);
+					if (!head) {
+						source_key = original_key;
+						head = await bucket.head(original_key);
+					}
+					if (!head) {
 						// Image was deleted during processing
 						db.delete('image', image.id);
 						continue;
 					}
 
+					if (head.size > MAX_INPUT_BYTES) {
+						throw createError('FILE_TOO_LARGE', {
+							max_bytes: MAX_INPUT_BYTES,
+							actual_bytes: head.size,
+						});
+					}
+
+					const object = await bucket.get(source_key);
+					if (!object) {
+						db.delete('image', image.id);
+						continue;
+					}
+					const input = await object.arrayBuffer();
+
+					// Options left unset on avatar uploads stay unset so the
+					// container applies its avatar preset (no original kept).
+					const variants_config =
+						proc.variants ?? (proc.avatar ? undefined : defaultVariants);
+					const keep_original =
+						proc.keep_original ?? (proc.avatar ? undefined : defaultKeepOriginal);
+					const compress_original =
+						proc.compress_original ?? (proc.avatar ? undefined : defaultCompressOriginal);
+					const keeps_original = keep_original ?? false;
+
 					// Call Container DO via RPC. We pre-fetch watermark images here
 					// (where we have R2 access) because R2Bucket itself cannot be
 					// serialized across DO RPC boundaries.
-					const variants_config = proc.variants ?? defaultVariants;
 					const watermark_images = await prefetchWatermarkImages(bucket, variants_config);
 					const stub = container.getByName(
 						'image-processor',
 					) as unknown as ImageProcessorContainer;
-					const result = await stub.process(await object.arrayBuffer(), {
+					const result = await stub.process(input, {
 						variants: variants_config,
-						compress_original: proc.compress_original ?? defaultCompressOriginal,
+						compress_original,
 						// Without this the container falls back to its own default
-						// (true) and fabricates a compressed 'original' variant —
-						// the one encode path that preserves metadata (EXIF/GPS,
-						// via keepMetadata) — which the keep_original:false
-						// cleanup below then *keeps*, because an output variant
-						// claimed the 'original' name (the SVG guard). The
-						// caller's choice must reach the pipeline that acts on it.
-						keep_original: proc.keep_original ?? defaultKeepOriginal,
+						// (true) and fabricates a compressed 'original' variant the
+						// caller asked to discard.
+						keep_original,
+						strip_original_metadata:
+							proc.strip_original_metadata ?? defaultStripOriginalMetadata,
 						avatar: proc.avatar,
 						watermark_images,
 					} as unknown as Parameters<ImageProcessorContainer['process']>[1]);
@@ -346,25 +448,43 @@ export function imageProcessing(
 							};
 						}),
 					);
+					const written_keys = outputVariants.map((v) => v.key);
 
-					// If keep_original is false, delete the raw upload — unless the
-					// pipeline just wrote an output variant under that same name:
-					// an SVG's sanitized output IS its 'original' variant (the SVG
-					// pipeline emits no resized variants), so deleting the key here
-					// would delete the object the record's variant list points at.
-					if (
-						proc.keep_original === false &&
-						!outputVariants.some((variant) => variant.name === 'original')
-					) {
-						await bucket.delete(r2Key(image.base_path, image.id, 'original'));
+					// The pipeline emits no 'original' when the original is kept
+					// uncompressed: store the upload itself there, typed by the
+					// format the pipeline detected from its bytes rather than the
+					// type the client claimed. An SVG's sanitized output IS its
+					// 'original' variant, so it never takes this path.
+					const has_original_variant = outputVariants.some(
+						(variant) => variant.name === 'original',
+					);
+					// Cleared only once the record is updated: a retry after a
+					// failed update must still find its source.
+					const delete_legacy_original = !keeps_original && !has_original_variant;
+					if (keeps_original && !has_original_variant) {
+						const customMetadata: Record<string, string> = {
+							width: String(result.metadata.width),
+							height: String(result.metadata.height),
+						};
+						if (image.file_name) {
+							customMetadata['original-filename'] = image.file_name;
+						}
+						await bucket.put(original_key, input, {
+							httpMetadata: {
+								contentType: result.metadata.mime_type,
+								cacheControl: 'public, max-age=31536000, immutable',
+							},
+							customMetadata,
+						});
+						written_keys.push(original_key);
 					}
 
 					// Check if image was deleted during processing
 					const stillExists = tryGet(db, 'image', image.id);
 					if (!stillExists) {
-						// Clean up R2 objects that were just written
-						const keys = outputVariants.map((v) => v.key);
-						await Promise.all(keys.map((k) => bucket.delete(k)));
+						// Clean up R2 objects that were just written, and the source
+						await Promise.all(written_keys.map((k) => bucket.delete(k)));
+						await bucket.delete(source_key);
 						continue;
 					}
 
@@ -378,6 +498,17 @@ export function imageProcessing(
 						variants: outputVariants,
 						_processing: null,
 					} as any);
+
+					// The source has been consumed: the raw upload goes, and a
+					// legacy upload at the 'original' key either was overwritten
+					// above or goes here. A failed delete leaves an orphaned
+					// object rather than failing an image that is processed.
+					if (source_key === raw_key) {
+						await bucket.delete(raw_key).catch(() => {});
+					}
+					if (delete_legacy_original) {
+						await bucket.delete(original_key).catch(() => {});
+					}
 				} catch (error: unknown) {
 					// Narrow caller errors to the image error-code enum — stray error
 					// codes (e.g. DelightError.unauthorized → 'unauthorized') would
@@ -398,11 +529,16 @@ export function imageProcessing(
 					const code =
 						raw_code && IMAGE_ERROR_CODES.has(raw_code) ? raw_code : 'INTERNAL_ERROR';
 					const retries = (proc.retry_count ?? 0) + 1;
+					// The size check never read the object, so retrying it is pointless
+					const failed = retries >= MAX_RETRIES || code === 'FILE_TOO_LARGE';
 					db.update('image', image.id, {
-						processing_status: retries >= MAX_RETRIES ? 'failed' : 'pending',
+						processing_status: failed ? 'failed' : 'pending',
 						error_code: code,
 						_processing: JSON.stringify({ ...proc, retry_count: retries }),
 					} as any);
+					if (failed && INPUT_ERROR_CODES.has(code)) {
+						await bucket.delete(source_key).catch(() => {});
+					}
 				}
 			}
 
@@ -431,6 +567,7 @@ export function imageProcessing(
 			) as { name: string }[];
 			const keys = variants.map((v) => r2Key(image.base_path, image.id, v.name));
 			keys.push(r2Key(image.base_path, image.id, 'original'));
+			keys.push(rawKey(image.base_path, image.id));
 
 			await Promise.all(keys.map((k) => bucket.delete(k)));
 
@@ -439,12 +576,32 @@ export function imageProcessing(
 		},
 
 		/**
-		 * Retry a failed image — reset to pending and schedule alarm.
+		 * Retry a failed image — reset to pending with a fresh retry budget
+		 * and schedule the alarm. Throws FILE_NOT_FOUND when the upload is no
+		 * longer stored (it is deleted once processing succeeds, and when it
+		 * fails because of the file itself).
 		 */
 		async retry(image_id: string): Promise<void> {
+			const image = tryGet(db, 'image', image_id) as
+				| (ImageRecord & { _processing?: string | null })
+				| null;
+			if (!image) throw createError('FILE_NOT_FOUND', { image_id });
+
+			const bucket = options.bucket();
+			let source = await bucket.head(rawKey(image.base_path, image.id));
+			// A processed record's 'original' key holds pipeline output, not
+			// an upload; only unprocessed records may still have a legacy
+			// upload waiting there.
+			if (!source && image.processing_status !== 'processed') {
+				source = await bucket.head(r2Key(image.base_path, image.id, 'original'));
+			}
+			if (!source) throw createError('FILE_NOT_FOUND', { image_id });
+
+			const proc = parseProcessing(image._processing);
 			db.update('image', image_id, {
 				processing_status: 'pending',
 				error_code: null,
+				_processing: JSON.stringify({ ...proc, retry_count: 0 }),
 			} as any);
 			await scheduleAlarm(storage);
 		},

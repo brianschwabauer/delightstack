@@ -18,7 +18,7 @@ Container**.
 - **Color extraction** — background and accent color in OKLCH for native CSS.
 - **Face-aware crops** — MediaPipe BlazeFace for smart square avatars.
 - **Special formats** — SVG sanitization, PDF first-page render, animated GIF/WebP/APNG.
-- **CDN serving** — a SvelteKit hook with ETag/304 and immutable caching.
+- **CDN serving** — a SvelteKit hook with ETag/304, immutable caching, and image types only.
 
 ## How it works
 
@@ -52,7 +52,7 @@ container `Dockerfile` (shipped in the package) — see [Architecture](/getting-
 import { createImageHandle } from '@delightstack/images';
 
 export const imageHandle = createImageHandle({
-	getBucket: (event) => event.platform.env.R2,
+	bucket: (event) => event.platform.env.R2,
 });
 ```
 

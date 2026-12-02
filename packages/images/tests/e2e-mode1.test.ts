@@ -16,6 +16,13 @@ function createMockBucket() {
 		{ data: any; httpMetadata?: any; customMetadata?: any }
 	>();
 
+	const sizeOf = (data: any): number =>
+		data instanceof Blob
+			? data.size
+			: data instanceof ArrayBuffer || ArrayBuffer.isView(data)
+				? data.byteLength
+				: String(data).length;
+
 	return {
 		_store: store,
 		async put(key: string, data: any, options?: any) {
@@ -24,10 +31,19 @@ function createMockBucket() {
 				httpMetadata: options?.httpMetadata,
 				customMetadata: options?.customMetadata,
 			});
+			return { key, size: sizeOf(data) };
 		},
-		async get(key: string) {
+		async get(key: string, options?: { onlyIf?: { get(name: string): string | null } }) {
 			const obj = store.get(key);
 			if (!obj) return null;
+			const if_none_match = options?.onlyIf?.get('If-None-Match');
+			if (if_none_match && if_none_match === `"${key}-etag"`) {
+				return {
+					httpEtag: `"${key}-etag"`,
+					httpMetadata: obj.httpMetadata ?? {},
+					customMetadata: obj.customMetadata ?? {},
+				};
+			}
 			const body =
 				obj.data instanceof ArrayBuffer
 					? new ReadableStream({
@@ -52,6 +68,7 @@ function createMockBucket() {
 			const obj = store.get(key);
 			if (!obj) return null;
 			return {
+				size: sizeOf(obj.data),
 				httpEtag: `"${key}-etag"`,
 				httpMetadata: obj.httpMetadata ?? {},
 				customMetadata: obj.customMetadata ?? {},
@@ -226,11 +243,11 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		expect(record.alt_text).toBe('Beach sunset');
 		expect(record.id).toBeTruthy();
 
-		// Verify original was written to R2
-		const originalKey = `images/${record.id}/original`;
-		const r2Original = bucket._store.get(originalKey);
-		expect(r2Original).toBeTruthy();
-		expect(r2Original.httpMetadata.contentType).toBe('image/jpeg');
+		// The raw upload waits outside the served tree, untyped
+		const rawUpload = bucket._store.get(`images-raw/${record.id}`);
+		expect(rawUpload).toBeTruthy();
+		expect(rawUpload.httpMetadata.contentType).toBe('application/octet-stream');
+		expect(bucket._store.has(`images/${record.id}/original`)).toBe(false);
 
 		// Verify alarm was scheduled
 		expect(db.ctx.storage.setAlarm).toHaveBeenCalled();
@@ -263,6 +280,13 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		// Verify variants were written to R2
 		expect(bucket._store.has(`images/${record.id}/default`)).toBe(true);
 		expect(bucket._store.has(`images/${record.id}/thumbnail`)).toBe(true);
+
+		// keep_original without a compressed original keeps the upload itself,
+		// typed by the format the pipeline detected; the raw copy is gone
+		const kept = bucket._store.get(`images/${record.id}/original`);
+		expect(kept.httpMetadata.contentType).toBe('image/jpeg');
+		expect(kept.customMetadata['original-filename']).toBe('photo.jpg');
+		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(false);
 
 		// ── Step 3: CDN Serve ───────────────────────────────────────────────
 		const handle = createImageHandle({
@@ -308,8 +332,7 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		const record = await images.upload(file);
 
 		// Remove from R2 before processing
-		const originalKey = `images/${record.id}/original`;
-		bucket._store.delete(originalKey);
+		bucket._store.delete(`images-raw/${record.id}`);
 
 		// processAlarm should delete the record
 		await images.processAlarm();
@@ -355,19 +378,69 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		expect(updated.error_code).toBe('CORRUPTED_FILE');
 	});
 
-	it('retry resets a failed image to pending', async () => {
-		// Directly create a failed record
+	it('retry resets a failed image to pending with a fresh retry budget', async () => {
+		// Directly create a failed record whose upload is still stored
 		db._records.set('fail1', {
 			id: 'fail1',
+			base_path: '/images',
 			processing_status: 'failed',
 			error_code: 'INTERNAL_ERROR',
+			_processing: JSON.stringify({ keep_original: true, retry_count: 5 }),
 		});
+		bucket._store.set('images-raw/fail1', { data: new ArrayBuffer(8) });
 
 		await images.retry('fail1');
 
 		const updated = db._records.get('fail1');
 		expect(updated.processing_status).toBe('pending');
 		expect(updated.error_code).toBeNull();
+		expect(JSON.parse(updated._processing).retry_count).toBe(0);
+		expect(JSON.parse(updated._processing).keep_original).toBe(true);
+	});
+
+	it('a retried image gets the full number of attempts again', async () => {
+		let calls = 0;
+		const flakyContainer = {
+			getByName: vi.fn(() => ({
+				process: vi.fn(async () => {
+					calls++;
+					throw Object.assign(new Error('down'), { code: 'CONTAINER_UNAVAILABLE' });
+				}),
+			})),
+		};
+		images = imageProcessing(db, {
+			container: () => flakyContainer,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		const record = await images.upload(new File(['x'], 'a.jpg', { type: 'image/jpeg' }));
+		for (let i = 0; i < 5; i++) await images.processAlarm();
+		expect(db._records.get(record.id).processing_status).toBe('failed');
+		// A transient failure keeps the upload so it can be retried
+		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(true);
+
+		await images.retry(record.id);
+		await images.processAlarm();
+
+		const updated = db._records.get(record.id);
+		expect(updated.processing_status).toBe('pending');
+		expect(JSON.parse(updated._processing).retry_count).toBe(1);
+		expect(calls).toBe(6);
+	});
+
+	it('retry refuses when the upload is no longer stored', async () => {
+		db._records.set('gone1', {
+			id: 'gone1',
+			base_path: '/images',
+			processing_status: 'failed',
+			error_code: 'UNSUPPORTED_FORMAT',
+		});
+
+		await expect(images.retry('gone1')).rejects.toMatchObject({
+			status: 404,
+			code: 'FILE_NOT_FOUND',
+		});
+		expect(db._records.get('gone1').processing_status).toBe('failed');
 	});
 
 	it('delete removes record and all R2 objects', async () => {
@@ -385,6 +458,7 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		bucket._store.set(`images/${id}/original`, { data: 'orig' });
 		bucket._store.set(`images/${id}/default`, { data: 'def' });
 		bucket._store.set(`images/${id}/thumbnail`, { data: 'thumb' });
+		bucket._store.set(`images-raw/${id}`, { data: 'raw' });
 
 		await images.delete(id);
 
@@ -394,6 +468,7 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		expect(bucket._store.has(`images/${id}/original`)).toBe(false);
 		expect(bucket._store.has(`images/${id}/default`)).toBe(false);
 		expect(bucket._store.has(`images/${id}/thumbnail`)).toBe(false);
+		expect(bucket._store.has(`images-raw/${id}`)).toBe(false);
 	});
 
 	it('getStatus returns the current record', () => {
@@ -452,5 +527,269 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		const res = await handle({ event, resolve });
 
 		expect(res.status).toBe(304);
+	});
+});
+
+describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
+	let bucket: any;
+	let db: any;
+
+	function cdnRequest(path: string) {
+		return {
+			url: new URL(`http://localhost/cdn/image/${path}`),
+			request: { headers: { get: () => null } },
+		};
+	}
+
+	function failingContainer(code: string) {
+		return {
+			getByName: vi.fn(() => ({
+				process: vi.fn(async () => {
+					throw Object.assign(new Error(code), { code });
+				}),
+			})),
+		};
+	}
+
+	beforeEach(() => {
+		mockIdCounter = 0;
+		bucket = createMockBucket();
+		db = createMockDb();
+	});
+
+	it('an uploaded HTML file is never served, and is deleted once it fails for good', async () => {
+		const images = imageProcessing(db, {
+			container: () => failingContainer('UNSUPPORTED_FORMAT'),
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		const html = new File(['<script>alert(document.cookie)</script>'], 'x.html', {
+			type: 'text/html',
+		});
+		const record = await images.upload(html);
+
+		const raw = bucket._store.get(`images-raw/${record.id}`);
+		expect(raw.httpMetadata.contentType).toBe('application/octet-stream');
+
+		const handle = createImageHandle({ bucket: () => bucket });
+		const before = await handle({
+			event: cdnRequest(`${record.id}/original`),
+			resolve: vi.fn(),
+		});
+		expect(before.status).toBe(404);
+
+		for (let i = 0; i < 5; i++) await images.processAlarm();
+
+		const failed = db._records.get(record.id);
+		expect(failed.processing_status).toBe('failed');
+		expect(failed.error_code).toBe('UNSUPPORTED_FORMAT');
+		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(false);
+		expect(bucket._store.has(`images/${record.id}/original`)).toBe(false);
+	});
+
+	it('still processes a pending upload stored at the legacy original key', async () => {
+		const containerNs = createMockContainerNamespace(FAKE_PROCESS_RESULT);
+		const images = imageProcessing(db, {
+			container: () => containerNs,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+			keep_original: false,
+		});
+		const legacy_bytes = new ArrayBuffer(16);
+		db._records.set('legacy1', {
+			id: 'legacy1',
+			base_path: '/images',
+			file_name: 'old.jpg',
+			processing_status: 'pending',
+			_processing: JSON.stringify({ keep_original: false, compress_original: true }),
+		});
+		bucket._store.set('images/legacy1/original', {
+			data: legacy_bytes,
+			httpMetadata: { contentType: 'text/html' },
+		});
+
+		await images.processAlarm();
+
+		const stub = containerNs.getByName.mock.results[0].value;
+		expect(stub.process.mock.calls[0][0]).toBe(legacy_bytes);
+		expect(db._records.get('legacy1').processing_status).toBe('processed');
+		// keep_original: false clears the legacy upload once processed
+		expect(bucket._store.has('images/legacy1/original')).toBe(false);
+		expect(bucket._store.has('images/legacy1/default')).toBe(true);
+	});
+
+	it('keeps the raw upload when the final record update fails, so the retry succeeds', async () => {
+		const images = imageProcessing(db, {
+			container: () => createMockContainerNamespace(FAKE_PROCESS_RESULT),
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+			keep_original: false,
+		});
+		const record = await images.upload(
+			new File(['jpeg-bytes'], 'photo.jpg', { type: 'image/jpeg' }),
+		);
+		const update = db.update;
+		let failed_once = false;
+		db.update = (table: string, id: string, updates: any) => {
+			if (updates.processing_status === 'processed' && !failed_once) {
+				failed_once = true;
+				throw new Error('write failed');
+			}
+			return update(table, id, updates);
+		};
+
+		await images.processAlarm();
+
+		expect(db._records.get(record.id).processing_status).toBe('pending');
+		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(true);
+
+		await images.processAlarm();
+
+		const processed = db._records.get(record.id);
+		expect(processed.processing_status).toBe('processed');
+		expect(bucket._store.has(`images/${record.id}/default`)).toBe(true);
+		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(false);
+	});
+
+	it('refuses an oversized upload before storing or reading anything', async () => {
+		const images = imageProcessing(db, {
+			container: () => createMockContainerNamespace(FAKE_PROCESS_RESULT),
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		const huge = new Blob(['x']);
+		Object.defineProperty(huge, 'size', { value: 100 * 1024 * 1024 + 1 });
+
+		await expect(images.upload(huge)).rejects.toMatchObject({
+			status: 400,
+			code: 'FILE_TOO_LARGE',
+		});
+		expect(db._records.size).toBe(0);
+		expect(bucket._store.size).toBe(0);
+	});
+
+	it('removes a streamed upload that turns out to be oversized', async () => {
+		const images = imageProcessing(db, {
+			container: () => createMockContainerNamespace(FAKE_PROCESS_RESULT),
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		const put = bucket.put;
+		bucket.put = async (key: string, data: any, options?: any) => {
+			await put(key, data, options);
+			return { key, size: 100 * 1024 * 1024 + 1 };
+		};
+
+		await expect(images.upload(new ReadableStream())).rejects.toMatchObject({
+			code: 'FILE_TOO_LARGE',
+		});
+		expect(db._records.size).toBe(0);
+		expect(bucket._store.size).toBe(0);
+	});
+
+	it('fails an oversized stored upload without reading its bytes', async () => {
+		const containerNs = createMockContainerNamespace(FAKE_PROCESS_RESULT);
+		const images = imageProcessing(db, {
+			container: () => containerNs,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		const record = await images.upload(new File(['x'], 'big.jpg'));
+		const head = bucket.head;
+		bucket.head = async (key: string) => {
+			const result = await head(key);
+			return result && { ...result, size: 100 * 1024 * 1024 + 1 };
+		};
+		const get = vi.spyOn(bucket, 'get');
+
+		await images.processAlarm();
+
+		const failed = db._records.get(record.id);
+		expect(failed.processing_status).toBe('failed');
+		expect(failed.error_code).toBe('FILE_TOO_LARGE');
+		expect(get).not.toHaveBeenCalled();
+		expect(containerNs.getByName).not.toHaveBeenCalled();
+		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(false);
+	});
+
+	it("avatar uploads leave keep/compress/variants unset so the container's avatar preset applies", async () => {
+		const avatarResult = {
+			...FAKE_PROCESS_RESULT,
+			variants: [FAKE_PROCESS_RESULT.variants[1]],
+		};
+		const containerNs = createMockContainerNamespace(avatarResult);
+		const images = imageProcessing(db, {
+			container: () => containerNs,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+			variants: [{ name: 'large', max_dimension: 4096, format: 'avif' }],
+		});
+		const record = await images.upload(new File(['face'], 'me.jpg'), { avatar: true });
+
+		await images.processAlarm();
+
+		const stub = containerNs.getByName.mock.results[0].value;
+		const sent = stub.process.mock.calls[0][1];
+		expect(sent.avatar).toBe(true);
+		expect(sent.keep_original).toBeUndefined();
+		expect(sent.compress_original).toBeUndefined();
+		expect(sent.variants).toBeUndefined();
+		// The preset keeps no original
+		expect(bucket._store.has(`images/${record.id}/original`)).toBe(false);
+		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(false);
+	});
+
+	it('an avatar upload still honours options the caller set', async () => {
+		const containerNs = createMockContainerNamespace(FAKE_PROCESS_RESULT);
+		const images = imageProcessing(db, {
+			container: () => containerNs,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		await images.upload(new File(['face'], 'me.jpg'), {
+			avatar: true,
+			keep_original: true,
+			compress_original: false,
+		});
+
+		await images.processAlarm();
+
+		const sent = containerNs.getByName.mock.results[0].value.process.mock.calls[0][1];
+		expect(sent.keep_original).toBe(true);
+		expect(sent.compress_original).toBe(false);
+	});
+
+	it('non-avatar uploads still get the factory defaults', async () => {
+		const containerNs = createMockContainerNamespace(FAKE_PROCESS_RESULT);
+		const images = imageProcessing(db, {
+			container: () => containerNs,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+			keep_original: false,
+		});
+		await images.upload(new File(['x'], 'a.jpg'));
+
+		await images.processAlarm();
+
+		const sent = containerNs.getByName.mock.results[0].value.process.mock.calls[0][1];
+		expect(sent.keep_original).toBe(false);
+		expect(sent.compress_original).toBe(true);
+		expect(sent.strip_original_metadata).toBe(true);
+	});
+
+	it('passes strip_original_metadata: false through to the container', async () => {
+		const containerNs = createMockContainerNamespace(FAKE_PROCESS_RESULT);
+		const images = imageProcessing(db, {
+			container: () => containerNs,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+			strip_original_metadata: false,
+		});
+		await images.upload(new File(['x'], 'a.jpg'));
+
+		await images.processAlarm();
+
+		const sent = containerNs.getByName.mock.results[0].value.process.mock.calls[0][1];
+		expect(sent.strip_original_metadata).toBe(false);
 	});
 });

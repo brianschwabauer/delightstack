@@ -7,6 +7,7 @@ import type {
 	EmbeddingResult,
 	TokenUsage,
 	ConversationMessage,
+	ToolCall,
 } from '../types/index.js';
 import { createAiError } from './ai.errors.js';
 
@@ -55,6 +56,67 @@ function throwIfAborted(signal?: AbortSignal): void {
 	if (signal?.aborted) {
 		throw createAiError('STREAM_INTERRUPTED', { message: 'Request was aborted' });
 	}
+}
+
+const FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'content_filter']);
+
+/**
+ * Workers AI returns tool calls either OpenAI-shaped (`{ id, type, function }`)
+ * or in the older `{ name, arguments }` form with object arguments.
+ */
+function workersAiToolCalls(raw: unknown): ToolCall[] | undefined {
+	if (!Array.isArray(raw) || !raw.length) return undefined;
+	return raw.map((call: Record<string, unknown>, index): ToolCall => {
+		const fn = (call.function as Record<string, unknown> | undefined) ?? call;
+		const args = fn.arguments;
+		return {
+			id: typeof call.id === 'string' ? call.id : `call_${index}`,
+			type: 'function',
+			function: {
+				name: typeof fn.name === 'string' ? fn.name : '',
+				arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}),
+			},
+		};
+	});
+}
+
+/** Workers AI usage, filling whatever the model leaves out */
+function workersAiUsage(raw: unknown): TokenUsage {
+	const usage = (raw ?? {}) as Partial<TokenUsage>;
+	const prompt_tokens = usage.prompt_tokens ?? 0;
+	const completion_tokens = usage.completion_tokens ?? 0;
+	return {
+		prompt_tokens,
+		completion_tokens,
+		total_tokens: usage.total_tokens ?? prompt_tokens + completion_tokens,
+	};
+}
+
+/**
+ * Settle with `promise`, or reject as soon as `signal` aborts. A response
+ * that arrives after the abort has its body cancelled so the provider stops
+ * sending.
+ */
+function raceAbort(promise: Promise<Response>, signal?: AbortSignal): Promise<Response> {
+	if (!signal) return promise;
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			reject(createAiError('STREAM_INTERRUPTED', { message: 'Request was aborted' }));
+			promise.then((response) => response.body?.cancel().catch(() => {})).catch(() => {});
+		};
+		if (signal.aborted) return onAbort();
+		signal.addEventListener('abort', onAbort, { once: true });
+		promise.then(
+			(response) => {
+				signal.removeEventListener('abort', onAbort);
+				resolve(response);
+			},
+			(error: unknown) => {
+				signal.removeEventListener('abort', onAbort);
+				reject(error);
+			},
+		);
+	});
 }
 
 // ── Factory ─────────────────────────────────────────────────────────────────
@@ -152,14 +214,17 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 
 		const body = buildRequestBody(opts, streaming);
 
-		const response = (await gw.run({
-			provider: 'compat',
-			endpoint: 'chat/completions',
-			headers: { 'Content-Type': 'application/json' },
-			query: body as Record<string, string>,
-		})) as unknown as Response;
-
-		return response;
+		// The gateway binding takes no AbortSignal, so an abort stops the
+		// wait here and cancels the response body instead.
+		return raceAbort(
+			gw.run({
+				provider: 'compat',
+				endpoint: 'chat/completions',
+				headers: { 'Content-Type': 'application/json' },
+				query: body as Record<string, string>,
+			}) as unknown as Promise<Response>,
+			opts.signal,
+		);
 	}
 
 	/**
@@ -177,22 +242,38 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 			if (isWorkersAiModel(opts.model)) {
 				throwIfAborted(opts.signal);
 
-				const gatewayOpts = gateway ? { gateway: { id: gateway } } : undefined;
-
 				const result = (await ai.run(
 					opts.model as Parameters<Ai['run']>[0],
 					buildWorkersAiBody(opts),
-					gatewayOpts,
+					{
+						...(gateway ? { gateway: { id: gateway } } : {}),
+						signal: opts.signal,
+					},
 				)) as Record<string, unknown>;
 
+				// Most models answer `{ response, tool_calls, usage }`; some answer
+				// OpenAI-shaped `choices`.
+				const choice = (result.choices as Record<string, unknown>[] | undefined)?.[0];
+				const message = choice?.message as Record<string, unknown> | undefined;
+				const tool_calls = workersAiToolCalls(result.tool_calls ?? message?.tool_calls);
+				const content =
+					typeof result.response === 'string'
+						? result.response
+						: typeof message?.content === 'string'
+							? message.content
+							: '';
+				const reported = choice?.finish_reason;
+
 				return {
-					content: (result.response as string) ?? '',
-					finish_reason: 'stop',
-					usage: {
-						prompt_tokens: 0,
-						completion_tokens: 0,
-						total_tokens: 0,
-					},
+					content,
+					finish_reason:
+						typeof reported === 'string' && FINISH_REASONS.has(reported)
+							? (reported as CompletionResult['finish_reason'])
+							: tool_calls?.length
+								? 'tool_calls'
+								: 'stop',
+					tool_calls,
+					usage: workersAiUsage(result.usage),
 					model: opts.model,
 					log_id: ai.aiGatewayLogId ?? undefined,
 				};
@@ -228,19 +309,33 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 		stream(opts: CompletionOptions) {
 			const stream_id = generateTimestampID();
 			const controller = new AbortController();
+			// Aborts on the caller's signal or on abort(); it reaches the provider
+			// request and ends the read loop below at once.
+			const signal = opts.signal
+				? AbortSignal.any([opts.signal, controller.signal])
+				: controller.signal;
 			let accumulated = '';
+
+			/** Cancel a pending read when the stream is aborted */
+			function cancelOnAbort(reader: ReadableStreamDefaultReader<string>): () => void {
+				const onAbort = () => {
+					reader.cancel().catch(() => {});
+				};
+				// Aborted while the response was on its way: cancel right away
+				if (signal.aborted) onAbort();
+				else signal.addEventListener('abort', onAbort, { once: true });
+				return () => signal.removeEventListener('abort', onAbort);
+			}
 
 			async function* generate(): AsyncGenerator<StreamChunk, void, unknown> {
 				// Workers AI streaming
 				if (isWorkersAiModel(opts.model)) {
-					throwIfAborted(opts.signal);
-
-					const gatewayOpts = gateway ? { gateway: { id: gateway } } : undefined;
+					throwIfAborted(signal);
 
 					const result = await ai.run(
 						opts.model as Parameters<Ai['run']>[0],
 						{ ...buildWorkersAiBody(opts), stream: true },
-						gatewayOpts,
+						{ ...(gateway ? { gateway: { id: gateway } } : {}), signal },
 					);
 
 					// Workers AI streaming returns a ReadableStream
@@ -251,15 +346,17 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 					);
 					pipePromise.catch(() => {}); // Errors surface via reader
 					const reader = decoder.readable.getReader();
+					const stopCancelling = cancelOnAbort(reader);
 
 					let buffer = '';
+					let lastUsage: TokenUsage | undefined;
 					try {
 						while (true) {
 							// Check abort between reads
-							if (controller.signal.aborted) break;
+							if (signal.aborted) break;
 
 							const { done, value } = await reader.read();
-							if (done) break;
+							if (done || signal.aborted) break;
 
 							buffer += value;
 							const lines = buffer.split('\n');
@@ -271,6 +368,7 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 
 								try {
 									const parsed = JSON.parse(data) as Record<string, unknown>;
+									if (parsed.usage) lastUsage = workersAiUsage(parsed.usage);
 									const delta = (parsed.response as string) ?? '';
 									const toolCalls = parsed.tool_calls as StreamChunk['tool_calls'];
 									if (!delta && !toolCalls?.length) continue;
@@ -288,11 +386,12 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 							}
 						}
 					} finally {
+						stopCancelling();
 						reader.releaseLock();
 					}
 
 					// If aborted (cancelled), throw rather than yielding a normal completion
-					if (controller.signal.aborted) {
+					if (signal.aborted) {
 						throw createAiError('STREAM_INTERRUPTED', {
 							message: 'Stream was cancelled',
 						});
@@ -302,13 +401,14 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 						delta: '',
 						accumulated,
 						done: true,
+						usage: lastUsage,
 						finish_reason: 'stop',
 					};
 					return;
 				}
 
 				// External models via gateway
-				const response = await gatewayFetch({ ...opts, signal: controller.signal }, true);
+				const response = await gatewayFetch({ ...opts, signal }, true);
 
 				if (!response.ok) {
 					const error = await response.text().catch(() => 'Unknown error');
@@ -329,14 +429,16 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 				);
 				pipePromise.catch(() => {}); // Errors surface via reader
 				const reader = bodyDecoder.readable.getReader();
+				const stopCancelling = cancelOnAbort(reader);
 				let buffer = '';
 				let lastUsage: TokenUsage | undefined;
 				let lastFinishReason: CompletionResult['finish_reason'] | undefined;
 
 				try {
 					while (true) {
+						if (signal.aborted) break;
 						const { done, value } = await reader.read();
-						if (done) break;
+						if (done || signal.aborted) break;
 
 						buffer += value;
 						const lines = buffer.split('\n');
@@ -378,7 +480,12 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 						}
 					}
 				} finally {
+					stopCancelling();
 					reader.releaseLock();
+				}
+
+				if (signal.aborted) {
+					throw createAiError('STREAM_INTERRUPTED', { message: 'Stream was cancelled' });
 				}
 
 				yield {

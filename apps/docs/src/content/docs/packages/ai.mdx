@@ -18,7 +18,8 @@ integrated with the database and realtime layers.
 - **Vector embeddings** — alarm-based async pipeline with change detection; embeddings generate
   automatically on create/update.
 - **Tool calling** — OpenAI-compatible function calling with streaming delta merging.
-- **Reactive `AiClient`** — Svelte 5 runes for streaming content, usage, errors, and tool calls.
+- **Reactive `AiClient`** — each request returns a `ChatStream` with reactive content, usage, errors,
+  and tool calls.
 
 ## Install
 
@@ -29,7 +30,7 @@ pnpm add @delightstack/ai
 | Import | Use |
 | --- | --- |
 | `@delightstack/ai/server` | `aiProcessing`, `createAiHandle`, `createAiMessageHandler` |
-| `@delightstack/ai/client` | `AiClient` — reactive Svelte 5 client |
+| `@delightstack/ai/client` | `AiClient`, `ChatStream` — reactive Svelte 5 client |
 | `@delightstack/ai/schema` | `defineAiTable`, `defineAiConversationTable` |
 
 It builds on [`database`](/packages/database/) and [`websocket`](/packages/websocket/), and needs an
@@ -60,25 +61,37 @@ export const aiHandle = createAiHandle({
 ```
 
 `createAiMessageHandler()` wires resume/cancel messages into your WebSocket server so streams survive
-page transitions and network drops.
+page transitions and network drops. Pass it the session: only the user who started a stream can
+resume or cancel it.
+
+The handle takes only `messages`, `model`, `max_tokens`, `temperature`, `top_p` and
+`response_format` from the request body (plus `tools` and `metadata` with `allow_client_tools`,
+and `system` with `allow_client_system`),
+sets `user_id` from the session, and limits each request to 200 messages and 200,000 characters by
+default. A failed `authorize` answers 401.
 
 ## 3. The reactive client
 
 ```svelte
 <script>
 	import { AiClient } from '@delightstack/ai/client';
-	const ai = new AiClient();
+	import { ws } from '$lib/websocket';
 
-	async function ask() {
-		await ai.chat({ messages: [{ role: 'user', content: 'Hello!' }] });
+	const ai = new AiClient({ ws });
+	let reply = $state(null);
+
+	function ask() {
+		reply = ai.chat({ messages: [{ role: 'user', content: 'Hello!' }], model: 'gpt-4o' });
 	}
 </script>
 
 <button onclick={ask}>Ask</button>
-<p>{ai.content}</p>
+<p>{reply?.content}</p>
 ```
 
 `ai.chat()` streams over WebSocket (resumable); `ai.complete()` returns a full result over HTTP.
+Both return a `ChatStream` with reactive `content`, `streaming`, `error` and `usage`, an `abort()`
+method, and a `finished` promise.
 
 <Aside>
 Dual delivery: non-streaming completions return as HTTP responses; streaming returns a `stream_id`

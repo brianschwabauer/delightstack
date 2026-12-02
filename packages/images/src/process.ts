@@ -8,6 +8,9 @@ import type { ImageProcessorContainer } from './container.js';
 import { createError } from './errors.js';
 import { generateTimestampID } from '@delightstack/utilities';
 
+/** The largest input any format may be (the camera RAW limit in container/src/validation.ts) */
+const MAX_INPUT_BYTES = 100 * 1024 * 1024;
+
 /**
  * Pre-fetch watermark images from R2 (or HTTP) before calling the container.
  * R2Bucket itself cannot cross DO RPC boundaries, so we read the bytes here
@@ -47,10 +50,18 @@ export async function processImage(
 	binding: DurableObjectNamespace<ImageProcessorContainer>,
 	options: ProcessImageOptions,
 ): Promise<ProcessImageResult> {
-	// 1. Read input from R2
+	// 1. Read input from R2, refusing anything over the largest format limit
+	//    before its body is read into memory
 	const object = await options.bucket.get(options.key);
 	if (!object) {
 		throw createError('FILE_NOT_FOUND', { key: options.key });
+	}
+	if (object.size > MAX_INPUT_BYTES) {
+		await object.body.cancel().catch(() => {});
+		throw createError('FILE_TOO_LARGE', {
+			max_bytes: MAX_INPUT_BYTES,
+			actual_bytes: object.size,
+		});
 	}
 
 	// 2. Call Container DO via RPC. Pre-fetch watermark images here because
@@ -69,6 +80,7 @@ export async function processImage(
 		// true and emits a metadata-carrying (EXIF/GPS) compressed 'original'
 		// the caller asked to discard.
 		keep_original: options.keep_original,
+		strip_original_metadata: options.strip_original_metadata,
 		avatar: options.avatar,
 		watermark_images,
 	} as unknown as Parameters<ImageProcessorContainer['process']>[1]);

@@ -1,11 +1,46 @@
 import type { CreateImageHandleOptions, RequestEventLike } from './types.js';
-import { encodeContentDisposition } from '@delightstack/utilities';
 
 const DEFAULT_PLACEHOLDER = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
   <rect width="400" height="300" fill="#f0f0f0"/>
   <text x="200" y="158" text-anchor="middle" fill="#999"
     font-family="system-ui,sans-serif" font-size="16">Image not found</text>
 </svg>`;
+
+/**
+ * The only stored types this handle serves inline. Anything else in the
+ * bucket (an original kept as HEIC/TIFF/RAW, or stored as
+ * `application/octet-stream` by an older version) is sent as an
+ * `application/octet-stream` attachment, so nothing but an image can ever
+ * render on the app's origin.
+ */
+const SERVABLE_TYPES = new Set([
+	'image/jpeg',
+	'image/png',
+	'image/webp',
+	'image/avif',
+	'image/gif',
+	'image/svg+xml',
+]);
+
+/**
+ * An SVG is a document that can carry script. The sanitizer removes what it
+ * finds; this policy makes anything it misses inert when the file is opened
+ * directly (inline styles stay so the image still renders).
+ */
+const SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+
+/**
+ * A disposition with a plain-ASCII `filename` for old clients and an
+ * RFC 5987 `filename*` carrying the real name.
+ */
+function contentDisposition(type: 'inline' | 'attachment', file_name: string): string {
+	const fallback = file_name.replace(/[^\x20-\x7e]|["\\]/g, '_');
+	const encoded = encodeURIComponent(file_name).replace(
+		/['()*]/g,
+		(c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+	);
+	return `${type}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
 
 /**
  * Create a SvelteKit Handle function for serving images from R2.
@@ -26,6 +61,18 @@ export function createImageHandle(options: CreateImageHandleOptions) {
 	const cdnPrefix = (options.cdn_prefix ?? '/cdn/image').replace(/\/$/, '') + '/';
 	const defaultVariant = options.default_variant ?? 'default';
 	const placeholder = options.placeholder ?? DEFAULT_PLACEHOLDER;
+
+	function notFound(): Response {
+		return new Response(placeholder, {
+			status: 404,
+			headers: {
+				'Content-Type': 'image/svg+xml',
+				'Cache-Control': 'no-cache',
+				'X-Content-Type-Options': 'nosniff',
+				'Content-Security-Policy': SVG_CSP,
+			},
+		});
+	}
 
 	// Generic over the event so the returned function is assignable to
 	// SvelteKit's `Handle` type (a concrete `resolve: (event: RequestEventLike)
@@ -57,54 +104,55 @@ export function createImageHandle(options: CreateImageHandleOptions) {
 			variant.includes('/') ||
 			variant.includes('\\')
 		) {
-			return new Response(placeholder, {
-				status: 404,
-				headers: {
-					'Content-Type': 'image/svg+xml',
-					'Cache-Control': 'no-cache',
-					'X-Content-Type-Options': 'nosniff',
-				},
-			});
+			return notFound();
 		}
 
 		const key = `${prefix}/${id}/${variant}`;
 		const bucket = options.bucket(event);
 
-		// Handle conditional requests (If-None-Match → 304)
-		const ifNoneMatch = event.request.headers.get('If-None-Match');
-		if (ifNoneMatch) {
-			const head = await bucket.head(key);
-			if (head && ifNoneMatch === head.httpEtag) {
-				return new Response(null, { status: 304 });
-			}
-		}
-
-		// Read the R2 object
-		const object = await bucket.get(key);
+		// One conditional read: R2 evaluates If-None-Match / If-Modified-Since
+		// (and If-Match / If-Unmodified-Since) and returns the object without
+		// a body when the precondition fails.
+		let object = await bucket.get(key, { onlyIf: event.request.headers });
 
 		if (!object) {
-			return new Response(placeholder, {
-				status: 404,
-				headers: {
-					'Content-Type': 'image/svg+xml',
-					'Cache-Control': 'no-cache',
-					'X-Content-Type-Options': 'nosniff',
-				},
-			});
+			return notFound();
+		}
+
+		const content_type = (object.httpMetadata?.contentType ?? '')
+			.split(';')[0]
+			.trim()
+			.toLowerCase();
+		const download = !SERVABLE_TYPES.has(content_type);
+
+		// A browser may still hold this object cached inline under its stored
+		// type from an older version, so a download is never answered with a
+		// 304 that would let that copy stand.
+		if (download && !('body' in object && object.body)) {
+			object = await bucket.get(key);
+			if (!object) return notFound();
 		}
 
 		// Build response headers
 		const headers = new Headers();
-		headers.set(
-			'Content-Type',
-			object.httpMetadata?.contentType ?? 'application/octet-stream',
-		);
+		headers.set('Content-Type', download ? 'application/octet-stream' : content_type);
 		headers.set(
 			'Cache-Control',
 			object.httpMetadata?.cacheControl ?? 'public, max-age=31536000, immutable',
 		);
 		headers.set('ETag', object.httpEtag);
 		headers.set('X-Content-Type-Options', 'nosniff');
+		if (content_type === 'image/svg+xml') {
+			headers.set('Content-Security-Policy', SVG_CSP);
+		}
+
+		if (!('body' in object) || !object.body) {
+			const request_headers = event.request.headers;
+			const failed_match =
+				request_headers.get('If-Match') || request_headers.get('If-Unmodified-Since');
+			return new Response(null, { status: failed_match ? 412 : 304, headers });
+		}
+
 		if (object.size !== undefined) {
 			headers.set('Content-Length', String(object.size));
 		}
@@ -117,12 +165,16 @@ export function createImageHandle(options: CreateImageHandleOptions) {
 			headers.set('X-Image-Height', object.customMetadata.height);
 		}
 
-		// Content-Disposition for original variant (download with original filename)
-		if (variant === 'original' && object.customMetadata?.['original-filename']) {
-			const encoded = encodeContentDisposition(
-				object.customMetadata['original-filename'],
+		// Content-Disposition: other types always download; an original image
+		// carries its filename inline
+		const file_name = object.customMetadata?.['original-filename'];
+		if (download) {
+			headers.set(
+				'Content-Disposition',
+				file_name ? contentDisposition('attachment', file_name) : 'attachment',
 			);
-			headers.set('Content-Disposition', `inline; filename="${encoded}"`);
+		} else if (variant === 'original' && file_name) {
+			headers.set('Content-Disposition', contentDisposition('inline', file_name));
 		}
 
 		return new Response(object.body, {

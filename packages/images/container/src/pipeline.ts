@@ -21,6 +21,8 @@ export interface ProcessOptions {
 	variants?: VariantConfig[];
 	compress_original?: boolean;
 	keep_original?: boolean;
+	/** Drop EXIF/GPS/XMP from the compressed original (ICC profile kept). Default: true */
+	strip_original_metadata?: boolean;
 	avatar?: boolean;
 	watermark_images?: Map<string, ArrayBuffer>;
 	file_name?: string;
@@ -72,6 +74,7 @@ async function generateAnimatedVariants(
 	options: {
 		compress_original: boolean;
 		keep_original: boolean;
+		strip_original_metadata: boolean;
 		watermark_images?: Map<string, ArrayBuffer>;
 	},
 ): Promise<GeneratedVariant[]> {
@@ -135,8 +138,10 @@ async function generateAnimatedVariants(
 
 	// Compressed original for animated: always WebP
 	if (options.compress_original && options.keep_original) {
-		const compressed = await sharp(input, { animated: true })
-			.keepMetadata()
+		const source = sharp(input, { animated: true });
+		const compressed = await (
+			options.strip_original_metadata ? source.keepIccProfile() : source.keepMetadata()
+		)
 			.webp({ quality: 75 })
 			.toBuffer({ resolveWithObject: true });
 
@@ -229,6 +234,7 @@ async function imagePipeline(
 	const compress_original =
 		options.compress_original ??
 		(avatarActive ? AVATAR_DEFAULTS.compress_original : true);
+	const strip_original_metadata = options.strip_original_metadata ?? true;
 
 	// Resolve variant configs
 	const resolvedConfigs = resolveConfigs(effectiveVariants);
@@ -254,6 +260,7 @@ async function imagePipeline(
 			generateAnimatedVariants(variantBuffer, coreMetadata, resolvedConfigs, {
 				compress_original,
 				keep_original,
+				strip_original_metadata,
 				watermark_images: options.watermark_images,
 			}),
 			generateThumbHash(workingBuffer, is_animated),
@@ -292,7 +299,9 @@ async function imagePipeline(
 
 	// Compressed original
 	if (compress_original && keep_original) {
-		variants.push(await generateCompressedOriginal(workingBuffer, false));
+		variants.push(
+			await generateCompressedOriginal(workingBuffer, false, strip_original_metadata),
+		);
 	}
 
 	return {

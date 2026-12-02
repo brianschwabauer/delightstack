@@ -127,6 +127,15 @@ export interface ProcessImageOptions {
 	 */
 	compress_original?: boolean;
 
+	/**
+	 * Remove EXIF (including GPS) and XMP from the re-encoded `original`
+	 * variant, keeping its ICC profile and baking in its orientation. The
+	 * metadata extracted into the image record is unaffected. Has no effect
+	 * when `compress_original` is false: the original is then kept byte for
+	 * byte as uploaded. Default: true
+	 */
+	strip_original_metadata?: boolean;
+
 	/** Custom variant configuration. If omitted, uses the default variants. */
 	variants?: VariantConfig[];
 
@@ -203,6 +212,15 @@ export interface UploadOptions<
 	 * Default: true. Only applies when keep_original is true.
 	 */
 	compress_original?: boolean;
+
+	/**
+	 * Remove EXIF (including GPS) and XMP from the re-encoded `original`
+	 * variant, keeping its ICC profile and baking in its orientation. The
+	 * metadata extracted into the image record is unaffected. Has no effect
+	 * when `compress_original` is false: the original is then kept byte for
+	 * byte as uploaded. Default: true
+	 */
+	strip_original_metadata?: boolean;
 
 	/** Custom variant configuration. If omitted, uses the default variants. */
 	variants?: VariantConfig[];
@@ -501,6 +519,15 @@ export interface ImageProcessingOptions {
 
 	/** Whether to re-encode the original at full resolution as AVIF. Default: true */
 	compress_original?: boolean;
+
+	/**
+	 * Remove EXIF (including GPS) and XMP from the re-encoded `original`
+	 * variant, keeping its ICC profile and baking in its orientation. The
+	 * metadata extracted into the image record is unaffected. Has no effect
+	 * when `compress_original` is false: the original is then kept byte for
+	 * byte as uploaded. Default: true
+	 */
+	strip_original_metadata?: boolean;
 
 	/** Default variant configuration. If omitted, uses the default variants. */
 	variants?: VariantConfig[];

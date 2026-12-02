@@ -76,6 +76,9 @@ export class AiClient {
 
 // ── ChatStream ──────────────────────────────────────────────────────────────
 
+/** Cap on messages held while a stream request is in flight */
+const MAX_EARLY_MESSAGES = 10_000;
+
 /**
  * A single in-flight AI completion. Exposes reactive state for templates
  * and an imperative `abort()` method. Cleans up its own WebSocket
@@ -92,6 +95,14 @@ export class ChatStream {
 	#finish_reason = $state<CompletionResult['finish_reason'] | null>(null);
 	#tool_calls = $state<ToolCall[]>([]);
 	#stream_id = $state<string | null>(null);
+
+	/**
+	 * Messages that arrive while the stream request is in flight, before its
+	 * stream_id is known. The server can start broadcasting before the HTTP
+	 * response lands; once the ID arrives the matching ones are replayed and
+	 * the rest (other streams in the room) dropped.
+	 */
+	#early: (AiStreamChunkMessage | AiStreamErrorMessage)[] = [];
 
 	#unsub_chunk: (() => void) | null = null;
 	#unsub_error: (() => void) | null = null;
@@ -189,7 +200,16 @@ export class ChatStream {
 			}
 			const result = (await response.json()) as { stream_id: string };
 			this.#stream_id = result.stream_id;
+			const early = this.#early;
+			this.#early = [];
+			for (const msg of early) {
+				if (!this.#streaming) break;
+				if (msg.stream_id !== result.stream_id) continue;
+				if (msg.event === 'ai:stream:error') this.#handleError(msg);
+				else this.#handleChunk(msg);
+			}
 		} catch (err: unknown) {
+			this.#early = [];
 			this.#error = err instanceof Error ? err.message : 'Failed to start stream';
 			this.#finish('error');
 		}
@@ -225,57 +245,22 @@ export class ChatStream {
 
 		this.#unsub_chunk = ws.on('ai:stream:chunk', (raw) => {
 			const msg = raw as unknown as AiStreamChunkMessage;
+			if (this.#stream_id === null) {
+				if (this.#early.length < MAX_EARLY_MESSAGES) this.#early.push(msg);
+				return;
+			}
 			if (msg.stream_id !== this.#stream_id) return;
-
-			if (msg.delta) {
-				this.#content += msg.delta;
-			}
-
-			if (msg.tool_calls?.length) {
-				const updated = [...this.#tool_calls];
-				for (const tc of msg.tool_calls) {
-					const pos =
-						((tc as unknown as Record<string, unknown>).index as number) ??
-						updated.length;
-					const existing = updated[pos];
-					if (existing) {
-						updated[pos] = {
-							id: tc.id || existing.id,
-							type: tc.type || existing.type,
-							function: {
-								name: tc.function?.name || existing.function.name,
-								arguments: existing.function.arguments + (tc.function?.arguments ?? ''),
-							},
-						};
-					} else {
-						updated[pos] = {
-							id: tc.id ?? '',
-							type: tc.type ?? 'function',
-							function: {
-								name: tc.function?.name ?? '',
-								arguments: tc.function?.arguments ?? '',
-							},
-						};
-					}
-				}
-				this.#tool_calls = updated;
-			}
-
-			if (msg.done) {
-				if (msg.accumulated != null) this.#content = msg.accumulated;
-				if (msg.usage) this.#usage = msg.usage;
-				if (msg.finish_reason) {
-					this.#finish_reason = msg.finish_reason as CompletionResult['finish_reason'];
-				}
-				this.#finish('done');
-			}
+			this.#handleChunk(msg);
 		});
 
 		this.#unsub_error = ws.on('ai:stream:error', (raw) => {
 			const msg = raw as unknown as AiStreamErrorMessage;
+			if (this.#stream_id === null) {
+				if (this.#early.length < MAX_EARLY_MESSAGES) this.#early.push(msg);
+				return;
+			}
 			if (msg.stream_id !== this.#stream_id) return;
-			this.#error = msg.message;
-			this.#finish('error');
+			this.#handleError(msg);
 		});
 
 		this.#unsub_reconnect = ws.on('ws:connected', () => {
@@ -293,9 +278,59 @@ export class ChatStream {
 		});
 	}
 
+	#handleError(msg: AiStreamErrorMessage): void {
+		this.#error = msg.message;
+		this.#finish('error');
+	}
+
+	#handleChunk(msg: AiStreamChunkMessage): void {
+		if (msg.delta) {
+			this.#content += msg.delta;
+		}
+
+		if (msg.tool_calls?.length) {
+			const updated = [...this.#tool_calls];
+			for (const tc of msg.tool_calls) {
+				const pos =
+					((tc as unknown as Record<string, unknown>).index as number) ?? updated.length;
+				const existing = updated[pos];
+				if (existing) {
+					updated[pos] = {
+						id: tc.id || existing.id,
+						type: tc.type || existing.type,
+						function: {
+							name: tc.function?.name || existing.function.name,
+							arguments: existing.function.arguments + (tc.function?.arguments ?? ''),
+						},
+					};
+				} else {
+					updated[pos] = {
+						id: tc.id ?? '',
+						type: tc.type ?? 'function',
+						function: {
+							name: tc.function?.name ?? '',
+							arguments: tc.function?.arguments ?? '',
+						},
+					};
+				}
+			}
+			this.#tool_calls = updated;
+		}
+
+		if (msg.done) {
+			if (msg.accumulated != null) this.#content = msg.accumulated;
+			if (msg.usage) this.#usage = msg.usage;
+			if (msg.finish_reason) {
+				this.#finish_reason = msg.finish_reason as CompletionResult['finish_reason'];
+			}
+			this.#finish('done');
+		}
+	}
+
 	#finish(_reason: 'done' | 'error' | 'abort'): void {
 		if (!this.#streaming) return;
 		this.#streaming = false;
+		this.#early = [];
 		this.#unsub_chunk?.();
 		this.#unsub_error?.();
 		this.#unsub_reconnect?.();

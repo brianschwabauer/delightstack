@@ -10,7 +10,7 @@ AI integration for SvelteKit apps on Cloudflare Workers. Chat completions, resum
 - **Tool calling** — Full OpenAI-compatible function calling with streaming delta merging for tool call arguments
 - **Schema helpers** — `defineAiTable()` and `defineAiConversationTable()` extend `@delightstack/database` schemas with embedding and conversation fields
 - **SvelteKit Handle** — `createAiHandle()` exposes `/api/ai/complete`, `/api/ai/stream`, `/api/ai/embed`, and `/api/ai/cancel` with authorization and model validation
-- **Reactive client** — Svelte 5 `AiClient` class with `$state` runes for streaming content, errors, usage, and tool calls
+- **Reactive client** — Svelte 5 `AiClient` whose `chat()`/`complete()` return a reactive `ChatStream` per request (content, errors, usage, tool calls)
 - **WebSocket message handler** — `createAiMessageHandler()` wires resume and cancel messages into your WebSocket server
 
 ## Architecture
@@ -20,10 +20,10 @@ AI integration for SvelteKit apps on Cloudflare Workers. Chat completions, resum
 │  Browser                                                            │
 │                                                                     │
 │  ┌─────────────────────────────────────────────────────────────┐    │
-│  │  AiClient (Svelte 5 runes)                                  │    │
+│  │  AiClient → one ChatStream per request (Svelte 5 runes)     │    │
 │  │  • chat() → POST /api/ai/stream → receives chunks via WS    │    │
 │  │  • complete() → POST /api/ai/complete → full result         │    │
-│  │  • cancel() → POST /api/ai/cancel                           │    │
+│  │  • stream.abort() → POST /api/ai/cancel                     │    │
 │  │  • Auto-resume on WS reconnect (sends last_offset)          │    │
 │  └──────────────────────────────┬──────────────────────────────┘    │
 │                                 │ WebSocket                         │
@@ -155,9 +155,11 @@ const ai = new AiClient({ ws });
 	import { ai } from '$lib/ai';
 
 	let prompt = $state('');
+	/** @type {import('@delightstack/ai/client').ChatStream | null} */
+	let reply = $state(null);
 
-	async function send() {
-		await ai.chat({
+	function send() {
+		reply = ai.chat({
 			messages: [{ role: 'user', content: prompt }],
 			model: 'gpt-4o',
 		});
@@ -165,23 +167,24 @@ const ai = new AiClient({ ws });
 </script>
 
 <input bind:value={prompt} />
-<button onclick={send} disabled={ai.streaming}>Send</button>
+<button onclick={send} disabled={reply?.streaming}>Send</button>
+{#if reply?.streaming}
+	<button onclick={() => reply.abort()}>Stop</button>
+{/if}
 
-{#if ai.streaming}
+{#if reply}
 	<p>
-		{ai.content}
-		<span class="cursor">▌</span>
+		{reply.content}
+		{#if reply.streaming}<span class="cursor">▌</span>{/if}
 	</p>
-{:else if ai.content}
-	<p>{ai.content}</p>
-{/if}
 
-{#if ai.error}
-	<p class="error">{ai.error}</p>
-{/if}
+	{#if reply.error}
+		<p class="error">{reply.error}</p>
+	{/if}
 
-{#if ai.usage}
-	<p>{ai.usage.total_tokens} tokens</p>
+	{#if reply.usage}
+		<p>{reply.usage.total_tokens} tokens</p>
+	{/if}
 {/if}
 ```
 
@@ -236,8 +239,8 @@ const ai = aiProcessing(db, {
 | **embed**             | `(options: EmbeddingOptions) => Promise<EmbeddingResult>`     | Generate embeddings directly                                                           |
 | **getProviderUrl**    | `(provider: string) => Promise<string>`                       | Get gateway base URL for external SDK integration                                      |
 | **streamToClient**    | `(options: CompletionOptions) => Promise<{ stream_id }>`      | Stream via WebSocket with in-memory buffering for resumability                         |
-| **resumeStream**      | `(stream_id, last_offset) => AiStreamChunkMessage \| null`    | Replay missed chunks from buffer                                                       |
-| **cancelStream**      | `(stream_id) => void`                                         | Abort an active stream                                                                 |
+| **resumeStream**      | `(stream_id, last_offset, user_id?) => AiStreamChunkMessage \| null` | Replay missed chunks from buffer. 403 unless `user_id` is the stream's owner     |
+| **cancelStream**      | `(stream_id, user_id?) => void`                               | Abort an active stream and its provider request. 403 unless `user_id` is the owner     |
 | **scheduleIfChanged** | `(entity_type, id, data) => Promise<void>`                    | Check for embedding source change, schedule if needed                                  |
 | **processAlarm**      | `() => Promise<void>`                                         | Process pending embedding jobs (call from DO alarm)                                    |
 | **reembed**           | `(entity_type, id) => Promise<void>`                          | Force re-embed a specific record                                                       |
@@ -275,12 +278,19 @@ const openai = new OpenAI({ apiKey: env.OPENAI_KEY, baseURL: baseUrl });
 
 SvelteKit Handle that exposes AI endpoints over HTTP.
 
-| Option          | Type                               | Default            | Description                           |
-| --------------- | ---------------------------------- | ------------------ | ------------------------------------- |
-| `path`          | `string`                           | `'/api/ai'`        | Path prefix for AI routes             |
-| `getAi`         | `(event) => AiServer \| undefined` | —                  | Returns the AI server for the request |
-| `authorize`     | `(event) => boolean`               | `!!locals.session` | Authorization check                   |
-| `validateModel` | `(model, event) => boolean`        | allows all         | Restrict which models clients can use |
+| Option               | Type                                  | Default                              | Description                                                         |
+| -------------------- | ------------------------------------- | ------------------------------------ | ------------------------------------------------------------------- |
+| `path`               | `string`                              | `'/api/ai'`                          | Path prefix for AI routes                                           |
+| `getAi`              | `(event) => AiServer \| undefined`    | —                                    | Returns the AI server for the request                               |
+| `authorize`          | `(event) => boolean`                  | `!!locals.session`                   | Authorization check. `false` answers 401                            |
+| `validateModel`      | `(model, event) => boolean`           | allows all                           | Restrict which models clients can use (completions and embeddings) |
+| `getUserId`          | `(event) => string \| null`           | `locals.session.uid` / `.user_id`    | The user sent to AI Gateway as `user_id` and recorded as stream owner |
+| `allow_client_tools` | `boolean`                             | `false`                              | Accept `tools` and `metadata` from the client                       |
+| `allow_client_system` | `boolean`                            | `false`                              | Accept a `system` string from the client (counts toward `max_message_chars`) |
+| `max_messages`       | `number`                              | `200`                                | Most messages per completion request                                |
+| `max_message_chars`  | `number`                              | `200000`                             | Most characters of message content per completion request          |
+| `max_embed_inputs`   | `number`                              | `100`                                | Most inputs per embed request                                       |
+| `max_embed_chars`    | `number`                              | `200000`                             | Most characters across all inputs per embed request                 |
 
 **Routes:**
 
@@ -291,7 +301,7 @@ SvelteKit Handle that exposes AI endpoints over HTTP.
 | `POST` | `/api/ai/embed`    | Generate embeddings → JSON `EmbeddingResult`                  |
 | `POST` | `/api/ai/cancel`   | Cancel a stream → JSON `{ ok: true }`                         |
 
-Request bodies are validated: messages must have valid roles and content, `max_tokens` is capped at 128,000, `temperature` must be 0–2, `top_p` must be 0–1.
+Request bodies are validated: messages must have valid roles and content, `max_tokens` is capped at 128,000, `temperature` must be 0–2, `top_p` must be 0–1, and the message and embed limits above answer 400. Only `messages`, `model`, `max_tokens`, `temperature`, `top_p` and `response_format` are taken from a completion body (plus `tools` and `metadata` with `allow_client_tools`, and `system` with `allow_client_system`); `user_id` comes from `getUserId`, and anything else is dropped. An embed body contributes `input` and `model`.
 
 ### createAiMessageHandler()
 
@@ -305,7 +315,7 @@ export class WebsocketDO extends WebsocketServer {
 	constructor(ctx: DurableObjectState, env: Env) {
 		super({
 			onMessage: (msg, session, server) => {
-				const result = aiMessageHandler(msg);
+				const result = aiMessageHandler(msg, session);
 				if (result) return result.reply;
 
 				// Handle other messages...
@@ -317,13 +327,15 @@ export class WebsocketDO extends WebsocketServer {
 
 Returns `{ handled: true, reply? }` for `ai:stream:resume` and `ai:stream:cancel` events, or `null` for unrecognized events.
 
+A stream started through the handle belongs to the user who started it. Resume and cancel are only allowed for that user (`session.meta.user_id`); anyone else gets an `error` reply with status 403, as does a call without the session. Chunks are still broadcast to the whole room, since the WebSocket server has no way to address one user's connections.
+
 ## Embeddings
 
 ### How it works
 
 1. **Schema:** `defineAiTable()` adds `embedding`, `embedding_status`, `embedding_error`, `embedding_model`, and `_embedding_source` fields to your table
 2. **Change detection:** After create/update, call `ai.scheduleIfChanged(entityType, id, data)`. It hashes the source text (djb2) and compares against the stored hash. If different, the record is marked `pending`
-3. **Alarm processing:** The DO alarm calls `ai.processAlarm()`, which fetches up to 10 pending records, marks them `processing`, generates embeddings, and stores the vectors
+3. **Alarm processing:** The DO alarm calls `ai.processAlarm()`, which fetches up to 10 pending records, marks them `processing`, embeds them in one call (falling back to one call per record when that call fails, so a single bad input does not fail the others), and stores the vectors
 4. **Retry logic:** Failed records are retried up to 5 times (configurable). In-memory retry tracking survives across alarm cycles within the same DO instance. Stuck `processing` records are automatically recovered
 5. **Broadcasting:** Embedding status changes are broadcast via WebSocket (`ai:embedding:updated`)
 
@@ -359,7 +371,7 @@ console.log(`${result.processed} processed, ${result.failed} failed`);
 
 ### AiClient
 
-Reactive client that receives streaming chunks over WebSocket and auto-resumes on reconnect.
+Creates one reactive `ChatStream` per request. Streaming chunks arrive over WebSocket and resume automatically on reconnect.
 
 ```typescript
 const ai = new AiClient({
@@ -368,28 +380,33 @@ const ai = new AiClient({
 });
 ```
 
-### Methods
+| Method              | Returns      | Description                                                                         |
+| ------------------- | ------------ | ----------------------------------------------------------------------------------- |
+| `chat(options)`     | `ChatStream` | Streaming completion. Posts to `/api/ai/stream`; chunks arrive via WebSocket        |
+| `complete(options)` | `ChatStream` | Non-streaming completion. Posts to `/api/ai/complete`; the result arrives in one go |
 
-| Method              | Description                                                                                            |
-| ------------------- | ------------------------------------------------------------------------------------------------------ |
-| `chat(options)`     | Start a streaming completion. Resets state and posts to `/api/ai/stream`. Chunks arrive via WebSocket. |
-| `complete(options)` | Non-streaming completion. Posts to `/api/ai/complete` and updates reactive state with the full result. |
-| `cancel()`          | Cancel the current stream. Posts to `/api/ai/cancel`.                                                  |
-| `destroy()`         | Clean up all WebSocket listeners. Call when the component is destroyed.                                |
+Each call is independent, so several completions can run at once without sharing state.
 
-### Reactive state
+### ChatStream
 
-All properties are Svelte 5 `$state` and trigger reactive updates in templates:
+All properties are reactive (`$state`):
 
 | Property        | Type                 | Description                                                               |
 | --------------- | -------------------- | ------------------------------------------------------------------------- |
-| `streaming`     | `boolean`            | Whether a completion is in progress                                       |
+| `streaming`     | `boolean`            | Whether the completion is still in flight                                 |
 | `content`       | `string`             | Accumulated generated text                                                |
 | `error`         | `string \| null`     | Error message if something failed                                         |
-| `stream_id`     | `string \| null`     | Active stream ID                                                          |
+| `stream_id`     | `string \| null`     | Server stream ID (null until the request is acknowledged)                 |
 | `usage`         | `TokenUsage \| null` | Token counts (after completion)                                           |
 | `finish_reason` | `string \| null`     | Why generation stopped (`stop`, `length`, `tool_calls`, `content_filter`) |
 | `tool_calls`    | `ToolCall[]`         | Tool calls from the assistant (merged from streaming deltas)              |
+
+| Member     | Description                                                                                             |
+| ---------- | ------------------------------------------------------------------------------------------------------- |
+| `abort()`  | Cancel the stream (posts to `/api/ai/cancel`). Safe to call more than once or after completion          |
+| `finished` | Promise that resolves when the stream ends for any reason (done, error, or abort)                       |
+
+A `ChatStream` removes its WebSocket listeners when it ends, so there is nothing to clean up. Chunks that arrive before the server has answered with the `stream_id` are held and replayed once it is known.
 
 ### Auto-resume
 
@@ -473,10 +490,12 @@ interface CompletionOptions {
 	tools?: ToolDefinition[]; // Function calling
 	response_format?: { type: 'text' } | { type: 'json_object' };
 	metadata?: Record<string, string>; // AI Gateway logging/routing metadata
-	user_id?: string; // AI Gateway per-user tracking
+	user_id?: string; // AI Gateway per-user tracking; owner of a streamToClient() stream
 	signal?: AbortSignal;
 }
 ```
+
+Through `createAiHandle()` a client can only set some of these; see [createAiHandle()](#createaihandle).
 
 ### ConversationMessage
 
@@ -566,13 +585,15 @@ All errors use `DelightError` from `@delightstack/utilities`.
 | `AiGatewayOptions`       | Type for `createAiGateway()` options                     |
 | `AiHandleOptions`        | Type for `createAiHandle()` options                      |
 | `AiMessageHandlerResult` | Type for message handler return value                    |
+| `AiMessageSession`       | The session fields the message handler reads             |
 
 ### `@delightstack/ai/client` (Svelte 5 only)
 
-| Export           | Description                                       |
-| ---------------- | ------------------------------------------------- |
-| `AiClient`       | Reactive AI client with streaming and auto-resume |
-| `AiClientConfig` | Type for `AiClient` constructor config            |
+| Export           | Description                                         |
+| ---------------- | --------------------------------------------------- |
+| `AiClient`       | Factory for reactive completions with auto-resume   |
+| `ChatStream`     | One in-flight completion: reactive state + abort()  |
+| `AiClientConfig` | Type for `AiClient` constructor config              |
 
 ### `@delightstack/ai/schema`
 

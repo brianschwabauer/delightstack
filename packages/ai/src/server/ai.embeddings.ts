@@ -6,7 +6,9 @@ import type {
 	EmbeddingStatus,
 } from '../types/index.js';
 import type { AiEmbeddingUpdatedMessage } from '../types/message.type.js';
+import { DelightError } from '@delightstack/utilities';
 import { createAiGateway, type AiGatewayClient } from './ai.gateway.js';
+import { createAiError } from './ai.errors.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyDatabaseServer = DatabaseServer<any>;
@@ -84,9 +86,13 @@ function validateEntityType(
 	fieldConfigs: Map<string, EmbeddingFieldConfig>,
 ): void {
 	if (!fieldConfigs.has(entityType)) {
-		throw new Error(
-			`Unknown entity type '${entityType}'. Must be one of: ${[...fieldConfigs.keys()].join(', ')}`,
-		);
+		throw DelightError.badRequest(`Unknown entity type '${entityType}'`, {
+			code: 'UNKNOWN_ENTITY_TYPE',
+			detail: JSON.stringify({
+				entity_type: entityType,
+				allowed: [...fieldConfigs.keys()],
+			}),
+		});
 	}
 }
 
@@ -137,6 +143,8 @@ export function aiEmbeddings(
 	const embeddingModel = options.embedding_model ?? '@cf/baai/bge-base-en-v1.5';
 	const MAX_RETRIES = options.max_retries ?? 5;
 	const BATCH_SIZE = 10;
+	/** Most texts sent in one embed call (the Workers AI embedding models' batch cap) */
+	const MAX_EMBED_INPUTS = 100;
 	const fieldConfigs = new Map(options.fields.map((f) => [f.entity_type, f]));
 
 	// In-memory retry tracker — survives across alarm cycles within the same DO instance.
@@ -231,6 +239,47 @@ export function aiEmbeddings(
 			const entityTypes = [...fieldConfigs.keys()];
 			let totalPending = 0;
 
+			/** One record whose source text goes into this run's embed call */
+			interface EmbedJob {
+				entity_type: string;
+				config: EmbeddingFieldConfig;
+				record: EmbeddingRecord;
+				key: string;
+				text: string;
+			}
+			const jobs: EmbedJob[] = [];
+
+			function failJob(job: EmbedJob, error: unknown): void {
+				const retries = (retryTracker.get(job.key) ?? 0) + 1;
+				retryTracker.set(job.key, retries);
+				const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+
+				const newStatus = retries >= MAX_RETRIES ? 'failed' : 'pending';
+				db.update(
+					job.entity_type,
+					job.record.id as string,
+					{
+						embedding_status: newStatus,
+						embedding_error: errorMessage,
+					} as any,
+				);
+				if (newStatus === 'failed') {
+					retryTracker.delete(job.key);
+					broadcastEmbeddingUpdate(job.entity_type, job.record.id, 'failed');
+				}
+			}
+
+			/** One embed call; throws unless it returns a vector per input */
+			async function embedTexts(input: string[]): Promise<number[][]> {
+				const { vectors } = await gateway.embed({ input, model: embeddingModel });
+				if (vectors.length !== input.length) {
+					throw createAiError('EMBEDDING_FAILED', {
+						message: `Expected ${input.length} embedding vectors, got ${vectors.length}`,
+					});
+				}
+				return vectors;
+			}
+
 			for (const entityType of entityTypes) {
 				const config = fieldConfigs.get(entityType)!;
 
@@ -292,50 +341,98 @@ export function aiEmbeddings(
 
 				for (const record of pending) {
 					const key = retryKey(entityType, record.id);
-
+					let text: string;
 					try {
-						// Extract source text
-						const sourceText = extractSourceText(
-							record as Record<string, unknown>,
-							config,
+						text = extractSourceText(record as Record<string, unknown>, config);
+					} catch (error: unknown) {
+						failJob({ entity_type: entityType, config, record, key, text: '' }, error);
+						continue;
+					}
+					if (!text.trim()) {
+						db.update(
+							entityType,
+							record.id as string,
+							{
+								embedding_status: 'embedded',
+								embedding: null,
+								embedding_model: null,
+								embedding_error: null,
+							} as any,
 						);
-						if (!sourceText.trim()) {
+						retryTracker.delete(key);
+						continue;
+					}
+					jobs.push({ entity_type: entityType, config, record, key, text });
+				}
+			}
+
+			// One embed call per run (split only past the model's batch cap)
+			for (let start = 0; start < jobs.length; start += MAX_EMBED_INPUTS) {
+				const batch = jobs.slice(start, start + MAX_EMBED_INPUTS);
+				// null marks a record whose own call failed and was already charged
+				let vectors: (number[] | null)[];
+				try {
+					vectors = await embedTexts(batch.map((job) => job.text));
+				} catch (error: unknown) {
+					if (batch.length === 1) {
+						failJob(batch[0], error);
+						continue;
+					}
+					// One bad input fails the whole call. Embed each record on its
+					// own so only the one that actually fails is charged a retry.
+					vectors = [];
+					for (const job of batch) {
+						try {
+							vectors.push((await embedTexts([job.text]))[0]);
+						} catch (single_error: unknown) {
+							failJob(job, single_error);
+							vectors.push(null);
+						}
+					}
+				}
+
+				batch.forEach((job, index) => {
+					if (vectors[index] === null) return;
+					try {
+						const vector = vectors[index];
+						if (!vector) {
+							throw createAiError('EMBEDDING_FAILED', {
+								message: 'No embedding vector returned',
+							});
+						}
+
+						// Re-read the raw row the same way the job did: db.get() parses
+						// JSON and boolean columns, so its text would never match.
+						const current = db.exec(
+							`SELECT * FROM ${job.entity_type} WHERE id = ? LIMIT 1`,
+							job.record.id,
+						)[0] as Record<string, unknown> | undefined;
+						// Deleted during processing
+						if (!current) {
+							retryTracker.delete(job.key);
+							return;
+						}
+
+						// The text changed while the request was in flight: this
+						// vector describes the old text. Leave the record pending
+						// so the next run embeds what it says now.
+						const current_hash = hashText(extractSourceText(current, job.config));
+						if (current_hash !== hashText(job.text)) {
 							db.update(
-								entityType,
-								record.id as string,
+								job.entity_type,
+								job.record.id as string,
 								{
-									embedding_status: 'embedded',
-									embedding: null,
-									embedding_model: null,
-									embedding_error: null,
+									embedding_status: 'pending',
+									_embedding_source: current_hash,
 								} as any,
 							);
-							retryTracker.delete(key);
-							continue;
-						}
-
-						// Generate embedding
-						const result = await gateway.embed({
-							input: sourceText,
-							model: embeddingModel,
-						});
-
-						const vector = result.vectors[0];
-						if (!vector) {
-							throw new Error('No embedding vector returned');
-						}
-
-						// Check if record was deleted during processing
-						const stillExists = tryGet(db, entityType, record.id);
-						if (!stillExists) {
-							retryTracker.delete(key);
-							continue;
+							return;
 						}
 
 						// Update record with embedding
 						db.update(
-							entityType,
-							record.id as string,
+							job.entity_type,
+							job.record.id as string,
 							{
 								embedding: vector,
 								embedding_status: 'embedded',
@@ -343,30 +440,16 @@ export function aiEmbeddings(
 								embedding_error: null,
 							} as any,
 						);
-						retryTracker.delete(key);
-						broadcastEmbeddingUpdate(entityType, record.id, 'embedded');
+						retryTracker.delete(job.key);
+						broadcastEmbeddingUpdate(job.entity_type, job.record.id, 'embedded');
 					} catch (error: unknown) {
-						const retries = (retryTracker.get(key) ?? 0) + 1;
-						retryTracker.set(key, retries);
-						const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-
-						const newStatus = retries >= MAX_RETRIES ? 'failed' : 'pending';
-						db.update(
-							entityType,
-							record.id as string,
-							{
-								embedding_status: newStatus,
-								embedding_error: errorMessage,
-							} as any,
-						);
-						if (newStatus === 'failed') {
-							retryTracker.delete(key);
-							broadcastEmbeddingUpdate(entityType, record.id, 'failed');
-						}
+						failJob(job, error);
 					}
-				}
+				});
+			}
 
-				// Count remaining pending
+			// Count remaining pending
+			for (const entityType of entityTypes) {
 				const remaining = db.exec(
 					`SELECT COUNT(*) as count FROM ${entityType} WHERE embedding_status = 'pending'`,
 				) as unknown as { count: number }[];

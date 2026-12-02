@@ -1,4 +1,5 @@
 import { Database } from '@delightstack/database';
+import { DelightError } from '@delightstack/utilities';
 import { RESERVED_AI_FIELDS } from '../types/index.js';
 
 /** Extract the schema builder type from Database.table's callback parameter */
@@ -51,10 +52,11 @@ export function defineAiTable(
 	const custom = customFields(createMockSchema());
 	for (const key of Object.keys(custom)) {
 		if (RESERVED_AI_FIELDS.has(key as any)) {
-			throw new Error(
-				`defineAiTable: custom field '${key}' conflicts with reserved AI field. ` +
-					`Reserved fields: ${[...RESERVED_AI_FIELDS].join(', ')}`,
-			);
+			throw new DelightError({
+				message: `defineAiTable: custom field '${key}' conflicts with a reserved AI field`,
+				code: 'RESERVED_FIELD',
+				detail: JSON.stringify({ field: key, reserved: [...RESERVED_AI_FIELDS] }),
+			});
 		}
 	}
 
@@ -121,10 +123,14 @@ export function defineAiConversationTable(
 		const custom = customFields(createMockSchema());
 		for (const key of Object.keys(custom)) {
 			if (RESERVED_CONVERSATION_FIELDS.has(key)) {
-				throw new Error(
-					`defineAiConversationTable: custom field '${key}' conflicts with reserved field. ` +
-						`Reserved fields: ${[...RESERVED_CONVERSATION_FIELDS].join(', ')}`,
-				);
+				throw new DelightError({
+					message: `defineAiConversationTable: custom field '${key}' conflicts with a reserved field`,
+					code: 'RESERVED_FIELD',
+					detail: JSON.stringify({
+						field: key,
+						reserved: [...RESERVED_CONVERSATION_FIELDS],
+					}),
+				});
 			}
 		}
 	}

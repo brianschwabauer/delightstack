@@ -8,11 +8,12 @@
  * compare the stored string lexicographically against UTC boundaries.
  *
  * Strip: the resized variants are fresh encodes from a decoded intermediate
- * and carry no EXIF/XMP/IPTC at all. The one encode path that preserves
- * metadata is the compressed 'original' (`keepMetadata()`), gated on
- * `compress_original && keep_original` — so a `keep_original: false` caller
- * gets variants with nothing to leak, and the flag must reach the container
- * (the boundary bug these tests hold shut).
+ * and carry no EXIF/XMP/IPTC at all. The compressed 'original' (gated on
+ * `compress_original && keep_original`) keeps only its ICC profile by
+ * default; `strip_original_metadata: false` is the one path that preserves
+ * EXIF/GPS (`keepMetadata()`). A `keep_original: false` caller gets variants
+ * with nothing to leak, and the flag must reach the container (the boundary
+ * bug these tests hold shut).
  */
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
@@ -166,7 +167,44 @@ describe('EXIF strip', () => {
 		}
 	});
 
-	it('keep_original:true is the deliberate exception — the compressed original keeps its EXIF', async () => {
+	it('keep_original:true strips EXIF/GPS/XMP from the compressed original by default, keeping its ICC profile and orientation', async () => {
+		// withMetadata keeps the fixture's EXIF (GPS included) and XMP
+		const jpeg = await sharp(await exifJpeg())
+			.withMetadata({ orientation: 6 })
+			.withIccProfile('p3')
+			.jpeg()
+			.toBuffer();
+		const input_meta = await sharp(jpeg).metadata();
+		expect(input_meta.exif).toBeDefined();
+		expect(input_meta.xmp).toBeDefined();
+		expect(input_meta.icc).toBeDefined();
+		expect(input_meta.orientation).toBe(6);
+
+		const result = await process(
+			jpeg.buffer.slice(
+				jpeg.byteOffset,
+				jpeg.byteOffset + jpeg.byteLength,
+			) as ArrayBuffer,
+			{
+				variants: TWO_VARIANTS,
+				compress_original: true,
+				keep_original: true,
+			},
+		);
+		const original = result.variants.find((variant) => variant.name === 'original');
+		expect(original).toBeDefined();
+		const out = await sharp(Buffer.from(original!.data)).metadata();
+		expect(out.exif).toBeUndefined();
+		expect(out.xmp).toBeUndefined();
+		expect(out.icc).toBeDefined();
+		// Orientation 6 (rotate 90°) is baked into the pixels: 64x48 → 48x64
+		expect(out.orientation ?? 1).toBe(1);
+		expect([original!.width, original!.height]).toEqual([48, 64]);
+		// The record still knows where the photo was taken
+		expect(result.metadata.gps_latitude).not.toBeNull();
+	});
+
+	it('strip_original_metadata:false is the deliberate exception — the compressed original keeps its EXIF', async () => {
 		const jpeg = await exifJpeg();
 		const result = await process(
 			jpeg.buffer.slice(
@@ -177,6 +215,7 @@ describe('EXIF strip', () => {
 				variants: TWO_VARIANTS,
 				compress_original: true,
 				keep_original: true,
+				strip_original_metadata: false,
 			},
 		);
 		const original = result.variants.find((variant) => variant.name === 'original');

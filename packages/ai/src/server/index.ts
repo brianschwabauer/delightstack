@@ -4,6 +4,7 @@ export {
 	type AiServerOptions,
 	type AiServer,
 	type AiMessageHandlerResult,
+	type AiMessageSession,
 } from './ai.server.js';
 export {
 	createAiGateway,
