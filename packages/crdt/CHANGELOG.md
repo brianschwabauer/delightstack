@@ -1,5 +1,12 @@
 # @delightstack/crdt
 
+## 0.5.1
+
+### Patch Changes
+
+- Updated dependencies [6bfd061]
+  - @delightstack/utilities@1.4.1
+
 ## 0.5.0
 
 ### Minor Changes
