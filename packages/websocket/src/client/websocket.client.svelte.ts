@@ -64,6 +64,32 @@ type WebsocketEventMap<
 
 type EventCallback<T = WebsocketMessage> = (message: T) => void;
 
+/**
+ * `url` with `query` merged into its search params. `undefined` values are
+ * skipped, and a param the query names replaces one the URL already has.
+ */
+function withQuery(
+	url: string,
+	query: Record<string, string | undefined> | undefined,
+): string {
+	const entries = Object.entries(query ?? {}).filter(
+		(entry): entry is [string, string] => entry[1] !== undefined,
+	);
+	if (entries.length === 0) return url;
+	let parsed: URL;
+	let relative = false;
+	try {
+		parsed = new URL(url);
+	} catch {
+		// A relative `url` override: resolve it only to edit its query.
+		parsed = new URL(url, 'ws://relative.invalid');
+		relative = true;
+	}
+	for (const [key, value] of entries) parsed.searchParams.set(key, value);
+	if (!relative) return parsed.toString();
+	return `${url.split('?')[0]}?${parsed.searchParams.toString()}`;
+}
+
 // ---------------------------------------------------------------------------
 // WebsocketClient
 // ---------------------------------------------------------------------------
@@ -180,8 +206,18 @@ export class WebsocketClient<
 	 * The room scopes the BroadcastChannel so different rooms are isolated.
 	 * Use an org_id for multi-tenant apps, or any string for custom rooms.
 	 * Safe to call multiple times — handles room switching automatically.
+	 *
+	 * `query` params are appended to the connection URL (dev, prod, and an
+	 * explicit `url`); `undefined` values are skipped. A WebSocket cannot send
+	 * headers, so this is how a tab names its org when two tabs are on two
+	 * orgs: `ws.connect(org_id, { query: { org: org_id } })` (the default auth
+	 * resolver reads `?org=`). The query belongs to the room: the connection is
+	 * keyed by room and shared by every tab on it, so give one room one query.
 	 */
-	async connect(room: string): Promise<void> {
+	async connect(
+		room: string,
+		options?: { query?: Record<string, string | undefined> },
+	): Promise<void> {
 		if (typeof window === 'undefined') return; // SSR guard
 
 		const channel_name = `ws:${room}`;
@@ -209,7 +245,8 @@ export class WebsocketClient<
 		//      configured port, with `room` and any `dev_query` appended
 		//      (Vite can't proxy WS upgrades, so we bypass it in dev)
 		//   3. prod → wss(s)://<host><path> derived from window.location
-		const url =
+		// The connect() `query` is appended to whichever it is.
+		const base_url =
 			this.#config.url ??
 			(() => {
 				const path = this.#config.path ?? '/api/websocket';
@@ -225,6 +262,7 @@ export class WebsocketClient<
 				const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 				return `${protocol}//${window.location.host}${path}`;
 			})();
+		const url = withQuery(base_url, options?.query);
 
 		this.#channel_name = channel_name;
 		this.#ever_connected = false;

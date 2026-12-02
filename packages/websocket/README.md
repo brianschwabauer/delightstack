@@ -267,13 +267,21 @@ All properties are Svelte 5 `$state`/`$derived` and trigger reactive updates in 
 
 | Method                  | Description                                                                            |
 | ----------------------- | -------------------------------------------------------------------------------------- |
-| `connect(room)`         | Connect to a room. Safe to call multiple times — handles room switching automatically. |
+| `connect(room, { query })` | Connect to a room. Safe to call multiple times — handles room switching automatically. `query` params are appended to the connection URL. |
 | `disconnect()`          | Disconnect and clean up. Event listeners are preserved for reconnection.               |
 | `destroy()`             | Full teardown — disconnects and removes all event listeners.                           |
 | `send(message)`         | Send a message to the server. Throws if not connected.                                 |
 | `on(event, callback)`   | Subscribe to an event. Returns an unsubscribe function.                                |
 | `once(event, callback)` | Subscribe to an event once. Auto-removes after first invocation.                       |
 | `databaseHooks()`       | Returns hooks for `DatabaseClientConfig.hooks` (real-time entity sync).                |
+
+`query` is appended to the URL in dev, in prod and to an explicit `url`; `undefined` values are skipped. A WebSocket cannot send headers, so this is how a tab names its org when two tabs are on two orgs. The default auth resolver reads `?org=`:
+
+```typescript
+await ws.connect(org_id, { query: { org: org_id } });
+```
+
+The query belongs to the room. The connection is keyed by room and shared by every tab on it, so give one room one query.
 
 ### Event listeners
 

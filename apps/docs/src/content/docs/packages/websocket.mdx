@@ -80,6 +80,19 @@ the connecting room.
 `ws.sessions` updates automatically from `session:list`, `session:connected`, and
 `session:disconnected` events.
 
+### Query params
+
+`connect(room, { query })` appends `query` to the connection URL, in dev and prod and to an
+explicit `url`. `undefined` values are skipped. A WebSocket cannot send headers, so this is how a
+tab names its org when two tabs are on two orgs (the default auth resolver reads `?org=`):
+
+```typescript
+await ws.connect(org_id, { query: { org: org_id } });
+```
+
+The query belongs to the room. The connection is keyed by room and shared by every tab on it, so
+give one room one query.
+
 <Aside type="tip">
 Combine with [Database](/packages/database/): pass `ws.databaseHooks()` to your `DatabaseClient` so
 entity changes broadcast to every connected client and keep local search indexes in sync.
