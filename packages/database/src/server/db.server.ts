@@ -15,6 +15,7 @@ import {
 import { prepareSql, SqlQueryFn } from './sql.helper.js';
 import { deepEqual } from 'fast-equals';
 import type { Database } from '../schema/schema.js';
+import type { CreateInput } from '../schema/table.js';
 import type { FileReference, VectorField } from '../schema/field-types.js';
 import type { DatabaseBroadcast } from '../contract.js';
 import { normalizeWhere } from '../search-query.js';
@@ -57,6 +58,178 @@ const LEGACY_JOURNAL_DROP_BATCH = 500;
 
 /** The `where` grammar's composite keys — containers, not field names. */
 const WHERE_COMPOSITE_KEYS = new Set(['and', 'or', 'not']);
+
+/**
+ * What a `list()` cursor carries: the ordering, a hash of the query it pages
+ * through, and where the page ended.
+ */
+interface ListCursor {
+	order: { field: string; direction: 'ASC' | 'DESC' }[];
+	/** {@link listQueryHash} of the request that minted it. */
+	query: string;
+	/** Rows to skip, for orderings a keyset cannot express. */
+	offset?: number;
+	/** The last row's value of each order field, for a keyset continuation. */
+	after?: Record<string, number>;
+}
+
+/** JSON with object keys sorted at every level: equal values, equal strings. */
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+	if (value !== null && typeof value === 'object') {
+		const entries = Object.entries(value)
+			.filter(([, entry]) => entry !== undefined)
+			.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+		return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`;
+	}
+	return JSON.stringify(value) ?? 'null';
+}
+
+/**
+ * A short, stable hash of everything in a `list()` request that decides which
+ * rows it pages through — not the position, and not `limit`, which may change
+ * between pages. A cursor carries it so that a request sending only the cursor
+ * (as callers did when cursors carried the whole query) is refused instead of
+ * paging through the unfiltered table. Not a security boundary: the cursor's
+ * rows always come from the request's own parameters.
+ */
+function listQueryHash(query: Record<string, unknown>, sparse: boolean): string {
+	const text = canonicalJson({
+		where: query.where,
+		term: query.term,
+		fields: query.fields,
+		facets: query.facets,
+		distinct_on: query.distinct_on,
+		vector: query.vector,
+		sparse,
+		highlight: query.highlight,
+		source: query.source,
+	});
+	// FNV-1a, twice with different offsets, for 64 bits.
+	let a = 0x811c9dc5;
+	let b = 0x01000193 ^ 0x9e3779b9;
+	for (let index = 0; index < text.length; index++) {
+		const code = text.charCodeAt(index);
+		a = Math.imul(a ^ code, 0x01000193);
+		b = Math.imul(b ^ code, 0x01000193);
+	}
+	return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+}
+
+/**
+ * Read a `list()` cursor back into a page position, checked against the
+ * ordering and the query hash of the request it arrived with.
+ *
+ * Throws a 400 for anything that is not a well-formed position, for a cursor
+ * minted under a different ordering (a position in one ordering is meaningless
+ * in another, and paging on regardless returns rows twice or not at all), and
+ * for a cursor minted for a different query.
+ */
+function decodeListCursor(
+	cursor: string,
+	order: ListCursor['order'],
+	query_hash: string,
+): { offset?: number; after?: Record<string, number> } {
+	const invalid = () =>
+		new DelightError({
+			message: 'Invalid cursor. Start again from the first page.',
+			status: 400,
+			code: 'invalid_cursor',
+		});
+	let decoded: unknown;
+	try {
+		decoded = JSON.parse(atob(cursor.replace(/-/g, '+').replace(/_/g, '/')));
+	} catch {
+		throw invalid();
+	}
+	if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) throw invalid();
+	const {
+		order: cursor_order,
+		query: cursor_query,
+		offset,
+		after,
+	} = decoded as Record<string, unknown>;
+	if (!Array.isArray(cursor_order) || typeof cursor_query !== 'string') throw invalid();
+	const same_order =
+		cursor_order.length === order.length &&
+		cursor_order.every((entry, index) => {
+			const item = entry as { field?: unknown; direction?: unknown } | null;
+			return (
+				item?.field === order[index].field &&
+				(item.direction === 'DESC' ? 'DESC' : 'ASC') === order[index].direction
+			);
+		});
+	if (!same_order) {
+		throw new DelightError({
+			message:
+				'The cursor belongs to a different ordering. Send the same `order` as the request that returned it.',
+			status: 400,
+			code: 'cursor_order_mismatch',
+		});
+	}
+	if (cursor_query !== query_hash) {
+		throw new DelightError({
+			message:
+				'The cursor belongs to a different query. Send the same `where`, `term`, `fields`, `facets`, `distinct_on`, `vector`, `sparse`, `highlight` and `source` as the request that returned it.',
+			status: 400,
+			code: 'cursor_query_mismatch',
+		});
+	}
+	if (typeof offset === 'number' && Number.isFinite(offset) && offset >= 0) {
+		return { offset };
+	}
+	if (after && typeof after === 'object' && !Array.isArray(after) && order.length > 0) {
+		const values: Record<string, number> = {};
+		for (const { field } of order) {
+			const value = (after as Record<string, unknown>)[field];
+			if (typeof value !== 'number' || !Number.isFinite(value)) throw invalid();
+			values[field] = value;
+		}
+		return { after: values };
+	}
+	throw invalid();
+}
+
+/**
+ * A SQLite constraint failure as the 409 it is, or the error unchanged.
+ *
+ * Unmapped, a duplicate value reaches the client as a 500 carrying SQLite's
+ * own text, which reads like a server fault and names the internal schema. The
+ * client needs to know which field clashed, nothing more.
+ */
+function constraintViolation(error: unknown): unknown {
+	if (DelightError.is(error)) return error;
+	const message =
+		error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+	// `UNIQUE constraint failed: post.slug` (composite: `post.a, post.b`), with
+	// `: SQLITE_CONSTRAINT` appended on workerd.
+	const unique = /UNIQUE constraint failed: ([^\s,:]+(?:, [^\s,:]+)*)/.exec(message);
+	if (unique) {
+		const fields = unique[1]
+			.split(', ')
+			.map((column) => column.slice(column.lastIndexOf('.') + 1));
+		return new DelightError({
+			message:
+				fields.length === 1
+					? `Another row already has this ${fields[0]}`
+					: `Another row already has this combination of ${fields.join(', ')}`,
+			status: 409,
+			code: 'unique_violation',
+			detail: fields.join(', '),
+			cause: error,
+		});
+	}
+	if (/FOREIGN KEY constraint failed/.test(message)) {
+		return new DelightError({
+			message:
+				'The write refers to a row that does not exist, or removes one that is still referenced',
+			status: 409,
+			code: 'foreign_key_violation',
+			cause: error,
+		});
+	}
+	return error;
+}
 
 /**
  * Rejects any query that tries to filter, order or search on a *carried* field.
@@ -157,6 +330,12 @@ const CHANGE_DRAIN_BATCH = 200;
  * happened to arrive next and could run it past the CPU limit.
  */
 const CHANGE_DRAIN_AUTO_BATCHES = 10;
+
+/**
+ * How far ahead of the Durable Object's clock a raw write's own `updated_at`
+ * may be and still be adopted — room for another machine's clock skew.
+ */
+const RAW_UPDATED_AT_SKEW_MS = 5000;
 
 /** The internal dedupe log every `{ op_id }` write is recorded in. */
 const OP_LOG_TABLE = '_op_log';
@@ -518,7 +697,7 @@ export interface ScopedDatabase<DatabaseConfig extends Record<string, Database.T
 		Type extends keyof DatabaseConfig & string,
 		Table extends DatabaseConfig[Type],
 		OutputData extends Database.Entity<Table>,
-		InputData extends Omit<OutputData, 'id' | 'created_at' | 'updated_at'>,
+		InputData extends CreateInput<Table>,
 	>(
 		entity_type: Type,
 		unsafe_data: InputData,
@@ -652,13 +831,6 @@ export type DatabaseServerTransaction<
 				id: string | number;
 				/** The data to update the entity with */
 				data: any;
-				/**
-				 * Write `.readonly()` columns too, instead of stripping them.
-				 * Only `revert()` sets this — it restores a state the row already
-				 * held, so the usual immutability guard would drop exactly the
-				 * columns it was asked to put back.
-				 */
-				allow_readonly?: boolean;
 			};
 	  }
 	| {
@@ -679,6 +851,27 @@ export type DatabaseServerTransaction<
 				bindings?: any[];
 			};
 	  };
+
+/**
+ * A transaction operation as the class runs it: the public shape plus the
+ * internal escape hatch `revert()` needs.
+ */
+type InternalTransactionOperation<DatabaseConfig extends Record<string, Database.Table>> =
+		| Exclude<DatabaseServerTransaction<DatabaseConfig>, { update: unknown }>
+		| {
+				update: Extract<
+					DatabaseServerTransaction<DatabaseConfig>,
+					{ update: unknown }
+				>['update'] & {
+					/**
+					 * Write `.readonly()` columns too, instead of stripping them.
+					 * Only `revert()` sets this — it restores a state the row already
+					 * held, so the usual immutability guard would drop exactly the
+					 * columns it was asked to put back.
+					 */
+					allow_readonly?: boolean;
+				};
+		  };
 
 /** A websocket entity-change notification held back until its batch commits. */
 interface DeferredBroadcast {
@@ -968,6 +1161,14 @@ export interface DatabaseServerOptions {
 	 * it. See `Migration` for the contract.
 	 */
 	migrations?: Migration[];
+	/**
+	 * Whether websocket entity-change broadcasts carry the entity's `data`.
+	 * Defaults to `true`. With `false` a broadcast carries `action`,
+	 * `entity_type`, `id` and `sparse` only, and clients refetch the entity
+	 * themselves, through the read path and its hooks. Turn it off when
+	 * read hooks hide rows from some members of the websocket room.
+	 */
+	broadcast_data?: boolean;
 }
 
 /** One way the live database differs from the declared schema. */
@@ -1086,7 +1287,7 @@ export type DatabaseStub<
 		Type extends keyof DatabaseConfig & string,
 		Table extends DatabaseConfig[Type],
 		OutputData extends Database.Entity<Table>,
-		InputData extends Omit<OutputData, 'id' | 'created_at' | 'updated_at'>,
+		InputData extends CreateInput<Table>,
 	>(
 		entity_type: Type,
 		unsafe_data: InputData,
@@ -1143,6 +1344,30 @@ export type DatabaseStub<
 	migrationStatus(): Promise<MigrationStatus>;
 	checkMigrations(): Promise<{ id: string; ok: boolean; error?: string }[]>;
 	databaseSize(): Promise<number>;
+	history(
+		entity_type: keyof DatabaseConfig & string,
+		id: string | number,
+		options?: HistoryOptions,
+	): Promise<ChangeLogEntry[]>;
+	changesSince(
+		timestamp: number,
+		options?: ChangesSinceOptions,
+	): Promise<ChangeLogEntry[]>;
+	operationChanges(
+		operation_id: string,
+		options?: OperationChangesOptions,
+	): Promise<ChangeLogEntry[]>;
+	revert(
+		change_id: string,
+		options?: RevertOptions,
+	): Promise<Record<string, unknown> | undefined>;
+	revertOperation(operation_id: string, options?: RevertOptions): Promise<number>;
+	appliedOperation(op_id: string): Promise<AppliedOperation | undefined>;
+	pendingFileDeletions(
+		options?: PendingFileDeletionsOptions,
+	): Promise<PendingFileDeletion[]>;
+	releaseFileDeletion(id: string): Promise<boolean>;
+	releaseFileDeletions(ids: readonly string[]): Promise<number>;
 	getMeta(): Promise<Meta>;
 	setMeta(data: Meta): Promise<void>;
 	destroy(): Promise<void>;
@@ -1298,6 +1523,7 @@ export class DatabaseServer<
 		options?: DatabaseServerOptions,
 	) {
 		super(ctx, env);
+		this.#broadcast_data = options?.broadcast_data !== false;
 
 		// NOTE on foreign key enforcement: unlike vanilla SQLite (where `PRAGMA foreign_keys`
 		// defaults to OFF), Durable Object SQLite is compiled by workerd with
@@ -1703,7 +1929,9 @@ export class DatabaseServer<
 				`${JSON_CLEAR_TRIGGER_PREFIX}%`,
 			)
 			.toArray()) {
-			this.ctx.storage.sql.exec(`DROP TRIGGER IF EXISTS ${quoteIdentifier(String(row.name))};`);
+			this.ctx.storage.sql.exec(
+				`DROP TRIGGER IF EXISTS ${quoteIdentifier(String(row.name))};`,
+			);
 		}
 	}
 
@@ -1719,7 +1947,10 @@ export class DatabaseServer<
 	/** Whether a table exists right now (the schema pass can be held back). */
 	private liveTableExists(table_name: string): boolean {
 		return !this.ctx.storage.sql
-			.exec(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ? LIMIT 1;`, table_name)
+			.exec(
+				`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ? LIMIT 1;`,
+				table_name,
+			)
 			.next().done;
 	}
 
@@ -1917,7 +2148,9 @@ export class DatabaseServer<
 					`%${column}%`,
 				)
 				.toArray()) {
-				this.ctx.storage.sql.exec(`DROP INDEX IF EXISTS ${quoteIdentifier(String(index.name))};`);
+				this.ctx.storage.sql.exec(
+					`DROP INDEX IF EXISTS ${quoteIdentifier(String(index.name))};`,
+				);
 			}
 			this.ctx.storage.sql.exec(
 				`ALTER TABLE ${quoteIdentifier(table_name)} DROP COLUMN ${quoteIdentifier(column)};`,
@@ -1961,7 +2194,11 @@ export class DatabaseServer<
 				const words_per_document =
 					row.documents > 0 ? Math.round((row.entries / row.documents) * 10) / 10 : 0;
 				const warnings: string[] = [];
-				if (row.words >= 200 && row.single_use_words / row.words > 0.6 && words_per_document <= 12) {
+				if (
+					row.words >= 200 &&
+					row.single_use_words / row.words > 0.6 &&
+					words_per_document <= 12
+				) {
 					warnings.push(
 						`${Math.round((row.single_use_words / row.words) * 100)}% of its ${row.words} words occur in one document only, which is what ids, keys, codes and URLs look like as text. If nobody types words from it into search, make it .keyword() (exact match) or .carried().`,
 					);
@@ -2004,9 +2241,13 @@ export class DatabaseServer<
 		const referenced_tables = new Set<string>();
 		for (const entity_type of Object.keys(this.config)) {
 			for (const fk of Object.values(
-				(this.config[entity_type]?.config?.foreign_keys ?? {}) as Record<string, { table?: string }>,
+				(this.config[entity_type]?.config?.foreign_keys ?? {}) as Record<
+					string,
+					{ table?: string }
+				>,
 			)) {
-				if (fk?.table && fk.table !== entity_type) referenced_tables.add(this.sanitize(fk.table));
+				if (fk?.table && fk.table !== entity_type)
+					referenced_tables.add(this.sanitize(fk.table));
 			}
 		}
 		for (const entity_type of Object.keys(this.config)) {
@@ -2438,7 +2679,10 @@ export class DatabaseServer<
 					if (existing === null || existing > now) return this.ctx.storage.setAlarm(now);
 				})
 				.catch((error) =>
-					console.error('[DatabaseServer] failed to arm the change-capture alarm:', error),
+					console.error(
+						'[DatabaseServer] failed to arm the change-capture alarm:',
+						error,
+					),
 				);
 		}
 		return caught_up;
@@ -2469,7 +2713,8 @@ export class DatabaseServer<
 					)
 					.next()?.value as { updated_at?: number } | undefined;
 				if (broadcast.action === 'deleted') return row === undefined;
-				const stamped = (broadcast.data as { updated_at?: number } | undefined)?.updated_at;
+				const stamped = (broadcast.data as { updated_at?: number } | undefined)
+					?.updated_at;
 				return row !== undefined && row.updated_at === stamped;
 			});
 			this.#flushBroadcasts(committed);
@@ -2553,9 +2798,12 @@ export class DatabaseServer<
 		// cursor), so the value survives only when it is ahead of every
 		// timestamp already handed out; anything at or below that would sit
 		// under a client's cursor and never sync, and gets a fresh one instead.
+		// A value from the future is cut back to now (plus a little skew): the
+		// clock would adopt it, and every later write of the type would then be
+		// stamped after it, so one bad raw write would move the clock for good.
 		const proposed =
 			row && change.stamped && typeof row.updated_at === 'number' && row.updated_at > 0
-				? row.updated_at
+				? Math.min(row.updated_at, Date.now() + RAW_UPDATED_AT_SKEW_MS)
 				: now.getTime();
 		// A type that indexes nothing is counted here, from the row itself:
 		// whether it exists now, and whether it did before the run.
@@ -3400,7 +3648,26 @@ export class DatabaseServer<
 	): T {
 		this.ensureOpLog();
 		const replay = this.readOpLog(op_id);
-		if (replay) return replay.result as T;
+		if (replay) {
+			// A replay is the same write sent again. The same id on a different
+			// write is a client bug (or an id guessed to read someone else's
+			// result), and handing back the recorded result would answer it with
+			// another write's row while silently dropping this one.
+			const same_operation =
+				replay.kind === kind &&
+				(replay.table ?? undefined) === (entity_type ?? undefined) &&
+				(entity_id === undefined ||
+					replay.entity_id === undefined ||
+					replay.entity_id === String(entity_id));
+			if (!same_operation) {
+				throw new DelightError({
+					message: `Operation id ${op_id} was already used for a different write`,
+					status: 409,
+					code: 'operation_id_conflict',
+				});
+			}
+			return replay.result as T;
+		}
 		return this.batch(() => {
 			const result = run();
 			const recorded_id =
@@ -3588,7 +3855,13 @@ export class DatabaseServer<
 				const reference = this.asFileReference(readFieldPath(version, field));
 				if (!reference || reference.key === kept || queued.has(reference.key)) continue;
 				queued.add(reference.key);
-				this.enqueueFileDeletion(entity_type, entity_id, reference, meta.store, deleted_at);
+				this.enqueueFileDeletion(
+					entity_type,
+					entity_id,
+					reference,
+					meta.store,
+					deleted_at,
+				);
 			}
 		}
 	}
@@ -3657,11 +3930,15 @@ export class DatabaseServer<
 	 * from. So the queue is written here, and drained there:
 	 *
 	 * ```ts
+	 * const stores: Record<string, R2Bucket> = { MEDIA: env.MEDIA };
 	 * for (const pending of db.pendingFileDeletions({ limit: 100 })) {
-	 *   await env[pending.store].delete(pending.key);
+	 *   await stores[pending.store]?.delete(pending.key);
 	 *   db.releaseFileDeletion(pending.id);
 	 * }
 	 * ```
+	 *
+	 * `store` can come from a client-written reference, so it is looked up in a
+	 * map of the stores the app uses, never used to index `env` directly.
 	 *
 	 * Delete first, release second: a crash in between re-delivers the row, and
 	 * deleting an already-deleted object is a no-op in every store worth using.
@@ -3732,21 +4009,29 @@ export class DatabaseServer<
 	}
 
 	/**
-	 * Release a whole drained page in one statement — the batch form of
+	 * Release a whole drained page in one transaction — the batch form of
 	 * {@link DatabaseServer.releaseFileDeletion}. Returns how many rows went.
 	 */
 	releaseFileDeletions(ids: readonly string[]): number {
 		this.assertFileGC();
 		const wanted = ids.filter(Boolean);
 		if (wanted.length === 0) return 0;
-		const placeholders = wanted.map(() => '?').join(', ');
-		const removed = this.ctx.storage.sql
-			.exec(
-				`DELETE FROM ${quoteIdentifier(FILE_GC_TABLE)} WHERE id IN (${placeholders}) RETURNING id;`,
-				...wanted,
-			)
-			.toArray();
-		return removed.length;
+		// Durable Object SQLite binds at most 100 parameters per statement, and a
+		// drained page can be up to 1000 rows long.
+		const CHUNK = 90;
+		return this.ctx.storage.transactionSync(() => {
+			let removed = 0;
+			for (let start = 0; start < wanted.length; start += CHUNK) {
+				const chunk = wanted.slice(start, start + CHUNK);
+				removed += this.ctx.storage.sql
+					.exec(
+						`DELETE FROM ${quoteIdentifier(FILE_GC_TABLE)} WHERE id IN (${chunk.map(() => '?').join(', ')}) RETURNING id;`,
+						...chunk,
+					)
+					.toArray().length;
+			}
+			return removed;
+		});
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -4551,7 +4836,10 @@ export class DatabaseServer<
 		// time, its token cap decides what is indexed.
 		const max_tokens = Object.entries(table.field_options ?? {})
 			.filter(([, options]) => options.max_tokens !== undefined)
-			.map(([field, options]) => [field, options.max_tokens === Infinity ? 'all' : options.max_tokens])
+			.map(([field, options]) => [
+				field,
+				options.max_tokens === Infinity ? 'all' : options.max_tokens,
+			])
 			.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
 		return JSON.stringify({
 			schema: table.schema,
@@ -5173,8 +5461,10 @@ export class DatabaseServer<
 		const url = new URL(request.url);
 		// The RPC dispatcher can invoke ANY public method, including exec()
 		// (arbitrary SQL) and destroy(). It exists only for local development
-		// tooling and must never be reachable in production.
-		if (!this.env.DEV) {
+		// tooling and must never be reachable in production. Only an explicit
+		// true counts: wrangler `vars` are strings, and "false" is truthy.
+		const dev: unknown = this.env.DEV;
+		if (dev !== true && dev !== 'true') {
 			return new Response(JSON.stringify({ message: 'Not found', status: 404 }), {
 				status: 404,
 				headers: { 'content-type': 'application/json' },
@@ -5325,7 +5615,21 @@ export class DatabaseServer<
 		};
 		const op_id = options?.op_id?.trim();
 		if (!op_id) return run();
-		return this.deduplicate<OutputData>(op_id, 'create', entity_type, undefined, run);
+		// A client-minted key names the row up front, so a replay can be checked
+		// against it; a server-minted one is only known after the first write.
+		const primary_key = this.config[entity_type]?.config?.primary_key || 'id';
+		const supplied_id = options?.preserve_id
+			? (unsafe_data as Record<string, unknown>)[primary_key]
+			: undefined;
+		return this.deduplicate<OutputData>(
+			op_id,
+			'create',
+			entity_type,
+			typeof supplied_id === 'string' || typeof supplied_id === 'number'
+				? supplied_id
+				: undefined,
+			run,
+		);
 	}
 
 	/**
@@ -5345,7 +5649,7 @@ export class DatabaseServer<
 		options?: InternalWriteOptions,
 	): OutputData {
 		const run = (): OutputData => {
-			const [result] = this.transaction(
+			const [result] = this.runTransaction(
 				[
 					{
 						update: {
@@ -5487,105 +5791,92 @@ export class DatabaseServer<
 				status: 400,
 			});
 		}
-		let sparse = raw_query.sparse ?? true;
-		let previous_cursor_data: Omit<Database.SearchQuery<Table>, 'cursor'> | undefined;
-		if (raw_query.cursor) {
-			try {
-				previous_cursor_data = JSON.parse(
-					atob(raw_query.cursor.replace(/-/g, '+').replace(/_/g, '/')),
-				);
-				if (previous_cursor_data) {
-					delete (previous_cursor_data as any)['cursor'];
-					if (raw_query.sparse === undefined) {
-						sparse = previous_cursor_data.sparse ?? true;
-					}
-				}
-			} catch {
-				/* intentionally empty: malformed cursor falls back to raw_query */
-			}
-		}
-		const base_query = previous_cursor_data || raw_query;
+		const sparse = raw_query.sparse ?? true;
 
 		// Relevance queries (a search term or a vector) rank by score when no
 		// explicit order is given — an empty order[] is the engine's score path.
 		// Only plain browse queries get the recency default; injecting it into a
 		// term search would silently override BM25/boost ranking with updated_at.
 		const has_relevance =
-			!!(base_query.term as string | undefined)?.trim() || !!base_query.vector;
+			!!(raw_query.term as string | undefined)?.trim() || !!raw_query.vector;
+		const order: { field: string; direction: 'ASC' | 'DESC' }[] = (
+			(raw_query.order as { field: string; direction?: 'ASC' | 'DESC' }[] | undefined) ??
+			(has_relevance ? [] : [{ field: 'updated_at', direction: 'DESC' as const }])
+		).map(({ field, direction }) => ({
+			field,
+			direction: direction === 'DESC' ? 'DESC' : 'ASC',
+		}));
+
+		// SECURITY: a cursor is unsigned, attacker-forgeable base64, so it carries
+		// the page position and nothing else. Every other parameter — `where`,
+		// `limit`, `fields`, `highlight`, `facets`, `vector`, … — comes from this
+		// request, after any `beforeList` hook rewrote it; a cursor that carried
+		// them would let a caller replace what the hook decided. The ordering it
+		// was minted under must match this request's, or the position means
+		// nothing here, and so must the query (a hash of it rides in the cursor),
+		// so a caller sending the cursor alone is refused rather than handed the
+		// next page of the unfiltered table.
+		const query_hash = listQueryHash(raw_query as Record<string, unknown>, sparse);
+		const position = raw_query.cursor
+			? decodeListCursor(raw_query.cursor as string, order, query_hash)
+			: undefined;
+
 		// DoS clamps: `tolerance` drives a Levenshtein scan over the token
 		// dictionary and `offset` forces the engine to materialize/skip that many
 		// entries — both are attacker-reachable numbers, so both get hard ceilings.
-		const raw_tolerance = (base_query as { tolerance?: unknown }).tolerance;
+		const raw_tolerance = (raw_query as { tolerance?: unknown }).tolerance;
 		const tolerance =
 			typeof raw_tolerance === 'number' && Number.isFinite(raw_tolerance)
 				? Math.min(3, Math.max(0, Math.trunc(raw_tolerance)))
 				: undefined;
-		const raw_offset = (base_query as { offset?: unknown }).offset;
+		const raw_offset = position
+			? position.offset
+			: (raw_query as { offset?: unknown }).offset;
 		const offset =
 			typeof raw_offset === 'number' && Number.isFinite(raw_offset)
 				? Math.min(100_000, Math.max(0, Math.trunc(raw_offset)))
 				: undefined;
 		// Carried fields are absent from `index_schema`, so every surface below
 		// would reject them as "unknown". Catch them here instead, with an error
-		// that names the real reason. Both the caller's query and a (forgeable)
-		// cursor's are checked — `base_query` is whichever of the two is in play.
+		// that names the real reason.
 		assertNotCarried(table.config.carried_fields, raw_query as never);
-		assertNotCarried(table.config.carried_fields, base_query as never);
 
 		// Accept plain-value where shorthands (`{folder: 'inbox'}`) on enum and
 		// number fields, normalizing them into operation objects.
 		let where = normalizeWhere(
-			base_query.where as Record<string, unknown> | undefined,
+			raw_query.where as Record<string, unknown> | undefined,
 			table.config.index_schema as Record<string, unknown>,
 		);
-		// SECURITY: a cursor is unsigned, attacker-forgeable base64 — it must
-		// never be able to *widen* the caller's query. A route-level `beforeList`
-		// hook injects row-level restrictions into `raw_query.where` (the
-		// documented auth pattern), so whenever both a cursor and a caller `where`
-		// are present the caller's restriction is ANDed back in. Re-ANDing a
-		// clause the cursor already carries is an idempotent restriction, so
-		// legitimate keyset cursors (which wrap the original where in an `and`
-		// list) paginate identically — and the flatten/dedupe below keeps a
-		// well-formed cursor's `where` from growing page over page.
-		if (previous_cursor_data && raw_query.where) {
-			const caller_where = normalizeWhere(
-				raw_query.where as Record<string, unknown>,
-				table.config.index_schema as Record<string, unknown>,
-			) as Record<string, unknown>;
-			const cursor_where = where as Record<string, unknown> | undefined;
-			if (!cursor_where || Object.keys(cursor_where).length === 0) {
-				where = caller_where;
-			} else if (
-				Object.keys(cursor_where).length === 1 &&
-				Array.isArray(cursor_where.and)
-			) {
-				// The keyset-cursor shape: `{and: [original_where, keyset...]}`.
-				// Append the caller's restriction unless an identical clause is
-				// already in the list (the normal page-2+ case).
-				const caller_json = JSON.stringify(caller_where);
-				if (!cursor_where.and.some((clause) => JSON.stringify(clause) === caller_json)) {
-					where = { and: [...cursor_where.and, caller_where] };
-				}
-			} else if (JSON.stringify(cursor_where) !== JSON.stringify(caller_where)) {
-				where = { and: [cursor_where, caller_where] };
-			}
+		// A keyset position continues after the previous page's last row: one
+		// strictly-after clause per order field, ANDed onto the request's own
+		// `where`, so it can only ever narrow it.
+		if (position?.after) {
+			const keyset = order.map(({ field, direction }) => ({
+				[field]:
+					direction === 'ASC'
+						? { gt: position.after![field] }
+						: { lt: position.after![field] },
+			}));
+			where = (
+				where && Object.keys(where).length > 0
+					? { and: [where, ...keyset] }
+					: { and: keyset }
+			) as typeof where;
 		}
 		const query = {
-			order: has_relevance ? [] : [{ field: 'updated_at', direction: 'DESC' }],
-			...base_query,
+			...raw_query,
+			order,
 			where: where as never,
-			term: base_query.term,
+			term: raw_query.term,
 			tolerance,
 			offset,
 			cursor: undefined,
 			sparse,
 			limit: Math.max(
 				1,
-				Math.min(base_query.limit || (sparse ? 100 : 10), sparse ? 5000 : 100),
+				Math.min(raw_query.limit || (sparse ? 100 : 10), sparse ? 5000 : 100),
 			),
 		} satisfies Database.SearchQuery<Table>;
-		// A cursor minted before `q` left the typed API can still carry it — drop it
-		// so it never round-trips back into a freshly generated cursor.
 		delete (query as { q?: string }).q;
 		query.order.forEach(({ field }) => {
 			if (!table.config.sortable_fields.includes(field)) {
@@ -5596,56 +5887,36 @@ export class DatabaseServer<
 			}
 		});
 
-		/** Generates a cursor based on the last item in the query result list */
+		/**
+		 * The cursor for the page after this one: the ordering plus where the
+		 * page ended — a keyset (`after`) when every order field is a plain
+		 * number the last row has, an offset otherwise.
+		 */
 		const generateCursor = (last_item: any, offset?: number) => {
 			if (!last_item) return;
-			let where = structuredClone(query.where) || {};
 			const use_offset =
 				query.offset !== undefined ||
 				!query.order?.length ||
 				query.order.some(
 					({ field }) =>
 						// Using 'where' clauses for pagination is not supported for non-scalar types
-						((table.config.index_schema as Record<string, unknown>)[field] !== 'number' &&
-							(table.config.index_schema as Record<string, unknown>)[field] !==
-								'number[]') ||
+						(table.config.index_schema as Record<string, unknown>)[field] !== 'number' ||
 						// Check to make sure the fields aren't using the 'dot' notation for nested fields
 						!!field.match(/[^a-z0-9_]/gi) ||
 						// Check to make sure the last item has a value for the order field
 						last_item[field] === undefined ||
 						last_item[field] === null,
 				);
-			if (use_offset) {
-				return btoa(JSON.stringify({ ...query, cursor: undefined, offset }))
-					.replace(/\+/g, '-')
-					.replace(/\//g, '_');
-			}
-			// Use where clauses to create the cursor for pagination instead of offsets
-			// because offsets are less efficient for large datasets
-			query.order.forEach(({ field, direction }) => {
-				if (!('and' in where)) {
-					const previous_where = structuredClone(where);
-					(where as any) = {};
-					(where as any).and = [previous_where];
-				}
-				const existing_clause_index = (where as any).and.findIndex(
-					(clause: any) => !!clause[field] && !clause[field]?.between,
-				);
-				const value = last_item[field] || 0;
-				if (existing_clause_index === -1) {
-					(where as any).and.push({
-						[field]: direction === 'ASC' ? { gt: value } : { lt: value },
-					});
-				} else {
-					(where as any).and[existing_clause_index][field] =
-						direction === 'ASC' ? { gt: value } : { lt: value };
-				}
-			});
-			return btoa(
-				JSON.stringify({ ...query, where, cursor: undefined, offset: undefined }),
-			)
-				.replace(/\+/g, '-')
-				.replace(/\//g, '_');
+			const payload: ListCursor = use_offset
+				? { order: query.order, query: query_hash, offset: offset ?? 0 }
+				: {
+						order: query.order,
+						query: query_hash,
+						after: Object.fromEntries(
+							query.order.map(({ field }) => [field, Number(last_item[field]) || 0]),
+						),
+					};
+			return btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_');
 		};
 
 		// The driver answers the whole query from SQL + the postings tables (§7.5).
@@ -5824,22 +6095,33 @@ export class DatabaseServer<
 				.toArray();
 
 		// The same window on the deletion timeline, bounded IN SQL: the
-		// `(entity_type, deleted_at)` index serves exactly the rows in range.
-		// Fetching every tombstone (up to TOMBSTONE_CAP) and filtering here
-		// used to bill up to 10k row reads per sync page on delete-heavy
-		// tables — Cloudflare charges DO SQLite per row scanned.
+		// `(entity_type, deleted_at)` index serves exactly the rows in range,
+		// in timeline order, and only as many as the page can use. Fetching
+		// every tombstone (up to TOMBSTONE_CAP) used to bill up to 10k row
+		// reads per sync page on delete-heavy tables — Cloudflare charges DO
+		// SQLite per row scanned.
 		const tombstone_bounds = windowBounds('deleted_at');
-		const tombstones = this.ctx.storage.sql
-			.exec(
-				`SELECT doc_id, deleted_at FROM search_tombstones INDEXED BY search_tombstones_by_time WHERE entity_type = ? AND ${tombstone_bounds.sql};`,
-				entity_type,
-				...tombstone_bounds.params,
-			)
-			.toArray();
+		const fetchTombstones = (fetch_limit: number) =>
+			this.ctx.storage.sql
+				.exec(
+					`SELECT doc_id, deleted_at FROM search_tombstones INDEXED BY search_tombstones_by_time WHERE entity_type = ? AND ${tombstone_bounds.sql} ORDER BY "deleted_at" ${direction}, "doc_id" ${direction} LIMIT ${Math.max(1, Math.trunc(fetch_limit))};`,
+					entity_type,
+					...tombstone_bounds.params,
+				)
+				.toArray();
 
 		type Change = { ts: number; deleted_id?: string; row?: Record<string, unknown> };
-		let fetch_limit = limit + 1;
-		let rows = fetchDocs(fetch_limit);
+		// Both timelines are read `limit + 1` deep and merged. Each read is a
+		// prefix of its timeline, so whatever it left unread sits at or past
+		// its last row's timestamp — and the first `limit` merged changes can
+		// never reach past that. The one unsafe case is a page that ends ON a
+		// truncated read's last timestamp: unread rows may share it, and the
+		// next page starts strictly after it, so they would be skipped for
+		// good. That read is widened until the page's cut-off is settled.
+		let row_limit = limit + 1;
+		let tombstone_limit = limit + 1;
+		let rows = fetchDocs(row_limit);
+		let tombstones = fetchTombstones(tombstone_limit);
 		let included: Change[];
 		for (;;) {
 			const changes: Change[] = [];
@@ -5859,9 +6141,22 @@ export class DatabaseServer<
 				if (changes[i].ts !== included[included.length - 1]?.ts) break;
 				included.push(changes[i]);
 			}
-			if (included.length < changes.length || rows.length < fetch_limit) break;
-			fetch_limit *= 2;
-			rows = fetchDocs(fetch_limit);
+			const cut_off = included[included.length - 1]?.ts;
+			const rows_unsettled =
+				rows.length >= row_limit &&
+				(Number(rows[rows.length - 1].updated_at) || 0) === cut_off;
+			const tombstones_unsettled =
+				tombstones.length >= tombstone_limit &&
+				(Number(tombstones[tombstones.length - 1].deleted_at) || 0) === cut_off;
+			if (!rows_unsettled && !tombstones_unsettled) break;
+			if (rows_unsettled) {
+				row_limit *= 2;
+				rows = fetchDocs(row_limit);
+			}
+			if (tombstones_unsettled) {
+				tombstone_limit *= 2;
+				tombstones = fetchTombstones(tombstone_limit);
+			}
 		}
 
 		const deleted: (string | number)[] = [];
@@ -6046,14 +6341,22 @@ export class DatabaseServer<
 		operations: DatabaseServerTransaction<DatabaseConfig>[],
 		options?: WriteOptions,
 	): DatabaseServerTransactionResult<DatabaseConfig>[] {
+		return this.runTransaction(operations, options);
+	}
+
+	/** {@link transaction}, accepting the internal operation shape too. */
+	private runTransaction(
+		operations: InternalTransactionOperation<DatabaseConfig>[],
+		options?: WriteOptions,
+	): DatabaseServerTransactionResult<DatabaseConfig>[] {
 		const op_id = options?.op_id?.trim();
 		if (op_id) {
 			return this.deduplicate(op_id, 'transaction', undefined, undefined, () =>
-				this.transaction(operations, { ...options, op_id: undefined }),
+				this.runTransaction(operations, { ...options, op_id: undefined }),
 			);
 		}
 		if (this.hasWriteScope(options)) {
-			return this.withWriteScope(options, () => this.transaction(operations));
+			return this.withWriteScope(options, () => this.runTransaction(operations));
 		}
 		if (!operations || !Array.isArray(operations) || operations.length === 0) return [];
 		// Earlier raw writes first, so the inline write path reads (and the
@@ -6532,7 +6835,7 @@ export class DatabaseServer<
 			// Inside a batch the outer call owns rollback handling (its transaction
 			// may still roll back writes this one committed).
 			if (!batch && touched.wrote) this.#dropStaleDictionaryCache();
-			throw error;
+			throw constraintViolation(error);
 		}
 
 		// After commit: the queue rows are durable now, so the (async) alarm ask
@@ -6582,6 +6885,9 @@ export class DatabaseServer<
 	 */
 	#batch_state: { wrote: boolean; broadcasts: DeferredBroadcast[] } | null = null;
 
+	/** The `broadcast_data` constructor option: whether broadcasts carry `data`. */
+	#broadcast_data = true;
+
 	#flushBroadcasts(broadcasts: DeferredBroadcast[]): void {
 		if (!broadcasts.length) return;
 		try {
@@ -6591,7 +6897,7 @@ export class DatabaseServer<
 				action: b.action,
 				entity_type: b.entity_type,
 				id: b.id,
-				data: b.data,
+				data: this.#broadcast_data ? b.data : undefined,
 				// The broadcast `sparse` document is a sync page of one: clients
 				// index it verbatim, so it carries the same §7.0 vector strip.
 				sparse: b.sparse ? this.toSyncDocument(b.entity_type, b.sparse) : b.sparse,

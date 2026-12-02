@@ -137,7 +137,9 @@ describe('upgrading a live database', () => {
 			expect(status.failed[0]).toMatchObject({ id: '0001_bad' });
 			expect(status.failed[0].error).toMatch(/no_such_table/);
 			// Rolled back, and the database still answers
-			expect((v2.get('deal', deal.id as string) as Record<string, unknown>).notes).toBeUndefined();
+			expect(
+				(v2.get('deal', deal.id as string) as Record<string, unknown>).notes,
+			).toBeUndefined();
 			// Fixed in the next deploy: applied on the next wake
 			const v3 = boot(db, { deal: dealV1 }, [
 				{ id: '0001_bad', up: (m) => m.exec(`UPDATE deal SET notes = 'fixed'`) },
@@ -148,7 +150,9 @@ describe('upgrading a live database', () => {
 				pending: [],
 				failed: [],
 			});
-			expect((v3.get('deal', deal.id as string) as Record<string, unknown>).notes).toBe('fixed');
+			expect((v3.get('deal', deal.id as string) as Record<string, unknown>).notes).toBe(
+				'fixed',
+			);
 		});
 	});
 
@@ -210,7 +214,9 @@ describe('rebuildTable', () => {
 			expect(v2.exec(`SELECT label, code FROM tag`)).toEqual([
 				{ label: 'hot', code: 'H' },
 			]);
-			expect(() => v2.create('tag', { label: 'dup', code: 'H' })).toThrow(/UNIQUE/);
+			expect(() => v2.create('tag', { label: 'dup', code: 'H' })).toThrowError(
+				expect.objectContaining({ status: 409, code: 'unique_violation' }),
+			);
 			expect(v2.schemaReport().drift).toEqual([]);
 		});
 	});
@@ -270,7 +276,9 @@ describe('checkMigrations (preflight)', () => {
 			expect(checks[1]).toMatchObject({ id: '0002_would_fail', ok: false });
 			expect(checks[1].error).toMatch(/NOT NULL/);
 			// Nothing kept
-			expect((v2.get('deal', deal.id as string) as Record<string, unknown>).notes).toBeUndefined();
+			expect(
+				(v2.get('deal', deal.id as string) as Record<string, unknown>).notes,
+			).toBeUndefined();
 			expect(v2.schemaReport().pending_changes).toBe(0);
 		});
 	});
@@ -285,7 +293,11 @@ describe('a migration the additive pass could get in the way of', () => {
 	it('a preflight rename dry-runs clean, then applies', async () => {
 		await runInDurableObject(stub(), (db: BareDatabase) => {
 			const v1 = boot(db, { deal: dealV1 });
-			const deal = v1.create('deal', { address: '1 Main', notes: 'keep me', status: 'draft' });
+			const deal = v1.create('deal', {
+				address: '1 Main',
+				notes: 'keep me',
+				status: 'draft',
+			});
 			// Deploy 1: shipped as preflight. The schema pass must not add `memo`.
 			const shipped = boot(db, { deal: dealV2 }, [{ ...rename, preflight: true }]);
 			expect(shipped.checkMigrations()).toEqual([{ id: '0001_rename_notes', ok: true }]);
@@ -296,16 +308,20 @@ describe('a migration the additive pass could get in the way of', () => {
 				pending: [],
 				failed: [],
 			});
-			expect((applied.get('deal', deal.id as string) as Record<string, unknown>).memo).toBe(
-				'keep me',
-			);
+			expect(
+				(applied.get('deal', deal.id as string) as Record<string, unknown>).memo,
+			).toBe('keep me');
 		});
 	});
 
 	it('a rename that failed once applies when retried', async () => {
 		await runInDurableObject(stub(), (db: BareDatabase) => {
 			const v1 = boot(db, { deal: dealV1 });
-			const deal = v1.create('deal', { address: '1 Main', notes: 'keep me', status: 'draft' });
+			const deal = v1.create('deal', {
+				address: '1 Main',
+				notes: 'keep me',
+				status: 'draft',
+			});
 			const broken = boot(db, { deal: dealV2 }, [
 				{
 					id: '0001_rename_notes',
@@ -323,9 +339,9 @@ describe('a migration the additive pass could get in the way of', () => {
 				'keep me',
 			);
 			// `memo` was not added a second time, and nothing else is missing
-			expect(
-				fixed.schemaReport().drift.filter((d) => d.kind !== 'nullability'),
-			).toEqual([]);
+			expect(fixed.schemaReport().drift.filter((d) => d.kind !== 'nullability')).toEqual(
+				[],
+			);
 		});
 	});
 });
@@ -343,9 +359,11 @@ describe('alterColumn on a column search indexes inside', () => {
 				{ id: '0001_swap', up: (m) => m.alterColumn('listing', 'address') },
 			]);
 			expect(v2.migrationStatus().applied).toEqual(['0001_swap']);
-			const hits = (v2.list('listing', { where: { 'address.city': 'Hays' } } as never) as {
-				hits: { id: string }[];
-			}).hits.map((hit) => hit.id);
+			const hits = (
+				v2.list('listing', { where: { 'address.city': 'Hays' } } as never) as {
+					hits: { id: string }[];
+				}
+			).hits.map((hit) => hit.id);
 			expect(hits).toEqual([row.id]);
 		});
 	});

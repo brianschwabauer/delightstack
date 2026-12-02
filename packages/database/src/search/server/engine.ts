@@ -182,6 +182,13 @@ export { MAX_QUERY_TOKENS };
  */
 const VECTOR_PUSHDOWN_MAX_CANDIDATES = 5000;
 
+/**
+ * The fewest ids a term-first filter check binds per statement. A filter with
+ * more parameters than leaves room for this many is answered by reading the
+ * filter's own ids instead (same membership, one statement).
+ */
+const MIN_ADMIT_CHUNK = 10;
+
 /** The synchronous DO-SQLite search driver. */
 export class SqliteSearchEngine {
 	readonly sql: SearchSqlStorage;
@@ -347,7 +354,14 @@ export class SqliteSearchEngine {
 		if (!has_term && !has_vector && !has_facets && !has_distinct && compiled.exact) {
 			const order = compileOrder(query.order, ctx);
 			if (order.supported) {
-				return this.#listFastPath(table, query, compiled, order.sql, started);
+				return this.#listFastPath(
+					table,
+					query,
+					compiled,
+					order.sql,
+					started,
+					where_node === undefined,
+				);
 			}
 		}
 
@@ -444,12 +458,20 @@ export class SqliteSearchEngine {
 		compiled: CompiledSql,
 		order_sql: string,
 		started: number,
+		unfiltered: boolean,
 	): SearchQueryResults<ServerDocument> {
 		const from = `FROM ${quoteIdentifier(table.table_name)} WHERE ${compiled.sql}`;
-		const count = Number(
-			this.sql.exec(`SELECT COUNT(*) AS count ${from};`, ...compiled.params).toArray()[0]
-				?.count ?? 0,
-		);
+		// With nothing narrowing the set, the count is the table's row count,
+		// which `search_state` already maintains. A COUNT(*) would read (and
+		// bill) every row of the table on every browse page.
+		const state = unfiltered ? this.store.getState(table.entity_type) : undefined;
+		const count = state
+			? state.doc_count
+			: Number(
+					this.sql
+						.exec(`SELECT COUNT(*) AS count ${from};`, ...compiled.params)
+						.toArray()[0]?.count ?? 0,
+				);
 		const offset = Math.max(0, Math.trunc(query.offset ?? 0));
 		const limit = Math.max(0, Math.trunc(query.limit ?? count));
 		// `limit`/`offset` are validated integers, so they are safe to inline —
@@ -577,9 +599,13 @@ export class SqliteSearchEngine {
 			if (term_first) {
 				// Few matches: check just those ids. Many: one read of the
 				// filter's ids beats dozens of chunked `IN` lookups.
+				// The id lookup binds a chunk of ids next to the filter's own
+				// parameters, so a filter that leaves less than a useful chunk of
+				// the 100-parameter budget reads the filter's ids instead.
 				const matched_ids = [...text_scores.keys()];
 				const admitted =
-					matched_ids.length <= 900
+					matched_ids.length <= 900 &&
+					compiled.params.length <= MAX_IN_VALUES - MIN_ADMIT_CHUNK
 						? this.#admittedIds(table, compiled, matched_ids)
 						: (this.#candidateIds(table, where_node, compiled).ids ?? new Set<string>());
 				for (const doc_id of [...text_scores.keys()]) {
@@ -844,6 +870,7 @@ export class SqliteSearchEngine {
 		const admitted = new Set<string>();
 		const primary_key = quoteIdentifier(table.primary_key);
 		// Leaves room in the 100-parameter budget for the filter's own bindings.
+		// The caller only comes here when that leaves at least MIN_ADMIT_CHUNK.
 		const size = Math.max(1, MAX_IN_VALUES - compiled.params.length);
 		for (const batch of chunk(doc_ids, size)) {
 			if (batch.length === 0) continue;

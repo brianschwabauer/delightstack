@@ -58,9 +58,10 @@ export const PREFIX_POSTING_BUDGET = 2000;
 /** The same budget for a term's typo matches. */
 export const TYPO_POSTING_BUDGET = 1000;
 /**
- * Above this many distinct tokens in a field, default typo tolerance is off
- * for it (an explicit `tolerance` still applies): a typo scan reads the whole
- * dictionary, which past this size is no longer held in memory.
+ * Above this many distinct tokens in a field, typo tolerance is off for it,
+ * whether it came from the default or from an explicit `tolerance`: a typo
+ * scan reads the whole dictionary, which past this size is no longer held in
+ * memory, and an explicit value is just as much a request for that scan.
  */
 export const MAX_AUTO_TYPO_DICTIONARY = 200_000;
 
@@ -137,7 +138,6 @@ export function planQueryTerms(
 /** Edits allowed for a term in a field holding `dictionary_size` distinct tokens. */
 export function fieldTolerance(term: QueryTerm, dictionary_size: number): number {
 	if (term.exact) return 0;
-	if (term.explicit_tolerance) return term.tolerance;
 	return dictionary_size <= MAX_AUTO_TYPO_DICTIONARY ? term.tolerance : 0;
 }
 

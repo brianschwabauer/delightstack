@@ -1,0 +1,24 @@
+---
+'@delightstack/database': minor
+'@delightstack/websocket': minor
+---
+
+Close authorization leaks and fix correctness bugs in `DatabaseServer` and the websocket server.
+
+- New `DatabaseServer` option `broadcast_data` (default `true`). With `false`, websocket broadcasts carry `action`, `entity_type`, `id` and `sparse` but no `data`. Turn it off when read hooks hide rows from some members of the room.
+- `list()` cursors carry only the page position, the `order` they were made under and a hash of the query. Every other parameter comes from the request (after `beforeList`), so a hand-made cursor can no longer swap in its own `where`, `limit`, `highlight`, `fields`, `facets`, `distinct_on` or `vector`. Send the same query again with the cursor (only `limit` may change). A cursor from another ordering is a 400 (`cursor_order_mismatch`); one sent with a different `where`, `term`, `fields`, `facets`, `distinct_on`, `vector`, `sparse`, `highlight` or `source`, including a request carrying only the cursor, is a 400 (`cursor_query_mismatch`) instead of paging through the unfiltered table; a malformed one is a 400 (`invalid_cursor`) instead of silently restarting at page one. Every cursor made by the previous version, offset or keyset, is rejected with a 400 (`invalid_cursor`); start again from the first page. The query hash is taken after `beforeList` runs, so a hook that injects a value that changes between requests (for example `published_at: { lte: Date.now() }`) makes every later page fail with `cursor_query_mismatch`: such a hook must produce the same filter for every page.
+- A write that reuses a known `op_id` for a different kind of write, table or entity is a 409 (`operation_id_conflict`) and is not applied, instead of returning the other write's recorded result.
+- A duplicate unique value is a 409 (`unique_violation`, `detail` = the field) and a broken foreign key a 409 (`foreign_key_violation`), instead of a 500 carrying SQLite's message.
+- Sync pages never end inside a run of rows or deletions that share a timestamp, so such rows are no longer skipped. Each sync page reads at most `limit + 1` tombstones instead of every tombstone in the window.
+- A raw write's `updated_at` more than five seconds ahead of the clock is cut back to that, so one bad value can no longer push the table's sync clock into the future.
+- `releaseFileDeletions()` and term searches with a large filter stay under Durable Object SQLite's 100-parameter limit.
+- An unfiltered browse `list()` counts from the maintained document count instead of `COUNT(*)`. An explicit `tolerance` is off in a field with more than 200,000 distinct words, like the default. A number facet accepts at most 100 ranges (400 beyond).
+- The `/rpc` dev endpoint needs `env.DEV` to be `true` or `'true'`; the string `'false'` no longer enables it.
+- `allow_readonly` is no longer part of the public `DatabaseServerTransaction` type.
+- `DatabaseStub` gains `history`, `changesSince`, `operationChanges`, `revert`, `revertOperation`, `appliedOperation`, `pendingFileDeletions`, `releaseFileDeletion` and `releaseFileDeletions`.
+- README: the file read and clean-up examples resolve `store` through a map of known bindings instead of indexing `env` with a client-supplied name; corrected leftover `batchChanges`/`revertBatch`/`batch_id` names, the removed `/schema` export, and the old claim that objects, arrays and file references share the `json` overflow column.
+- websocket: `filterEntityChange` receives `data` and `sparse` as well, so a filter can decide by owner without a database read.
+- websocket: a rate-limited message no longer costs a token, so a sender is allowed again as soon as one refills instead of staying blocked for minutes. The ephemeral bucket now defaults to 60 tokens refilling 30 a second, enough for a presence cursor.
+- `schema.file()` takes `stores` (the store names a client may set on a reference) and `key_prefix` (what a client-written `key` must start with). `createDatabaseHandle()` rejects a create or update body whose file reference names a store other than the field's own `store` or one listed in `stores`, with a 400 (`file_store_not_allowed`), and a key outside `key_prefix` with a 400 (`file_key_not_allowed`). Writes through the Durable Object stub, and data a `before*` hook returns, are not restricted.
+- `DatabaseStub.create` and `ScopedDatabase.create` accept data without `.default()` fields, like the client's `db.create`.
+- websocket: when a connection attempt closes without ever opening, the client worker asks the same URL once over plain HTTP; a 401 or 403 stops the retries and sets the new `ConnectionStatus` value `'unauthorized'` on every tab, until `connect()` is called again or the tab wakes. `createWebsocketHandle()` now authorizes every request to its path and answers an unauthorized one with 401, upgrade or not.

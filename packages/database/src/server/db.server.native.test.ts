@@ -561,35 +561,116 @@ describe('native search driver — list() hardening', () => {
 		cursor?: string;
 	};
 
+	function decodeCursor(cursor: string): Record<string, unknown> {
+		return JSON.parse(
+			Buffer.from(cursor.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString(),
+		) as Record<string, unknown>;
+	}
+
+	/** The query hash a real cursor for `query` carries. */
+	function queryHashFor(query: Record<string, unknown>): unknown {
+		const page = fixture.db.list('note', {
+			...query,
+			limit: 1,
+		} as never) as unknown as ListResult;
+		return decodeCursor(page.cursor!).query;
+	}
+
 	it('never lets a forged cursor widen a caller-supplied where restriction', () => {
 		seedMany(9);
 		const restriction = { status: { eq: 'published' } };
-		// The attack from the review: an unsigned cursor with an empty `where`
-		// would previously replace the entire query, discarding the row-level
-		// restriction a beforeList hook injected.
+		// An unsigned cursor carrying an empty `where` used to replace the whole
+		// query, discarding the row-level restriction a beforeList hook injected.
+		// A cursor now carries a position only; anything else in it is ignored.
 		const wide_open = fixture.db.list('note', {
 			where: restriction,
-			cursor: forgeCursor({ where: {}, limit: 100, sparse: true }),
+			cursor: forgeCursor({
+				order: [{ field: 'updated_at', direction: 'DESC' }],
+				query: queryHashFor({ where: restriction }),
+				offset: 0,
+				where: {},
+				limit: 100,
+				sparse: true,
+			}),
 		} as never) as unknown as ListResult;
 		expect(wide_open.hits.length).toBeGreaterThan(0);
 		expect(wide_open.hits.every((hit) => hit.document.status === 'published')).toBe(true);
 		expect(wide_open.count).toBe(3);
+	});
 
-		// A cursor carrying a *different* where cannot escape either — the two are
-		// intersected, never replaced.
-		const cross = fixture.db.list('note', {
-			where: restriction,
-			cursor: forgeCursor({ where: { status: { eq: 'draft' } }, sparse: true }),
+	it('takes nothing but the position from a cursor', () => {
+		seedMany(9);
+		// What a beforeList hook decided: two rows a page, no highlights, no facets.
+		const page = fixture.db.list('note', {
+			term: 'body',
+			limit: 2,
+			cursor: forgeCursor({
+				order: [],
+				query: queryHashFor({ term: 'body' }),
+				offset: 0,
+				limit: 100,
+				highlight: true,
+				fields: ['title', 'body'],
+				facets: { status: {} },
+				distinct_on: 'status',
+				sparse: false,
+			}),
+		} as never) as unknown as {
+			count: number;
+			facets?: unknown;
+			hits: { highlights?: unknown }[];
+		};
+		expect(page.hits).toHaveLength(2);
+		expect(page.facets).toBeUndefined();
+		expect(page.hits.every((hit) => hit.highlights === undefined)).toBe(true);
+		// The cursor's `distinct_on` would have folded nine rows into three.
+		expect(page.count).toBe(9);
+	});
+
+	it('rejects a cursor minted under another ordering, and a malformed one', () => {
+		seedMany(5);
+		const first = fixture.db.list('note', {
+			limit: 2,
+			order: [{ field: 'priority', direction: 'ASC' }],
 		} as never) as unknown as ListResult;
-		expect(cross.count).toBe(0);
-		expect(cross.hits).toEqual([]);
+		expect(first.cursor).toBeDefined();
+		expect(() =>
+			fixture.db.list('note', {
+				limit: 2,
+				order: [{ field: 'priority', direction: 'DESC' }],
+				cursor: first.cursor,
+			} as never),
+		).toThrowError(
+			expect.objectContaining({ status: 400, code: 'cursor_order_mismatch' }),
+		);
+		// No order on the request means the recency default — not the cursor's.
+		expect(() =>
+			fixture.db.list('note', { limit: 2, cursor: first.cursor } as never),
+		).toThrowError(
+			expect.objectContaining({ status: 400, code: 'cursor_order_mismatch' }),
+		);
+		const query = queryHashFor({});
+		for (const cursor of [
+			'not base64 json',
+			forgeCursor({ order: [{ field: 'updated_at', direction: 'DESC' }], query }),
+			forgeCursor({
+				order: [{ field: 'updated_at', direction: 'DESC' }],
+				query,
+				after: { updated_at: 'yesterday' },
+			}),
+			// Made before cursors carried a query hash.
+			forgeCursor({ order: [{ field: 'updated_at', direction: 'DESC' }], offset: 2 }),
+		]) {
+			expect(() => fixture.db.list('note', { cursor } as never)).toThrowError(
+				expect.objectContaining({ status: 400, code: 'invalid_cursor' }),
+			);
+		}
 	});
 
 	it('keeps normal cursor pagination working under a where restriction', () => {
 		seedMany(20);
 		const seen: string[] = [];
 		let cursor: string | undefined;
-		const cursor_and_lengths: number[] = [];
 		for (let guard = 0; guard < 20; guard++) {
 			const page = fixture.db.list('note', {
 				where: { status: { eq: 'published' } },
@@ -600,17 +681,54 @@ describe('native search driver — list() hardening', () => {
 			seen.push(...page.hits.map((hit) => hit.document.id));
 			cursor = page.cursor;
 			if (!cursor) break;
-			const decoded = JSON.parse(
-				Buffer.from(cursor.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString(),
-			) as { where: { and?: unknown[] } };
-			cursor_and_lengths.push(decoded.where.and?.length ?? 0);
+			const decoded = decodeCursor(cursor);
+			// A position and a hash of the query, nothing more: the filter is the
+			// request's to send.
+			expect(Object.keys(decoded).sort()).toEqual(['after', 'order', 'query']);
 		}
 		// Every restricted row exactly once (i % 3 === 0 → 7 of 20).
 		expect(new Set(seen).size).toBe(seen.length);
 		expect(seen).toHaveLength(7);
-		// The re-ANDed restriction dedupes against the cursor's own where, so the
-		// minted cursor does not grow page over page.
-		expect(new Set(cursor_and_lengths).size).toBe(1);
+	});
+
+	it('refuses a cursor sent without the query it was made for, but lets `limit` change', () => {
+		seedMany(9);
+		const where = { status: { eq: 'draft' } };
+		const first = fixture.db.list('note', {
+			where,
+			limit: 2,
+		} as never) as unknown as ListResult;
+		expect(first.cursor).toBeDefined();
+
+		// The cursor alone (how callers paged when cursors carried the query)
+		// would otherwise page through every row.
+		expect(() => fixture.db.list('note', { cursor: first.cursor } as never)).toThrowError(
+			expect.objectContaining({ status: 400, code: 'cursor_query_mismatch' }),
+		);
+		for (const changed of [
+			{ where: { status: { eq: 'published' } } },
+			// A term would rank by relevance; keep the cursor's ordering.
+			{ where, term: 'body', order: [{ field: 'updated_at', direction: 'DESC' }] },
+			{ where, fields: ['title'] },
+			{ where, sparse: false },
+			{ where, highlight: true },
+			{ where, distinct_on: 'status' },
+		]) {
+			expect(() =>
+				fixture.db.list('note', { ...changed, cursor: first.cursor } as never),
+			).toThrowError(
+				expect.objectContaining({ status: 400, code: 'cursor_query_mismatch' }),
+			);
+		}
+
+		// The same query with its keys in another order, and a bigger page.
+		const second = fixture.db.list('note', {
+			limit: 10,
+			where: { status: { eq: 'draft' } },
+			cursor: first.cursor,
+		} as never) as unknown as ListResult;
+		expect(second.hits.every((hit) => hit.document.status === 'draft')).toBe(true);
+		expect(first.hits.length + second.hits.length).toBe(6);
 	});
 
 	it('clamps tolerance and offset before they reach the engine', () => {
@@ -1450,14 +1568,12 @@ describe('native search driver — search-lab regressions', () => {
 		for (let guard = 0; guard < 20; guard++) {
 			const page = fixture.db.list('lab_place', {
 				limit: 4,
-				...(cursor
-					? { cursor }
-					: {
-							order: [
-								{ field: 'rating', direction: 'DESC' },
-								{ field: 'name', direction: 'ASC' },
-							],
-						}),
+				// The cursor holds the position only, so the ordering is sent again.
+				order: [
+					{ field: 'rating', direction: 'DESC' },
+					{ field: 'name', direction: 'ASC' },
+				],
+				...(cursor ? { cursor } : {}),
 			} as never) as unknown as {
 				hits: { document: { id: string } }[];
 				cursor?: string;
@@ -1637,7 +1753,8 @@ describe('native search driver — golden fixtures through list()', () => {
 		// `Database.table` indexes ids as exact-match `enum`, so a term query
 		// over every field (no `fields` list) legitimately stops matching id
 		// fragments. Those cases compare a different schema, so leave them out.
-		if (vector.query.term !== undefined && vector.query.fields === undefined) return false;
+		if (vector.query.term !== undefined && vector.query.fields === undefined)
+			return false;
 		// Skip anything this table does not declare, or that `list()` rejects by
 		// contract (a non-sortable `order` field).
 		for (const field of referencedFields(vector.query)) {

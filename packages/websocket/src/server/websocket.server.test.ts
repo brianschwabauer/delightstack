@@ -323,6 +323,39 @@ describe('WebsocketServer', () => {
 			);
 		});
 
+		it('passes data and sparse so a filter can decide by owner', () => {
+			const a = makeSocket(session_a);
+			const b = makeSocket(session_b);
+			const filter = vi.fn(
+				(
+					change: { data?: Record<string, unknown> },
+					session: { meta?: { user_id?: string } },
+				) => change.data?.owner_id === session.meta?.user_id,
+			);
+			const { server } = createServer({ filterEntityChange: filter }, [a, b]);
+
+			server.entityChanged(
+				'created',
+				'post',
+				7,
+				{ title: 'hi', owner_id: 'u1' },
+				{ title: 'hi' },
+			);
+
+			expect(filter).toHaveBeenCalledWith(
+				{
+					action: 'created',
+					entity_type: 'post',
+					id: 7,
+					data: { title: 'hi', owner_id: 'u1' },
+					sparse: { title: 'hi' },
+				},
+				session_a,
+			);
+			expect(a.send).toHaveBeenCalledTimes(1);
+			expect(b.send).not.toHaveBeenCalled();
+		});
+
 		it('serializes the message once, not once per session', () => {
 			const sockets = [
 				makeSocket(session_a),
@@ -509,7 +542,7 @@ describe('WebsocketServer', () => {
 				[socket],
 			);
 
-			// Deplete the bucket exactly (rejected attempts also consume, so don't over-send)
+			// Deplete the bucket exactly
 			const message = JSON.stringify({ event: 'test' });
 			await server.webSocketMessage(socket as unknown as WebSocket, message);
 			await server.webSocketMessage(socket as unknown as WebSocket, message);
@@ -546,6 +579,29 @@ describe('WebsocketServer', () => {
 			}
 			expect(onMessage).toHaveBeenCalledTimes(6);
 			expect(sentMessages(socket).at(-1)).toMatchObject({ event: 'error', status: 429 });
+		});
+
+		it('does not charge denied messages, so a flood does not lock the sender out', async () => {
+			vi.useFakeTimers();
+			const onMessage = vi.fn();
+			const socket = makeSocket(session_a);
+			const { server } = createServer(
+				{ onMessage, rate_limit: { max_tokens: 2, refill_every_seconds: 10 } },
+				[socket],
+			);
+
+			const message = JSON.stringify({ event: 'test' });
+			// Two allowed, then a hundred denied.
+			for (let i = 0; i < 102; i++) {
+				await server.webSocketMessage(socket as unknown as WebSocket, message);
+			}
+			expect(onMessage).toHaveBeenCalledTimes(2);
+
+			// One refill interval later the sender is allowed again — the denied
+			// hundred left no debt to pay back.
+			vi.advanceTimersByTime(10_000);
+			await server.webSocketMessage(socket as unknown as WebSocket, message);
+			expect(onMessage).toHaveBeenCalledTimes(3);
 		});
 
 		it('rate limits per session independently', async () => {
@@ -605,6 +661,25 @@ describe('WebsocketServer', () => {
 			await server.webSocketMessage(socket as unknown as WebSocket, eph);
 			expect(onMessage).toHaveBeenCalledTimes(6);
 			expect(sentMessages(socket).at(-1)).toMatchObject({ event: 'error', status: 429 });
+		});
+
+		it('lets 25 presence messages a second through on the default bucket', async () => {
+			vi.useFakeTimers();
+			const onMessage = vi.fn();
+			const socket = makeSocket(session_a);
+			const { server } = createServer(
+				{ onMessage, rate_limit: { ephemeral_events: ['presence:'] } },
+				[socket],
+			);
+
+			const cursor = JSON.stringify({ event: 'presence:cursor' });
+			// Ten seconds at 25 a second, a little faster than a cursor throttled to 45 ms.
+			for (let i = 0; i < 250; i++) {
+				await server.webSocketMessage(socket as unknown as WebSocket, cursor);
+				vi.advanceTimersByTime(40);
+			}
+			expect(onMessage).toHaveBeenCalledTimes(250);
+			expect(socket.send).not.toHaveBeenCalled();
 		});
 
 		it('leaves behavior unchanged when ephemeral_events is omitted', async () => {

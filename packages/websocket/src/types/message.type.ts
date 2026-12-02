@@ -156,7 +156,12 @@ export type ConnectionStatus =
 	| 'disconnected'
 	| 'connecting'
 	| 'connected'
-	| 'reconnecting';
+	| 'reconnecting'
+	/**
+	 * The server answered 401 or 403: retrying stops until `connect()` is
+	 * called again or the tab wakes up (visible, focused, back online).
+	 */
+	| 'unauthorized';
 
 // ---------------------------------------------------------------------------
 // Entity change event (used by DatabaseClient integration)

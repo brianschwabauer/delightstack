@@ -122,3 +122,40 @@ describe('DatabaseServer.batch()', () => {
 		expect(entityChanged).not.toHaveBeenCalled();
 	});
 });
+
+describe('DatabaseServer broadcast_data', () => {
+	function serverWith(options?: { broadcast_data?: boolean }) {
+		const state = createDurableObjectState();
+		open_states.push(state);
+		const entityChanged = vi.fn();
+		const db = new DatabaseServer(
+			{ item: itemTable as unknown as Database.Table },
+			() => ({ entityChanged }),
+			state.ctx as never,
+			{ DEV: true } as never,
+			options,
+		);
+		return { db, entityChanged };
+	}
+
+	it('carries the entity data by default', () => {
+		const { db, entityChanged } = serverWith();
+		db.create('item', { name: 'a' });
+		expect(entityChanged.mock.calls[0][3]).toMatchObject({ name: 'a' });
+	});
+
+	it('leaves data off every broadcast when turned off, keeping sparse', () => {
+		const { db, entityChanged } = serverWith({ broadcast_data: false });
+		const created = db.create('item', { name: 'a' });
+		db.update('item', created.id as string, { name: 'b' });
+		db.delete('item', created.id as string);
+		expect(entityChanged.mock.calls.map((call) => call.slice(0, 3))).toEqual([
+			['created', 'item', created.id],
+			['updated', 'item', created.id],
+			['deleted', 'item', created.id],
+		]);
+		for (const call of entityChanged.mock.calls) expect(call[3]).toBeUndefined();
+		expect(entityChanged.mock.calls[0][4]).toMatchObject({ name: 'a' });
+		expect(entityChanged.mock.calls[1][4]).toMatchObject({ name: 'b' });
+	});
+});

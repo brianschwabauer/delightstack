@@ -270,7 +270,12 @@ describe('alterColumn on a nullable foreign-key column', () => {
 			const deal = Database.table('deal', (s) => ({ address: s.string().searchable() }));
 			const participant = Database.table('participant', (s) => ({
 				deal_id: s
-					.foreignKey({ type: 'string', table: 'deal', column: 'id', on_delete: 'SET NULL' })
+					.foreignKey({
+						type: 'string',
+						table: 'deal',
+						column: 'id',
+						on_delete: 'SET NULL',
+					})
 					.optional(),
 				name: s.string().searchable(),
 			}));
@@ -297,7 +302,9 @@ describe('capture_raw_writes: false', () => {
 			const server = boot(db, { job, note });
 			const sql = db.state.storage.sql;
 			const triggers = sql
-				.exec(`SELECT tbl_name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE '_chg_%'`)
+				.exec(
+					`SELECT tbl_name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE '_chg_%'`,
+				)
 				.toArray()
 				.map((row) => String(row.tbl_name));
 			expect(new Set(triggers)).toEqual(new Set(['note']));
@@ -308,7 +315,9 @@ describe('capture_raw_writes: false', () => {
 			expect(cost.written).toBe(1);
 			expect(sql.exec(`SELECT COUNT(*) AS n FROM _changes`).one().n).toBe(0);
 			// Library writes to it still work as before.
-			expect(server.update('job', created.id as string, { kind: 'sms' }).kind).toBe('sms');
+			expect(server.update('job', created.id as string, { kind: 'sms' }).kind).toBe(
+				'sms',
+			);
 		});
 	});
 
@@ -322,7 +331,9 @@ describe('capture_raw_writes: false', () => {
 			boot(db, { job: opted_out });
 			expect(
 				db.state.storage.sql
-					.exec(`SELECT COUNT(*) AS n FROM sqlite_schema WHERE type = 'trigger' AND name LIKE '_chg_job_%'`)
+					.exec(
+						`SELECT COUNT(*) AS n FROM sqlite_schema WHERE type = 'trigger' AND name LIKE '_chg_job_%'`,
+					)
 					.one().n,
 			).toBe(0);
 		});
@@ -344,15 +355,14 @@ describe('automatic drain cap', () => {
 					now,
 				);
 			}
-			const pending = () => Number(sql.exec(`SELECT COUNT(*) AS n FROM _changes`).one().n);
+			const pending = () =>
+				Number(sql.exec(`SELECT COUNT(*) AS n FROM _changes`).one().n);
 			expect(pending()).toBe(2500);
 			server.get('person', 'p0');
 			expect(pending()).toBe(500);
 			await server.alarm();
 			expect(pending()).toBe(0);
-			expect(
-				(server.list('person', {} as never) as { count: number }).count,
-			).toBe(2500);
+			expect((server.list('person', {} as never) as { count: number }).count).toBe(2500);
 		});
 	});
 
@@ -361,7 +371,11 @@ describe('automatic drain cap', () => {
 			const server = open(db);
 			const sql = db.state.storage.sql;
 			for (let i = 0; i < 2100; i++) {
-				sql.exec(`INSERT INTO person (id, name, created_at, updated_at) VALUES (?, ?, 1, 1)`, `q${i}`, `Q ${i}`);
+				sql.exec(
+					`INSERT INTO person (id, name, created_at, updated_at) VALUES (?, ?, 1, 1)`,
+					`q${i}`,
+					`Q ${i}`,
+				);
 			}
 			expect(server.drainChanges()).toBe(2100);
 		});
@@ -373,13 +387,23 @@ describe('updates that change nothing', () => {
 		await runInDurableObject(dbStub(), (db: TestDatabase) => {
 			const server = open(db);
 			const deal = seedDeal(server);
-			const doc = server.create('document', { deal_id: deal.id, name: 'Lease', status: 'draft', field_values: '{}' });
+			const doc = server.create('document', {
+				deal_id: deal.id,
+				name: 'Lease',
+				status: 'draft',
+				field_values: '{}',
+			});
 			const cost = measure(db.state, () => {
-				const result = server.update('document', doc.id, { status: 'draft', name: 'Lease' });
+				const result = server.update('document', doc.id, {
+					status: 'draft',
+					name: 'Lease',
+				});
 				expect(result.updated_at).toBe(doc.updated_at);
 			});
 			expect(cost.written).toBe(0);
-			expect(server.history('document', doc.id).map((e) => e.operation)).toEqual(['create']);
+			expect(server.history('document', doc.id).map((e) => e.operation)).toEqual([
+				'create',
+			]);
 			const [result] = server.transaction([
 				{ update: { type: 'document', id: doc.id, data: { status: 'draft' } } },
 			]);
@@ -396,7 +420,8 @@ describe('the raw-write catch-up', () => {
 			const sql = db.state.storage.sql;
 			sql.exec(
 				`UPDATE person SET name = 'Anne', updated_at = ? WHERE id = ?`,
-				Date.now() + 60_000,
+				// Ahead of the clock, but within the skew a raw stamp may carry
+				Date.now() + 2_000,
 				person.id,
 			);
 			const statements: string[] = [];
@@ -421,7 +446,10 @@ describe('execMany on a DatabaseServer', () => {
 		await runInDurableObject(dbStub(), (db: TestDatabase) => {
 			const server = open(db);
 			const person = server.create('person', { name: 'Ann' });
-			db.state.storage.sql.exec(`UPDATE person SET name = 'Anne' WHERE id = ?`, person.id);
+			db.state.storage.sql.exec(
+				`UPDATE person SET name = 'Anne' WHERE id = ?`,
+				person.id,
+			);
 			const [[row]] = server.execMany([
 				['SELECT updated_at FROM person WHERE id = ?', person.id],
 			]);
@@ -435,7 +463,9 @@ describe('transaction()', () => {
 		await runInDurableObject(dbStub(), (db: TestDatabase) => {
 			const server = open(db);
 			expect(() =>
-				server.transaction([{ type: 'create', entity_type: 'person', data: { name: 'A' } } as never]),
+				server.transaction([
+					{ type: 'create', entity_type: 'person', data: { name: 'A' } } as never,
+				]),
 			).toThrow(/Unknown transaction operation/);
 		});
 	});
@@ -460,7 +490,9 @@ describe('JSON column move on the upgrade wake', () => {
 			sql.exec(
 				`UPDATE document SET "json" = json_set(IFNULL("json", '{}'), '$.field_schema', json(field_schema)), field_schema = NULL, _w = 1 - _w`,
 			);
-			const state = JSON.parse(String(sql.exec(`SELECT json FROM state WHERE id = 'main'`).one().json));
+			const state = JSON.parse(
+				String(sql.exec(`SELECT json FROM state WHERE id = 'main'`).one().json),
+			);
 			delete state.json_columns_moved;
 			sql.exec(`UPDATE state SET json = ? WHERE id = 'main'`, JSON.stringify(state));
 			open(db);

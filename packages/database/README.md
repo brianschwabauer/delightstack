@@ -267,13 +267,13 @@ const rows = db.exec((sql) => {
 | **Number**      | `schema.number()`               | `NUMERIC`             | Use `.int()` for `INTEGER`. Supports min/max and a form `step`.                       |
 | **Boolean**     | `schema.boolean()`              | `BOOLEAN`             | Stored as 0/1 in SQLite.                                                              |
 | **Enum**        | `schema.enum(['a', 'b'])`       | `TEXT`                | Constrained to the provided values. Also accepts `[{ value, label }]` pairs — labels drive form Select options. |
-| **Foreign Key** | `schema.foreignKey({...})`      | `TEXT REFERENCES ...` | Typed reference to another table with cascade options.                                |
-| **Object**      | `schema.object({...})`          | `json` column         | Nested fields. Stored in the internal JSON overflow column.                           |
-| **Array**       | `schema.array(schema.string())` | `json` column         | Typed array. `string[]`/`number[]`/`boolean[]`/`enum[]` items can be `.searchable()`. |
-| **Geopoint**    | `schema.geopoint()`             | `json` column         | `{ lat, lon }`. Always searchable for geospatial queries.                             |
-| **Vector**      | `schema.vector(768)`            | `json` column         | Fixed-dimension embedding. Always searchable; vector search runs server-side only.    |
+| **Foreign Key** | `schema.foreignKey({...})`      | `TEXT REFERENCES ...` | Typed reference to another table with cascade options. A write that breaks the reference is a 409 (`foreign_key_violation`). |
+| **Object**      | `schema.object({...})`          | `TEXT` (JSON)         | Nested fields. Stored as JSON text in a column of its own.                            |
+| **Array**       | `schema.array(schema.string())` | `TEXT` (JSON)         | Typed array. `string[]`/`number[]`/`boolean[]`/`enum[]` items can be `.searchable()`. |
+| **Geopoint**    | `schema.geopoint()`             | `TEXT` (JSON)         | `{ lat, lon }`. Always searchable for geospatial queries.                             |
+| **Vector**      | `schema.vector(768)`            | `TEXT` (JSON)         | Fixed-dimension embedding. Always searchable; vector search runs server-side only.    |
 | **Blob**        | `schema.blob({ max_bytes })`    | `BLOB`                | Raw bytes (`Uint8Array`/`ArrayBuffer`). Never searchable, never in a sync payload. See [Binary Data & File References](#binary-data--file-references). |
-| **File**        | `schema.file({ store })`        | `json` column         | A `{ key, size, mime, sha256?, name? }` reference to an object in an external store. Read the bytes with `resolveFile(ref, store)`. |
+| **File**        | `schema.file({ store })`        | `TEXT` (JSON)         | A `{ key, size, mime, sha256?, name? }` reference to an object in an external store. Read the bytes with `resolveFile(ref, store)`. |
 
 ### Modifiers
 
@@ -287,7 +287,7 @@ schema
 	.carried() // Synced to the client, never indexed (see Field tiers)
 	.sortable() // Sortable in search results (implies searchable)
 	.indexable() // SQLite B-tree index for fast WHERE queries
-	.unique() // UNIQUE constraint in SQLite
+	.unique() // UNIQUE constraint in SQLite; a duplicate is a 409 (`unique_violation`, `detail` = the field)
 	.label('Name') // UI label for form generation
 	.placeholder('Enter name') // UI placeholder
 	.description('Shown below the input') // UI helper text
@@ -520,11 +520,30 @@ const store_name = row.cover?.store ?? 'MEDIA'; // reference.store ?? field defa
 
 Without the override every row in a column is pinned to one bucket forever, which rules out three ordinary things: migrating a bucket (old rows must keep pointing at the old one until they are copied), hot/cold tiering (an archived object moves to cheaper storage while its row does not move at all), and per-tenant buckets (one column, one bucket per customer). It must be a non-empty string when present — a blank one is a caller who built the name from something missing, not a request for the default.
 
-`resolveFile()` takes the binding you hand it and does not do this lookup itself (it would need the whole `env` and the schema, both of which are yours). Pick the binding from the effective store, or a migrated row is looked up in the old bucket and reads as `null`:
+`resolveFile()` takes the binding you hand it and does not do this lookup itself (it would need the whole `env` and the schema, both of which are yours). Pick the binding from the effective store, or a migrated row is looked up in the old bucket and reads as `null`.
+
+A reference written through the HTTP routes comes from the client, `store` included, so never index `env` with it directly: a client could name any binding the Worker has. Map the store names you actually use to their bindings, and treat any other name as an error:
 
 ```typescript
-const object = await resolveFile(row.cover, platform.env[row.cover?.store ?? 'MEDIA']);
+const stores: Record<string, R2Bucket> = { MEDIA: platform.env.MEDIA, ARCHIVE: platform.env.ARCHIVE };
+
+const store = stores[row.cover?.store ?? 'MEDIA'];
+if (!store) throw DelightError.badRequest('Unknown file store');
+const object = await resolveFile(row.cover, store);
 ```
+
+##### Restricting client-written references
+
+```typescript
+schema.file({ store: 'MEDIA', stores: ['MEDIA', 'ARCHIVE'], key_prefix: 'uploads/' });
+```
+
+| Option       | Type       | Effect on a reference a client writes through the HTTP routes                                     |
+| ------------ | ---------- | ------------------------------------------------------------------------------------------------- |
+| `stores`     | `string[]` | Other store names it may set in `store`. The field's own `store` is always allowed. Without `stores`, a client may set `store` only to the field's own. |
+| `key_prefix` | `string`   | Its `key` must start with this.                                                                    |
+
+`createDatabaseHandle()` checks every `file()` field in a create or update body, including ones nested in objects and arrays, and answers a 400 with code `file_store_not_allowed` or `file_key_not_allowed` before anything is written. A partial reference in an update (`{ cover: { store: 'X' } }`) is checked too, since it merges into the stored one. Data a `beforeCreate`/`beforeUpdate` hook returns, and writes made through the Durable Object stub by server code, are not restricted.
 
 ##### `metadata`
 
@@ -541,9 +560,9 @@ Values are strings only. Numbers, `null`, arrays and nested objects are rejected
 
 It exists so the descriptor does not grow a new optional field every time an application stores a new kind of file. But the reason it lives on the *reference* rather than in sibling columns is stronger than tidiness: it is written in the same value as `key`, so it moves **atomically** with the file. Replacing the object replaces its description in one write, and there is no window in which the row claims a 12-page PDF while `key` already points at the 40-page one.
 
-`metadata` is not indexed and not queryable — it rides inside the `json` overflow column like the rest of the reference. Declare a real field for anything you need to search or sort on.
+`metadata` is not indexed and not queryable — it is stored with the rest of the reference, as JSON text in the field's column. Declare a real field for anything you need to search or sort on.
 
-The reference is stored in the internal `json` overflow column (it is a small object, not a scalar), and it is not tokenized — there is no `.searchable()` builder on a file field. If you want filename search, declare a separate `schema.string().searchable()` alongside it.
+The reference is stored as JSON text in a column of its own (it is a small object, not a scalar), and it is not tokenized — there is no `.searchable()` builder on a file field. If you want filename search, declare a separate `schema.string().searchable()` alongside it.
 
 A file reference is **carried** by default (see [Field tiers](#field-tiers-indexed-carried-excluded)): it syncs to the client, because its whole purpose is to let the client build a URL, but it never enters the index. Opt out for a reference the client has no business holding:
 
@@ -580,18 +599,21 @@ The queue is created at boot when at least one table has a `file()` column (a da
 
 Nothing is enqueued on create, on an update that leaves the key alone (changing `mime`, `name` or `metadata` describes the *same* object better), or on an update that changes only `store` (same key in a new bucket is a migration record, not an orphaning). Queue rows are written in the entity's transaction, so a rolled-back write leaves none behind.
 
-The `store` recorded is the reference's own `store` when it has one, else the field's default — so an object that was migrated to another bucket is deleted from the bucket it actually lives in.
+The `store` recorded is the reference's own `store` when it has one, else the field's default — so an object that was migrated to another bucket is deleted from the bucket it actually lives in. That also means the name may have come from a client, so resolve it through the same map of known stores as reads do, never `env[pending.store]`:
 
 ```typescript
+const stores: Record<string, R2Bucket> = { MEDIA: env.MEDIA, ARCHIVE: env.ARCHIVE };
+
 for (const pending of db.pendingFileDeletions({ limit: 100 })) {
 	// pending: { id, store, key, entity_type, entity_id, deleted_at }
-	await env[pending.store].delete(pending.key);
+	// An unknown store name is nothing this app wrote: release it, delete nothing.
+	await stores[pending.store]?.delete(pending.key);
 	db.releaseFileDeletion(pending.id);
 }
 
-// Or drain a page and release it in one statement:
+// Or drain a page and release it in one call:
 const page = db.pendingFileDeletions();
-await Promise.all(page.map((p) => env[p.store].delete(p.key)));
+await Promise.all(page.map((p) => stores[p.store]?.delete(p.key)));
 db.releaseFileDeletions(page.map((p) => p.id));
 ```
 
@@ -599,7 +621,7 @@ Rows come back oldest-first; `limit` defaults to 100 and clamps to 1000. **Delet
 
 > **The queue reports intent, not safety.** It records that *this row* stopped referencing this key. It does **not** know whether some **other** row still points at the same object. If your keys are content-addressed — a SHA-256 key, a dedup layer, a "duplicate" that reuses the key — then two rows can share one object, and deleting on this signal alone breaks the survivors. In that case you **must** check for remaining references yourself before calling the store's `delete`, and release the queue row either way.
 
-Reference counting is deliberately **not** implemented, and no `LIKE`-based scan ships. File references live inside the internal `json` overflow column, so the only way for the database to find other holders of a key would be a `LIKE` scan across every row of every table with a `file()` column — expensive on storage billed per row read, and wrong besides: `LIKE '%key%'` matches keys that merely contain each other, and matches the key appearing anywhere else in the JSON. An application that dedups by key knows its own dedup rule and can answer the question with an index; the database cannot.
+Reference counting is deliberately **not** implemented. File references are stored as JSON text, with no index on the key, so the only way for the database to find other holders of a key would be a scan across every row of every table with a `file()` column — expensive on storage billed per row read. An application that dedups by key knows its own dedup rule and can answer the question with an index; the database cannot.
 
 The queue tracks every `file()` field, including one nested inside an `object()` — such a reference is recorded in `config.file_fields` at its dot path (`payload.attachment`) and enqueues like any other.
 
@@ -669,11 +691,16 @@ class DatabaseServer<Config, Meta> extends DurableObject {
 		ws: () => DatabaseBroadcast | undefined, // Lazy WebSocket DO for broadcasting
 		ctx: DurableObjectState, // Durable Object context
 		env: Env, // Environment bindings ({ DEV: boolean })
+		options?: { migrations?: Migration[]; broadcast_data?: boolean },
 	);
 }
 ```
 
 The `ws` factory returns anything implementing the `DatabaseBroadcast` contract (`WebsocketServer` from `@delightstack/websocket` does), or `undefined` to skip broadcasting.
+
+Each broadcast carries the entity's `data` (the whole row) to every socket in the room. Pass `broadcast_data: false` when read hooks hide rows from some members of the room: broadcasts then carry only `action`, `entity_type`, `id` and `sparse`, and clients refetch the row through the read path.
+
+The `/rpc` dev endpoint answers only when `env.DEV` is `true` or the string `'true'`.
 
 ### Instance name & alarms
 
@@ -808,13 +835,13 @@ db.list('person', {
   // Pagination
   limit: 20, // clamped to 5000 sparse / 100 full; defaults 100 sparse / 10 full
   offset: 40, // skip N results (clamped to 100 000)
-  cursor: previous.cursor, // keyset cursor — when set, other params are ignored
-                           // (except your `where`, which is re-ANDed for safety)
+  cursor: previous.cursor, // the next page of the same query: send the same
+                           // params again, the cursor holds only the position
 
   // Facet counts alongside the results
   facets: {
     role: { limit: 10, sort: 'desc' }, // string/enum facet
-    age: { ranges: [{ from: 0, to: 18 }, { from: 18, to: 65 }] }, // number facet
+    age: { ranges: [{ from: 0, to: 18 }, { from: 18, to: 65 }] }, // number facet, ≤ 100 ranges
     published: {}, // boolean facet — both buckets always reported
   },
 
@@ -827,6 +854,7 @@ db.list('person', {
 
   // Typo tolerance in edits (clamped to 0–3). Default: none under 5
   // characters, 1 from 5, 2 from 9, none for words with a digit. 0 = off.
+  // Off, whatever you pass, in a field with over 200,000 distinct words.
   tolerance: 1,
 
   // A snippet of each matching field on every hit, with the matched words'
@@ -881,6 +909,8 @@ Returns:
 ```
 
 Highlights can include a snippet of a `.serverOnly()` field: a window around the match (160 characters by default), which is what a result list shows. A caller who can ask for `sparse: false` can read the whole field anyway, but a `beforeList` hook that forces `sparse: true` to keep server-only text off the wire should also delete `highlight` from the query. Render marks from `ranges`, never by injecting HTML.
+
+A `cursor` holds the position where the page ended, the `order` it was made under, and a hash of the query, nothing else: every other parameter comes from the request it arrives with, after any `beforeList` hook, so a hand-made cursor cannot change what the hook decided. Send the same query again with the cursor; only `limit` may change between pages. A cursor made under a different `order` is a `400` (`cursor_order_mismatch`); one sent with a different `where`, `term`, `fields`, `facets`, `distinct_on`, `vector`, `sparse`, `highlight` or `source` (including a request that sends the cursor alone) is a `400` (`cursor_query_mismatch`); and one that is not a valid position, including any cursor issued before 3.1, is a `400` (`invalid_cursor`). The hash is taken after `beforeList` runs, so a hook must add the same filter for every page: one that injects a moving value (`published_at: { lte: Date.now() }`) makes every later page a `cursor_query_mismatch`. Have the client send such a value instead, so it stays the same across pages.
 
 #### Search ranking
 
@@ -978,7 +1008,7 @@ db.exec((sql) => sql`SELECT * FROM person WHERE role = ${role}`);
 Rules for raw writes:
 
 - Leave `_w` alone, and don't copy it: `INSERT INTO deal SELECT * FROM deal_archive` carries the source rows' `_w = 1` and is not captured. Name the columns.
-- `updated_at` is the sync cursor, so it only moves forward. A raw write's own `updated_at` is kept when it is ahead of every timestamp already handed out for that table; anything else (a backdate, a wall-clock value that has fallen behind a burst of writes) is replaced with a fresh one, or sync clients would never see the row. Keep your own times in `created_at` or a column of your own. A raw insert may pass `0` for `created_at` / `updated_at` and gets real ones.
+- `updated_at` is the sync cursor, so it only moves forward. A raw write's own `updated_at` is kept when it is ahead of every timestamp already handed out for that table and no more than five seconds ahead of the Durable Object's clock (a later value is cut back to that, or every later write to the table would be stamped after it); anything else (a backdate, a wall-clock value that has fallen behind a burst of writes) is replaced with a fresh one, or sync clients would never see the row. Keep your own times in `created_at` or a column of your own. A raw insert may pass `0` for `created_at` / `updated_at` and gets real ones.
 - A raw `INSERT OR REPLACE` over an existing row is recorded in history as a `create` (SQLite fires no delete trigger for the replaced row).
 - A row the catch-up throws on (a zero vector, say) is set aside in `_changes_failed`, logged and listed in `schemaReport().failed_changes`; it never blocks other rows or requests.
 - Enums are not `CHECK`ed by SQLite, and `.check()` / format validators only run on the library path. `schemaSql()` lists each enum's allowed values.
@@ -1125,7 +1155,9 @@ db.transaction(operations, { op_id });
 
 The first write carrying an id is applied and recorded in an internal `_op_log`.
 Every later write carrying the same id is **not applied** and returns the
-original result. Mint the id on the client — `generateTimestampID()` from
+original result. A later write that is not the same write — another kind, table
+or entity — is not applied either, and throws a `409`
+(`operation_id_conflict`) rather than returning another write's result. Mint the id on the client — `generateTimestampID()` from
 `@delightstack/utilities` — *before* the first attempt; an id minted per attempt
 deduplicates nothing.
 
@@ -1269,15 +1301,15 @@ db.create('post', data, { actor: 'import', operation: import_id });
 const importer = scoped(db, 'import', import_id);
 for (const row of rows) importer.create('post', row);
 
-db.batchChanges(import_id); // every change of that operation, oldest first
-db.revertBatch(import_id); // → 4_000 (how many changes were undone)
+db.operationChanges(import_id); // every change of that operation, oldest first
+db.revertOperation(import_id); // → 4_000 (how many changes were undone)
 ```
 
-The batch id is opaque: any non-empty string, blank or whitespace-only treated as absent. It is threaded exactly like `actor`, so a bare-`db` write inside a scoped `batch()` inherits it too, and `db.batch_id` reports whichever batch the currently running write belongs to.
+The operation id is opaque: any non-empty string, blank or whitespace-only treated as absent. It is threaded exactly like `actor`, so a bare-`db` write inside a scoped `batch()` inherits it too, and `db.operation_id` reports whichever operation the currently running write belongs to.
 
 `operationChanges()` returns oldest-first — an operation is read as a story, and the order the writes happened in is the order that explains it. It returns `[]` for an unknown id (an operation is not an entity; "no changes under this id" is an ordinary answer). `revertOperation()` is the one that throws `404` / `operation_not_found` there, because undoing an import and silently undoing nothing hides the real bug, which is usually an operation id that never reached the writes.
 
-Three properties distinguish `revertBatch()` from calling `revert()` in a loop:
+Three properties distinguish `revertOperation()` from calling `revert()` in a loop:
 
 - **Reverse chronological.** The operation is walked newest-first. This is a correctness requirement: an operation that creates a row and then updates it must undo the update *before* the create, or the update's revert hits a row that no longer exists.
 - **Atomic.** The whole walk runs inside `batch()`, so one failure — a `blob_not_recoverable`, a foreign key, anything — rolls back every revert in the run. A half-undone import is worse than an un-undone one.
@@ -1285,7 +1317,7 @@ Three properties distinguish `revertBatch()` from calling `revert()` in a loop:
 
 ```typescript
 db.revertOperation(import_id, { actor: 'user:bob', operation: 'undo-of-import' });
-db.revertBatch('undo-of-import'); // redo
+db.revertOperation('undo-of-import'); // redo
 ```
 
 An operation of more than 5,000 changes throws `413` / `operation_too_large`: the whole revert runs in one Durable Object transaction — that is what makes it atomic — and a DO transaction has a CPU budget. Split the original work across several operation ids.
@@ -1328,7 +1360,7 @@ claude.batch(() => {
 
 A third argument groups the run under an [operation id](#operations--grouped-undo) as well: `scoped(db, 'import', import_id)`. Both are plain strings rather than an options object, because a scope has exactly these two attributes and `scoped(db, 'import', id)` reads better at the call site than a wrapper.
 
-`scoped()` covers `create`, `update`, `delete`, `transaction`, `batch` and `revert`, and exposes the resolved pair as `handle.actor` / `handle.batch_id`. `db.actor` and `db.batch_id` report what the *currently running* write is attributed to (`'system'` and `undefined` outside a scope); both are restored correctly on normal return and on throw, and nested scopes stack. An absent value *resets* rather than inherits — `{ actor: 'x' }` with no `batch` runs unbatched even inside a batched scope, so a scope always means exactly what it says.
+`scoped()` covers `create`, `update`, `delete`, `transaction`, `batch` and `revert`, and exposes the resolved pair as `handle.actor` / `handle.operation_id`. `db.actor` and `db.operation_id` report what the *currently running* write is attributed to (`'system'` and `undefined` outside a scope); both are restored correctly on normal return and on throw, and nested scopes stack. An absent value *resets* rather than inherits — `{ actor: 'x' }` with no `operation` runs outside any operation even inside a scope that has one, so a scope always means exactly what it says.
 
 `scoped()` is deliberately a **free function rather than a `db.as()` method**. A method returning `ScopedDatabase<Config>` would make `DatabaseServer` invariant in its config type parameter — `ScopedDatabase` uses the parameter both co- and contravariantly — which breaks any consumer that widens or narrows a `DatabaseServer<Config>`. A standalone helper leaves the class's variance untouched.
 
@@ -1583,7 +1615,7 @@ export const load = async ({ fetch }) => {
 
 ### Reading: three reactive handles
 
-Rule of thumb: **reading → `get`, editing → `entity`, lists/search → `list`.** All three share the same cache and invalidation, so any mutation through the client refreshes every reader of the same data.
+Rule of thumb: **reading → `get`, editing → `entity`, lists/search → `list`.** `get` and `list` handles follow the data on their own: writes through the client, websocket pushes, sync pages and rolled-back offline writes all refresh them. An `entity` instance owns its draft, so it only changes through its own `load()`/`save()`, a websocket push that carries the row, or a websocket delete (see [Writes](#writes)).
 
 | Use                              | API                                     | Handle        |
 | -------------------------------- | --------------------------------------- | ------------- |
@@ -1616,12 +1648,12 @@ Cached per `type:id`, so every call site shares one instance.
 | Property / Method | Type                                  | Description                                                       |
 | ----------------- | ------------------------------------- | ----------------------------------------------------------------- |
 | `value`           | `Database.Entity<T> \| undefined`     | Live entity data; `undefined` until loaded / when not found. Replaced (never mutated) on updates. |
-| `status`          | `HandleStatus`                        | `'loading' \| 'refreshing' \| 'ready' \| 'error'`                 |
-| `error`           | `unknown`                             | Last fetch error; cleared on the next successful load             |
+| `status`          | `HandleStatus`                        | `'loading' \| 'refreshing' \| 'ready' \| 'error'`. A row the server answers 404 for is `'ready'` with `value` `undefined`; any other failed response is `'error'`. |
+| `error`           | `unknown`                             | Last fetch error (a `DelightError` carrying the response status); cleared on the next successful load |
 | `load(options?)`  | `Promise<Entity \| undefined>`        | Awaited form. Reactive when called inside `$derived`/`$effect` — `$derived(await db.get(type, id).load())` re-runs on changes. `{ force_refresh: true }` bypasses the IDB cache. |
 | `refresh()`       | `Promise<Entity \| undefined>`        | Force a re-fetch, bypassing the IDB cache                         |
 
-**SSR:** call `.load()` in a `+page.ts` load. With the SvelteKit `fetch` passed to the client config, the SSR response is serialized into the page payload and replayed during hydration — one request total:
+**SSR:** call `.load()` in a `+page.ts` load. On the server it reads through the SvelteKit `fetch` passed to the client config, so the page renders with the row. When the load re-runs in the browser after `init()`, the handle reads through the worker instead: from the IndexedDB cache when the row is there, otherwise with one more request to the server.
 
 ```typescript
 // +page.ts
@@ -1632,11 +1664,11 @@ export const load: PageLoad = async ({ params, parent }) => {
 };
 ```
 
-Mutations through `db.create/update/delete`, websocket pushes (via `hooks.onSubscribe`), and background refreshes all re-run reactive readers of the same `type:id` automatically.
+Mutations through `db.create/update/delete` and `EntityState.save()/delete()`, websocket pushes (via `hooks.onSubscribe`), sync pages that change the row, rolled-back offline writes, and background refreshes all re-run reactive readers of the same `type:id` automatically. A push or sync page drops the worker's cached copy of the row first, so the re-run fetches the new version.
 
 ### `db.entity` — EntityState (editing)
 
-The edit-form wrapper: a draft `value` you can bind to, the last confirmed `server_value`, dirty tracking, and save/reset/delete. Cached per `type:id` on the client.
+The edit-form wrapper: a draft `value` you can bind to, the last confirmed `server_value`, dirty tracking, and save/reset/delete. Cached per `type:id` on the client; a draft with no id is never cached, so every `db.entity('person')` call is a new draft.
 
 ```svelte
 <script lang="ts">
@@ -1657,12 +1689,12 @@ The edit-form wrapper: a draft `value` you can bind to, the last confirmed `serv
 | Property       | Type                            | Description                                       |
 | -------------- | ------------------------------- | ------------------------------------------------- |
 | `value`        | `Database.Entity<T>`            | Current local state (editable, bind-friendly)     |
-| `server_value` | `Database.Entity<T> \| null`    | Last confirmed server state                       |
+| `server_value` | `Database.Entity<T> \| null`    | Last confirmed server state; `null` when the server has no such row (a 404, or after `delete()`) |
 | `has_changes`  | `boolean`                       | Whether local differs from server                 |
 | `saving`       | `boolean`                       | Whether a save is in progress                     |
 | `loading`      | `boolean`                       | Whether entity is being fetched                   |
-| `loaded`       | `boolean`                       | Whether entity has been fetched at least once     |
-| `status`       | `HandleStatus`                  | Combined lifecycle state                          |
+| `loaded`       | `boolean`                       | Whether entity has been fetched at least once (stays `false` when the load found no row) |
+| `status`       | `HandleStatus`                  | Combined lifecycle state. A load that found no row is `'ready'` with `server_value === null`; any other failed load is `'error'` |
 | `error`        | `unknown`                       | Last error from load/save/delete                  |
 | `id`           | `string \| number \| undefined` | Entity ID (set after first save for new entities) |
 | `form`         | `T['form']`                     | The table's form helpers (`form.field.*` spreadable props, `form.schema`) |
@@ -1672,8 +1704,8 @@ The edit-form wrapper: a draft `value` you can bind to, the last confirmed `serv
 
 | Method                             | Description                                                                                                 |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `save(changes?)`                   | Save to server. Creates if no ID, updates otherwise. Concurrent saves are queued, never dropped.            |
-| `load({ force_refresh? })`         | Fetch fresh from server; resolves with the entity. Called automatically on first reactive access.           |
+| `save(changes?)`                   | Save to server. Creates if no ID; otherwise sends only the fields that differ from `server_value` (nested objects as a nested patch, which the server deep-merges) and skips the request when nothing changed. Fields edited while the save is in flight keep the edit; the rest take the server's answer. Concurrent saves are queued, never dropped. A newer server row arriving during an edit (a live push, a background refresh, a `load()`) updates the fields you have not edited and leaves your edits alone, so a save never sends another client's change back with its old value. |
+| `load({ force_refresh? })`         | Fetch fresh from server; resolves with the entity (`undefined` when not found). Called automatically on first reactive access. A second call while one is in flight joins it. |
 | `delete()`                         | Delete from server. Clears local state and removes from cache.                                              |
 | `reset()`                          | Discard local changes, revert to `server_value`.                                                            |
 | `toJSON()`                         | Clean snapshot of the current value.                                                                        |
@@ -1754,7 +1786,9 @@ Query defaults: `term: ''`, `limit: 100`, `order: [{ field: 'updated_at', direct
 Two forms of the query argument:
 
 ```typescript
-// Static object — handles for identical queries are cached and shared
+// Static object — handles for identical queries (including `source`) are
+// cached and shared; handles only ever awaited with `.load()` are evicted
+// least-recently-used first
 const posts = db.list('post', { term: 'hello', limit: 20 });
 
 // Function form — reactive: re-derives the query from other reactive state.
@@ -1767,10 +1801,13 @@ const results = $derived(db.list('place', () => ({ term, limit: 20 })));
 ### Writes
 
 ```typescript
-// Create / update / delete — optimistically update the local index + IDB cache,
-// then persist via the auto-generated /api routes
+// Create — POSTs first; the local index and IDB cache take the server's row.
+// Fields with a `.default(...)` may be left out.
 const person = await db.create('person', { name: 'Alice', email: 'a@b.com' });
-const updated = await db.update('person', person.id, { name: 'Alice B.' });
+// Update / delete — applied to the local index first (rolled back if the
+// request fails), then persisted via the auto-generated /api routes.
+// An update takes a deep partial: nested objects are merged on the server.
+const updated = await db.update('person', person.id, { address: { city: 'Lyon' } });
 await db.delete('person', person.id);
 
 // Patch the LOCAL search index only — no server write. Use when the
@@ -1785,13 +1822,15 @@ const record = await db.uploadImage(file, {
 });
 ```
 
-All writes bump the entity's reactive version, so every `get`/`entity`/`list` reader of the same data updates automatically.
+Writes wait for an in-flight `init()`, and reject with a `503` (`code: 'worker_unavailable'`) when the client has no worker at all — on the server, before `init()`, or after `destroy()`. `id`, `created_at`, `updated_at` and `.readonly()` fields are type errors in an update patch.
+
+After a write, `db.get` readers of the row refetch and `db.list` handles re-run. `db.entity` instances are **not** updated by `db.update()`/`db.delete()` — they own their draft. Save through the instance (`person.save()`) when a form is open, or call its `load()` afterwards.
 
 ### Offline writes: the durable outbox
 
-By default a write is optimistic but not durable — the client applies it locally,
-POSTs it, and rolls back if the request fails. Close the tab mid-flight and the
-write is gone.
+By default a write is not durable — an update or delete is applied locally,
+sent, and rolled back if the request fails; a create waits for the server.
+Close the tab mid-flight and the write is gone.
 
 `offline: true` makes every mutation durable instead:
 
@@ -1817,12 +1856,23 @@ index, and appended to an `outbox` object store **before** any network attempt.
 The queue drains in `seq` order, one request at a time, on reconnect, on app
 foreground, after a successful mutation, and on a 30-second tick. Retries use
 exponential backoff with jitter, capped at 30 seconds, and continue indefinitely
-while the server is unreachable.
+while the server is unreachable. `408`, `425` and `429` answers retry the same
+way, waiting for the `Retry-After` header when the server sends one (at most 5
+minutes).
+
+A `401` is about the session, not the mutation: the queue **pauses** with every
+row kept, and `sync_state` reads `'unauthorized'`. It resumes on the next
+`init()`, when the device comes back online, when the app returns to the
+foreground, or when you call `db.drainOutbox()` (call it after signing in again).
+A successful read does not resume it, so an app with public reads does not
+re-send the queue on every read. A `403` is treated like any other
+`4xx`: that mutation fails and is rolled back, and the rest of the queue carries
+on.
 
 ```typescript
 db.pending_count; // mutations queued and not yet accepted
 db.failed;        // FailedOperation[] — rejected, awaiting a decision
-db.sync_state;    // 'synced' | 'syncing' | 'offline' | 'error'
+db.sync_state;    // 'synced' | 'syncing' | 'offline' | 'unauthorized' | 'error'
 
 await db.retryFailed(op_id);
 await db.discardFailed(op_id);
@@ -1834,7 +1884,7 @@ await db.drainOutbox();       // "try now"
 | | Default | `offline: true` |
 |---|---|---|
 | A mutation resolves | when the server confirms it | when it is queued and applied locally |
-| A rejected mutation | throws from `db.update(...)` | lands in `db.failed`, fires `onMutationFailed` |
+| A rejected mutation | throws from `db.update(...)` | lands in `db.failed`, fires `onMutationFailed`, and its local change is rolled back |
 | `db.create` returns | the server's row | the local projection (server defaults arrive with the echo) |
 | Primary keys | assigned by the server | minted on the client — **the table's primary key must be a string** |
 
@@ -1849,6 +1899,13 @@ for later mutations on the *same row*, which fail alongside it with
 write against a state that never existed; blocking the whole queue behind one
 rejected title change would be worse.
 
+**Rollback.** A mutation that lands in `failed` no longer shows locally: a
+rejected create's row is removed from the local index and entity cache, and a
+rejected update or delete drops the cached row and fetches the server's version
+back into the index (or removes the row when the server has none). `db.get`
+readers and `db.list` handles refresh. `discardFailed` therefore only clears the
+entry.
+
 `retryFailed` re-enters at the **back** of the queue — its original `seq` was
 consumed when it left, and re-using it would let it overtake newer work. It
 keeps its `op_id`, so the server still applies it exactly once.
@@ -1862,7 +1919,12 @@ recorded in an internal `_op_log`. See
 predates anything still queued. The worker layers the outbox back over every
 synced page before notifying subscribers, so an offline edit does not flicker
 away and come back — and a websocket echo for a row with queued changes is
-ignored, because it is stale by construction.
+ignored, because it is stale by construction. A sync page leaves such a row's
+cached copy alone and does not send `db.get` readers to refetch it, and a read
+that does reach the server gets the server's row with the queued changes
+applied on top. Locally, an update patch is merged the way the server merges it:
+nested objects key by key, arrays and binary values replaced, `null` clearing
+the field.
 
 **IndexedDB is required.** Where it is unavailable (private browsing, blocked
 storage) the client already degrades to server-only mode; with `offline: true` a
@@ -1874,9 +1936,32 @@ durable.
 ```typescript
 await db.init(); // load IDB, connect worker, start background sync (SSR no-op)
 await db.setScope(`org-${new_org_id}`); // switch scope — clears caches, re-inits
+await db.setScope(`org-${new_org_id}`, { hooks: ws.databaseHooks() }); // …with a new live channel
 await db.signOut(); // wipe ALL local data (IDB cache + search index) — see below
 await db.destroy(); // disconnect from the worker, clear subscriptions
 ```
+
+**Init.** If `init()` throws, `db.status` becomes `'error'` and `db.error` holds
+the reason; call `init()` again to retry. Calling `init()` again (or
+`setScope()`) replaces the websocket hook registrations rather than adding a
+second set.
+
+**Scope switch.** `setScope()` re-points the worker at another database. Work
+still in flight for the old scope — a sync page, a write's local echo, a query —
+is abandoned rather than written into the new one, and the worker drops the old
+scope's list subscriptions and outbox listeners. Under a SharedWorker the switch
+applies to every tab. Once the switch completes, list and `db.get` handles a
+component still reads are cleared and subscribe again against the new scope,
+and cached `db.entity()` instances drop their row (and any unsaved edit) and load
+again on their next read. Handles nothing reads are dropped.
+
+**Staying current without a websocket.** After the boot sync, the client syncs
+again when the browser comes back online and when the tab becomes visible, at
+most once every 30 seconds, unless `hooks.isLive()` reports a live change feed.
+
+**Several clients in one tab** share one worker connection. `destroy()` on one
+of them leaves the connection open for the others; it closes when the last one
+is destroyed.
 
 **Sign-out.** `db.signOut()` deletes the scope's entire IndexedDB database —
 cached entities, sync cursors, and the local search index — so nothing
@@ -1892,12 +1977,13 @@ brings it back.
 
 | Property  | Type             | Description                                                                                           |
 | --------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
-| `status`  | `DatabaseStatus` | Lifecycle: `'idle'` (SSR / before `init()`) → `'initializing'` → `'ready'` → `'signed_out'`           |
+| `status`  | `DatabaseStatus` | Lifecycle: `'idle'` (SSR / before `init()`) → `'initializing'` → `'ready'` (or `'error'` when `init()` failed) → `'signed_out'` |
+| `error`   | `unknown`        | Why the last `init()` failed, while `status === 'error'`                                              |
 | `syncing` | `boolean`        | Whether the initial background sync is in progress (the client is already usable while it runs)       |
 | `synced`  | `boolean`        | Whether the initial sync has completed (local search answers from a fully mirrored index)             |
 | `pending_count` | `number`   | Queued mutations not yet accepted by the server (`offline: true` only)                                |
 | `failed`  | `FailedOperation[]` | Mutations the server rejected, awaiting `retryFailed` / `discardFailed`                          |
-| `sync_state` | `SyncState`   | `'synced'` \| `'syncing'` \| `'offline'` \| `'error'` — the whole sync UI in one value               |
+| `sync_state` | `SyncState`   | `'synced'` \| `'syncing'` \| `'offline'` \| `'unauthorized'` \| `'error'` — the whole sync UI in one value |
 
 ### Query routing
 
@@ -2026,7 +2112,7 @@ The root entry never drags server code into a client or worker bundle: the Svelt
 | `scoped`                                      | `scoped(db, actor, operation?)` → an actor-attributed (and optionally grouped) write handle (see [Actor attribution](#actor-attribution)) |
 | `DEFAULT_ACTOR`                               | The actor recorded for an unattributed write — `'system'`                      |
 | `ScopedDatabase`, `WriteOptions` *(types)*    | The scoped write surface and the trailing `{ actor, operation }` option            |
-| `ChangeLogEntry`, `HistoryOptions`, `ChangesSinceOptions`, `BatchChangesOptions` *(types)* | The [change log](#change-log--history) read API's shapes |
+| `ChangeLogEntry`, `HistoryOptions`, `ChangesSinceOptions`, `OperationChangesOptions` *(types)* | The [change log](#change-log--history) read API's shapes |
 | `PendingFileDeletion`, `PendingFileDeletionsOptions` *(types)* | The [file deletion queue](#file-deletion-queue)'s shapes       |
 | `DatabaseSyncRequest`, `DatabaseSyncResponse`, `DatabaseServerTransaction`, `DatabaseServerTransactionResult` *(types)* | Sync and transaction shapes |
 
@@ -2041,15 +2127,8 @@ The root entry never drags server code into a client or worker bundle: the Svelt
 | `DatabaseClientConfig` | Type for the `DatabaseClient` constructor config                       |
 | `SearchHit`            | Type for a single search result hit                                    |
 | `SearchResult`         | Type for a one-shot `.load()` result (`hits`, `items`, `count`, `mode`) |
+| `CreateInput`, `UpdatePatch` | Types of `db.create()` data (defaulted fields optional) and `db.update()` patches (deep partial, no managed or readonly fields) |
 | `ListQueryInit`        | Type for the `db.list` query argument (object or reactive function)    |
 | `HandleStatus`         | `'loading' \| 'refreshing' \| 'ready' \| 'error'`                      |
 | `SearchQueryInput`, `ValidSearchQuery`, `encodeSearchQuery`, `decodeSearchQuery` | Query codec re-exports         |
 | `WorkerSearchResult`   | Type for raw search results from the worker                            |
-
-### `@delightstack/database/schema`
-
-| Export           | Description                                                     |
-| ---------------- | --------------------------------------------------------------- |
-| `Database`       | The schema namespace (same as the main entry's)                 |
-| `FieldValidator` | The in-house per-field validator                                |
-| `FieldGenerator` | *(type)* The field builder type                                 |

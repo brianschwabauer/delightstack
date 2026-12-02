@@ -32,9 +32,15 @@ export interface FileStore<Body = unknown> {
  * be looked up in the old one and read as `null`:
  *
  * ```ts
- * const store_name = page.snapshot?.store ?? 'MEDIA';
- * const object = await resolveFile(page.snapshot, env[store_name]);
+ * const stores: Record<string, R2Bucket> = { MEDIA: env.MEDIA, ARCHIVE: env.ARCHIVE };
+ * const store = stores[page.snapshot?.store ?? 'MEDIA'];
+ * if (!store) throw DelightError.badRequest('Unknown file store');
+ * const object = await resolveFile(page.snapshot, store);
  * ```
+ *
+ * Map the store names you use to their bindings rather than indexing `env`
+ * with the reference's `store`: a reference written through the HTTP routes
+ * came from the client, and could name any binding the Worker has.
  *
  * This function deliberately does not do that lookup itself: it would need the
  * whole `env` and the schema, and both belong to the caller.

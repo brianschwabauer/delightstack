@@ -29,6 +29,9 @@ import { getFieldValue, isArrayFieldType, type WhereSchema } from './where.js';
 /** Orama's default cap on returned string-facet values. */
 export const DEFAULT_STRING_FACET_LIMIT = 10;
 
+/** The most ranges one number facet may ask for. */
+export const MAX_FACET_RANGES = 100;
+
 /** Count facets for every requested field over the full matched set. */
 export function computeFacets(
 	docs: readonly Record<string, unknown>[],
@@ -133,6 +136,13 @@ function countNumberFacet(
 		throw DelightError.badRequest(`Number facet "${field}" needs at least one range.`, {
 			code: 'invalid_facet_definition',
 		});
+	}
+	// Every document is tested against every range, so the list is capped.
+	if (ranges.length > MAX_FACET_RANGES) {
+		throw DelightError.badRequest(
+			`Number facet "${field}" has ${ranges.length} ranges; the limit is ${MAX_FACET_RANGES}.`,
+			{ code: 'invalid_facet_definition' },
+		);
 	}
 	const values: Record<string, number> = {};
 	for (const range of ranges) values[`${range.from}-${range.to}`] = 0;

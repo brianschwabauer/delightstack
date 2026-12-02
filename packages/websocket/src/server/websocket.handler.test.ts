@@ -68,10 +68,19 @@ describe('createWebsocketHandle', () => {
 		expect(await response.text()).toBe('resolved');
 	});
 
-	it('passes through non-upgrade requests on the websocket path', async () => {
-		const { response, resolve } = await run({}, makeEvent({ upgrade: false }));
+	it('passes through authorized non-upgrade requests on the websocket path', async () => {
+		const { response, resolve } = await run(
+			{},
+			makeEvent({ upgrade: false, locals: auth_locals }),
+		);
 		expect(resolve).toHaveBeenCalledTimes(1);
 		expect(await response.text()).toBe('resolved');
+	});
+
+	it('answers an unauthorized non-upgrade request with 401, so a client can tell why its upgrade failed', async () => {
+		const { response, resolve } = await run({}, makeEvent({ upgrade: false }));
+		expect(resolve).not.toHaveBeenCalled();
+		expect(response.status).toBe(401);
 	});
 
 	it('intercepts a custom path when configured', async () => {

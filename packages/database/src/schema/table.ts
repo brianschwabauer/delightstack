@@ -105,7 +105,7 @@ function recursivelyBuildSearchSchema(
 	searchable_fields: string[],
 	sortable_fields: string[],
 	carried_fields: string[],
-	file_fields: Record<string, { store: string }>,
+	file_fields: Record<string, { store: string; stores?: string[]; key_prefix?: string }>,
 	server_indexed_fields: string[],
 	search_options: Record<string, SearchFieldOptions>,
 ): AnySearchSchema | SearchableType | undefined {
@@ -114,7 +114,11 @@ function recursivelyBuildSearchSchema(
 	// top-level fields, and a nested reference that syncs (carried handles
 	// nesting) but never enqueues for deletion is an invisible storage leak.
 	if (subfield.type === 'file' && path) {
-		file_fields[path] = { store: subfield.store };
+		file_fields[path] = {
+			store: subfield.store,
+			...(subfield.stores ? { stores: subfield.stores } : {}),
+			...(subfield.key_prefix ? { key_prefix: subfield.key_prefix } : {}),
+		};
 	}
 	// The "carried, not indexed" tier, tested before anything else so it wins
 	// over the per-type branches below. Recording the path
@@ -283,7 +287,13 @@ function recursivelyBuildSearchSchema(
  * words. A datetime tokenizes into `2026`, `11`, `07t09`…; a URL into
  * `https`, `com` and path fragments that then match unrelated searches.
  */
-const KEYWORD_FORMATS: ReadonlySet<string> = new Set(['datetime', 'date', 'time', 'uuid', 'url']);
+const KEYWORD_FORMATS: ReadonlySet<string> = new Set([
+	'datetime',
+	'date',
+	'time',
+	'uuid',
+	'url',
+]);
 
 /**
  * Field names that almost always hold an identifier, key, hash, token, URL or
@@ -296,7 +306,10 @@ const IDENTIFIER_NAME =
 	/(?:^|_)(?:ids?|keys?|urls?|uris?|hash(?:es)?|tokens?|uuids?|guids?|etag|sha\d*|checksum)$|_at$/;
 
 /** Throw for a full-text field whose name says it is not text (see IDENTIFIER_NAME). */
-function guardTextField(path: string, options: SearchFieldOptionsInput | undefined): void {
+function guardTextField(
+	path: string,
+	options: SearchFieldOptionsInput | undefined,
+): void {
 	if (!path || options?.text === true) return;
 	const name = path.split('.').pop() ?? path;
 	if (!IDENTIFIER_NAME.test(name)) return;
@@ -319,7 +332,11 @@ function recordSearchOptions(
 	if (!path || !options) return;
 	const recorded: SearchFieldOptions = {};
 	if (options.weight !== undefined) {
-		if (typeof options.weight !== 'number' || !Number.isFinite(options.weight) || options.weight <= 0) {
+		if (
+			typeof options.weight !== 'number' ||
+			!Number.isFinite(options.weight) ||
+			options.weight <= 0
+		) {
 			throw new DelightError({
 				message: `Field '${path}': searchable({ weight }) must be a positive number.`,
 				status: 400,
@@ -1207,7 +1224,10 @@ export namespace Database {
 			/** Top-level fields stored as JSON text in their own column */
 			json_fields: string[];
 			/** `file()` fields mapped to the store binding their objects live in */
-			file_fields: Record<string, { store: string }>;
+			file_fields: Record<
+				string,
+				{ store: string; stores?: string[]; key_prefix?: string }
+			>;
 			/** The table's change-log settings (see `TableOptions.history`) */
 			history: TableHistoryConfig;
 			/** Whether raw SQL writes are caught up (see `TableOptions.capture_raw_writes`) */
@@ -1313,7 +1333,10 @@ export namespace Database {
 			blob_fields: string[];
 			/** Top-level fields stored as JSON text in their own column */
 			json_fields: string[];
-			file_fields: Record<string, { store: string }>;
+			file_fields: Record<
+				string,
+				{ store: string; stores?: string[]; key_prefix?: string }
+			>;
 			history: TableHistoryConfig;
 			capture_raw_writes: boolean;
 			search_options: Record<string, SearchFieldOptions>;
@@ -1386,7 +1409,10 @@ export namespace Database {
 		const blob_fields: string[] = [];
 		/** Top-level fields stored as JSON text in their own column. */
 		const json_fields: string[] = [];
-		const file_fields: Record<string, { store: string }> = {};
+		const file_fields: Record<
+			string,
+			{ store: string; stores?: string[]; key_prefix?: string }
+		> = {};
 		const search_options: Record<string, SearchFieldOptions> = {};
 		const history_enabled = options?.history === true;
 		const raw_retention = options?.history_retention_days;
@@ -1921,3 +1947,24 @@ export namespace Database {
 		} as unknown as Instance;
 	}
 }
+
+/** Top-level fields of `T` declared with `.default(...)`. */
+type DefaultedKeys<T extends Database.Table> = {
+	[K in keyof T['_']]: T['_'][K] extends { _: { has_default: true } } ? K : never;
+}[keyof T['_']];
+
+/**
+ * What a create accepts: the entity without the server-managed fields
+ * (`id`, `created_at`, `updated_at`), with every `.default(...)` field
+ * optional (the server fills it in). `.optional()` fields are already optional
+ * on the entity.
+ */
+export type CreateInput<T extends Database.Table> = {
+	[K in keyof Omit<
+		Database.Entity<T>,
+		'id' | 'created_at' | 'updated_at' | DefaultedKeys<T>
+	>]: Database.Entity<T>[K];
+} & {
+	[K in Exclude<DefaultedKeys<T>, 'id' | 'created_at' | 'updated_at'> &
+		keyof Database.Entity<T>]?: Database.Entity<T>[K];
+};

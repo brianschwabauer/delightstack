@@ -268,6 +268,23 @@ describe('DatabaseServer: file deletion queue', () => {
 		expect(fixture.db.pendingFileDeletions()).toEqual([]);
 		expect(fixture.db.releaseFileDeletions([])).toBe(0);
 	});
+
+	it('releases a page larger than one statement can bind', () => {
+		fixture.db.batch(() => {
+			for (let i = 0; i < 250; i++) {
+				const asset = createAsset(fixture, { title: `a${i}`, cover: reference(`k${i}`) });
+				fixture.db.delete('assets', asset.id);
+			}
+		});
+		const pending = fixture.db.pendingFileDeletions({ limit: 1000 });
+		expect(pending).toHaveLength(250);
+		fixture.state.log.length = 0;
+		expect(fixture.db.releaseFileDeletions(pending.map((row) => row.id))).toBe(250);
+		expect(fixture.db.pendingFileDeletions()).toEqual([]);
+		const deletes = fixture.state.log.filter((entry) => entry.sql.startsWith('DELETE'));
+		expect(deletes.length).toBeGreaterThan(1);
+		for (const entry of deletes) expect(entry.params.length).toBeLessThanOrEqual(100);
+	});
 });
 
 /* -------------------------------------------------------------------------- */

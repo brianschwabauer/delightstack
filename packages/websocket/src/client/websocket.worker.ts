@@ -11,7 +11,12 @@ interface ConnectOptions {
 	channel_name: string;
 }
 
-type WorkerStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+type WorkerStatus =
+	| 'disconnected'
+	| 'connecting'
+	| 'connected'
+	| 'reconnecting'
+	| 'unauthorized';
 
 /** Per-org connection state */
 interface Connection {
@@ -30,6 +35,8 @@ interface Connection {
 	frame_count: number;
 	/** Pending liveness probe started by `nudge()` on a socket that looks open. */
 	probe_timer: ReturnType<typeof setTimeout> | null;
+	/** Bumped by every connection attempt, so a late auth probe can tell it is stale. */
+	attempt: number;
 	intentional_close: boolean;
 }
 
@@ -69,6 +76,12 @@ export class WebsocketWorker {
 		const existing = this.#connections.get(options.channel_name);
 		if (existing) {
 			existing.tab_count++;
+			// The server refused this session; a tab connecting is a reason to ask again.
+			if (existing.status === 'unauthorized') {
+				existing.reconnect_attempts = 0;
+				this.#doConnect(existing);
+				return;
+			}
 			// Announce the status this connection is ALREADY in. `#setStatus` only fires on
 			// socket transitions, so a tab joining an already-open socket would otherwise
 			// never hear one: its client stays at the initial 'disconnected' and reports
@@ -93,6 +106,7 @@ export class WebsocketWorker {
 			last_frame_at: 0,
 			frame_count: 0,
 			probe_timer: null,
+			attempt: 0,
 			intentional_close: false,
 		};
 		this.#connections.set(options.channel_name, conn);
@@ -192,6 +206,8 @@ export class WebsocketWorker {
 			conn.ws = null;
 		}
 		this.#setStatus(conn, conn.reconnect_attempts > 0 ? 'reconnecting' : 'connecting');
+		const attempt = ++conn.attempt;
+		let opened = false;
 
 		try {
 			conn.ws = new WebSocket(conn.url);
@@ -201,6 +217,7 @@ export class WebsocketWorker {
 		}
 
 		conn.ws.onopen = () => {
+			opened = true;
 			conn.reconnect_attempts = 0;
 			conn.last_frame_at = Date.now();
 			this.#setStatus(conn, 'connected');
@@ -226,6 +243,7 @@ export class WebsocketWorker {
 			this.#stopPing(conn);
 			if (!conn.intentional_close) {
 				this.#scheduleReconnect(conn);
+				if (!opened) void this.#probeAuth(conn, attempt);
 			} else {
 				this.#setStatus(conn, 'disconnected');
 			}
@@ -255,9 +273,10 @@ export class WebsocketWorker {
 	}
 
 	/**
-	 * Retries forever. Giving up after N attempts left a tab that slept through
-	 * an outage permanently offline — live updates stopped until a reload — and a
-	 * capped backoff already keeps a long outage cheap.
+	 * Retries until the server says the session is not allowed (see
+	 * {@link #probeAuth}). Giving up after N attempts left a tab that slept
+	 * through an outage permanently offline — live updates stopped until a
+	 * reload — and a capped backoff already keeps a long outage cheap.
 	 */
 	#scheduleReconnect(conn: Connection): void {
 		this.#clearReconnectTimer(conn);
@@ -273,6 +292,41 @@ export class WebsocketWorker {
 			conn.reconnect_timer = null;
 			this.#doConnect(conn);
 		}, delay + jitter);
+	}
+
+	/**
+	 * A socket that closed without ever opening may have been refused by the
+	 * server, and the WebSocket API hides the status of a failed upgrade. Ask
+	 * the same URL over plain HTTP: a 401 or 403 means retrying cannot succeed
+	 * until the session changes, so the retry loop stops at `'unauthorized'`
+	 * until a tab connects again or a nudge arrives. Any other answer, or no
+	 * answer, leaves the scheduled reconnect alone. The answer is ignored once
+	 * a newer attempt has started.
+	 */
+	async #probeAuth(conn: Connection, attempt: number): Promise<void> {
+		let status: number | undefined;
+		try {
+			const url = new URL(conn.url);
+			if (url.protocol === 'wss:') url.protocol = 'https:';
+			else if (url.protocol === 'ws:') url.protocol = 'http:';
+			const response = await fetch(url, { method: 'GET', credentials: 'include' });
+			status = response.status;
+			void response.body?.cancel().catch(() => {});
+		} catch {
+			return;
+		}
+		if (status !== 401 && status !== 403) return;
+		if (
+			conn.attempt !== attempt ||
+			conn.intentional_close ||
+			conn.ws !== null ||
+			this.#connections.get(conn.channel_name) !== conn
+		) {
+			return;
+		}
+		this.#clearReconnectTimer(conn);
+		conn.reconnect_attempts = 0;
+		this.#setStatus(conn, 'unauthorized');
 	}
 
 	#clearReconnectTimer(conn: Connection): void {

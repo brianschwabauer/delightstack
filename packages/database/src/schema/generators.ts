@@ -612,11 +612,37 @@ export class BlobFieldGenerator extends BaseFieldGenerator {
 export class FileFieldGenerator extends CarriableFieldGenerator {
 	declare readonly _: FileField;
 
-	constructor(options: { store: string; carried?: boolean }) {
+	constructor(options: {
+		store: string;
+		carried?: boolean;
+		stores?: string[];
+		key_prefix?: string;
+	}) {
 		super();
 		if (!options?.store) {
 			throw new DelightError({
 				message: 'schema.file() requires a `store` binding name',
+				status: 400,
+				code: 'invalid_schema',
+			});
+		}
+		if (
+			options.stores !== undefined &&
+			(!Array.isArray(options.stores) ||
+				options.stores.some((store) => typeof store !== 'string' || store.length === 0))
+		) {
+			throw new DelightError({
+				message: 'schema.file() `stores` must be an array of non-empty store names',
+				status: 400,
+				code: 'invalid_schema',
+			});
+		}
+		if (
+			options.key_prefix !== undefined &&
+			(typeof options.key_prefix !== 'string' || options.key_prefix.length === 0)
+		) {
+			throw new DelightError({
+				message: 'schema.file() `key_prefix` must be a non-empty string',
 				status: 400,
 				code: 'invalid_schema',
 			});
@@ -629,6 +655,8 @@ export class FileFieldGenerator extends CarriableFieldGenerator {
 			type: 'file',
 			store: options.store,
 			carried: options.carried !== false,
+			...(options.stores ? { stores: [...options.stores] } : {}),
+			...(options.key_prefix ? { key_prefix: options.key_prefix } : {}),
 		} as FileField;
 		field.schema = new FieldValidator(field);
 		(this as { _: FileField })._ = field;
@@ -1050,10 +1078,21 @@ export class DatabaseGenerator {
 	 * build a URL, but never indexed. Pass `carried: false` to keep it on the
 	 * server, for a private key you do not want in every browser's IndexedDB.
 	 *
+	 * A reference written by a client through the HTTP routes may name a
+	 * `store` only from `stores`, and its `key` must start with `key_prefix`
+	 * when one is set. Server code writing through the Durable Object is not
+	 * restricted.
+	 *
 	 * @example schema.file({ store: 'MEDIA' })
 	 * @example schema.file({ store: 'PRIVATE', carried: false })
+	 * @example schema.file({ store: 'MEDIA', stores: ['MEDIA', 'ARCHIVE'], key_prefix: 'uploads/' })
 	 */
-	file(options: { store: string; carried?: boolean }): FileFieldGenerator {
+	file(options: {
+		store: string;
+		carried?: boolean;
+		stores?: string[];
+		key_prefix?: string;
+	}): FileFieldGenerator {
 		return new FileFieldGenerator(options);
 	}
 

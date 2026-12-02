@@ -84,11 +84,23 @@ function channel(): FakeBroadcastChannel {
 	return channels[0];
 }
 
+/** What the plain-HTTP auth probe answers; a test replaces it. */
+let probe: ReturnType<typeof vi.fn<(url: URL, init?: RequestInit) => Promise<Response>>>;
+
+/** Let the probe's promise chain settle (fake timers do not run microtasks). */
+async function flush(): Promise<void> {
+	for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
 beforeEach(() => {
 	vi.useFakeTimers();
 	vi.spyOn(Math, 'random').mockReturnValue(0.5); // no reconnect jitter
 	FakeWebSocket.instances = [];
 	channels = [];
+	probe = vi.fn(
+		async (_url: URL, _init?: RequestInit) => new Response(null, { status: 404 }),
+	);
+	vi.stubGlobal('fetch', probe);
 	const original = FakeBroadcastChannel;
 	vi.stubGlobal(
 		'BroadcastChannel',
@@ -389,6 +401,99 @@ describe('WebsocketWorker', () => {
 			await worker.connect(OPTIONS); // CONNECTING
 			await worker.nudge('org1');
 			expect(FakeWebSocket.instances).toHaveLength(1);
+		});
+	});
+
+	describe('unauthorized', () => {
+		it.each([401, 403])(
+			'stops retrying when a socket that never opened is answered %i over HTTP',
+			async (status) => {
+				probe.mockResolvedValue(new Response(null, { status }));
+				const worker = new WebsocketWorker();
+				await worker.connect(OPTIONS);
+				lastSocket().onclose?.(); // refused before it ever opened
+				await flush();
+
+				expect(probe).toHaveBeenCalledTimes(1);
+				const [url, init] = probe.mock.calls[0];
+				expect(String(url)).toBe('https://example.com/api/websocket');
+				expect(init).toEqual({ method: 'GET', credentials: 'include' });
+				expect(await worker.getStatus('org1')).toBe('unauthorized');
+				expect(statusEvents().at(-1)).toBe('unauthorized');
+
+				vi.advanceTimersByTime(120_000);
+				expect(FakeWebSocket.instances).toHaveLength(1);
+			},
+		);
+
+		it('keeps the normal backoff for any other answer, or no answer', async () => {
+			const worker = new WebsocketWorker();
+			await worker.connect(OPTIONS);
+
+			lastSocket().onclose?.(); // probe answers 404
+			await flush();
+			vi.advanceTimersByTime(1_000);
+			expect(FakeWebSocket.instances).toHaveLength(2);
+
+			probe.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+			lastSocket().onclose?.();
+			await flush();
+			vi.advanceTimersByTime(2_000);
+			expect(FakeWebSocket.instances).toHaveLength(3);
+			// One probe per failed attempt.
+			expect(probe).toHaveBeenCalledTimes(2);
+			expect(await worker.getStatus('org1')).toBe('reconnecting');
+		});
+
+		it('does not probe after a socket that had opened drops', async () => {
+			const worker = new WebsocketWorker();
+			await worker.connect(OPTIONS);
+			lastSocket().open();
+			lastSocket().onclose?.();
+			await flush();
+			expect(probe).not.toHaveBeenCalled();
+		});
+
+		it('ignores a probe answer that arrives after the next attempt started', async () => {
+			let answer!: (response: Response) => void;
+			probe.mockImplementationOnce(
+				() =>
+					new Promise<Response>((resolve) => {
+						answer = resolve;
+					}),
+			);
+			const worker = new WebsocketWorker();
+			await worker.connect(OPTIONS);
+			lastSocket().onclose?.();
+			vi.advanceTimersByTime(1_000); // the retry fires before the probe answers
+			expect(FakeWebSocket.instances).toHaveLength(2);
+
+			answer(new Response(null, { status: 401 }));
+			await flush();
+			expect(await worker.getStatus('org1')).toBe('reconnecting');
+			lastSocket().open();
+			expect(await worker.getStatus('org1')).toBe('connected');
+		});
+
+		it('tries again on a nudge, and when another tab connects', async () => {
+			probe.mockResolvedValue(new Response(null, { status: 401 }));
+			const worker = new WebsocketWorker();
+			await worker.connect(OPTIONS);
+			lastSocket().onclose?.();
+			await flush();
+			expect(await worker.getStatus('org1')).toBe('unauthorized');
+
+			await worker.nudge('org1');
+			expect(FakeWebSocket.instances).toHaveLength(2);
+			expect(await worker.getStatus('org1')).toBe('connecting');
+			lastSocket().onclose?.();
+			await flush();
+			expect(await worker.getStatus('org1')).toBe('unauthorized');
+
+			await worker.connect(OPTIONS); // a second tab
+			expect(FakeWebSocket.instances).toHaveLength(3);
+			lastSocket().open();
+			expect(await worker.getStatus('org1')).toBe('connected');
 		});
 	});
 

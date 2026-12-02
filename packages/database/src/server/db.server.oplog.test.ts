@@ -210,6 +210,55 @@ describe('op_id dedupe', () => {
 		expect(db.list('doc', { limit: 10 }).count).toBe(1);
 	});
 
+	it('refuses a known op_id on a different write with a 409, applying nothing', () => {
+		const { db } = createServer();
+		const mine = db.create('item', { name: 'mine', count: 1 });
+		const theirs = db.create('item', { name: 'theirs', count: 1 });
+		const applied = db.update(
+			'item',
+			mine.id as string,
+			{ count: 2 },
+			{ op_id: 'op-shared' },
+		);
+		expect(applied.count).toBe(2);
+
+		const conflict = expect.objectContaining({
+			status: 409,
+			code: 'operation_id_conflict',
+		});
+		// Another row: not a replay, and must not hand back `mine`.
+		expect(() =>
+			db.update('item', theirs.id as string, { count: 7 }, { op_id: 'op-shared' }),
+		).toThrowError(conflict);
+		expect(db.get('item', theirs.id as string).count).toBe(1);
+		// Another kind of write.
+		expect(() =>
+			db.delete('item', mine.id as string, { op_id: 'op-shared' }),
+		).toThrowError(conflict);
+		expect(db.get('item', mine.id as string).count).toBe(2);
+		// Another table.
+		expect(() => db.create('doc', { title: 'x' }, { op_id: 'op-shared' })).toThrowError(
+			conflict,
+		);
+		expect(db.list('doc', { limit: 10 }).count).toBe(0);
+		// A client-minted create under an id another key already used.
+		db.create('item', { id: 'k1', name: 'one' } as never, {
+			preserve_id: true,
+			op_id: 'op-minted',
+		});
+		expect(() =>
+			db.create('item', { id: 'k2', name: 'two' } as never, {
+				preserve_id: true,
+				op_id: 'op-minted',
+			}),
+		).toThrowError(conflict);
+
+		// The real replay still returns the recorded result.
+		expect(
+			db.update('item', mine.id as string, { count: 2 }, { op_id: 'op-shared' }),
+		).toEqual(applied);
+	});
+
 	it('refuses an op_id on batch(), whose return value cannot be recorded', () => {
 		const { db } = createServer();
 		expect(() =>

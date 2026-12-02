@@ -74,7 +74,8 @@ describe('library writes', () => {
 			sql.exec(
 				`CREATE TRIGGER count_captures AFTER INSERT ON _changes BEGIN INSERT INTO captured VALUES (NEW.entity_type, NEW.op); END`,
 			);
-			const captured = () => Number(sql.exec(`SELECT COUNT(*) AS n FROM captured`).one().n);
+			const captured = () =>
+				Number(sql.exec(`SELECT COUNT(*) AS n FROM captured`).one().n);
 			const deal = seedDeal(server);
 			expect(captured()).toBe(0);
 			server.update('deal', deal.id, { notes: 'x', address: '9 Oak Street' });
@@ -179,11 +180,34 @@ describe('raw SQL writes', () => {
 		await runInDurableObject(stub(), async (db: TestDatabase) => {
 			const { server } = open(db);
 			const deal = seedDeal(server);
-			const ahead = Date.now() + 60_000;
-			server.exec(`UPDATE deal SET updated_at = ?, city = 'Emporia' WHERE id = ?`, ahead, deal.id);
+			const ahead = Date.now() + 2_000;
+			server.exec(
+				`UPDATE deal SET updated_at = ?, city = 'Emporia' WHERE id = ?`,
+				ahead,
+				deal.id,
+			);
 			expect(server.get('deal', deal.id).updated_at).toBe(ahead);
 			// ...and the rest of the catch-up still happened
 			expect(hits(server, 'deal', 'emporia')).toEqual([deal.id]);
+		});
+	});
+
+	it('cuts a far-future raw updated_at back so it cannot move the clock for good', async () => {
+		await runInDurableObject(stub(), async (db: TestDatabase) => {
+			const { server } = open(db);
+			const deal = seedDeal(server);
+			const year_ahead = Date.now() + 365 * 24 * 60 * 60 * 1000;
+			server.exec(
+				`UPDATE deal SET updated_at = ?, city = 'Emporia' WHERE id = ?`,
+				year_ahead,
+				deal.id,
+			);
+			const stamped = server.get('deal', deal.id).updated_at;
+			expect(stamped).toBeLessThanOrEqual(Date.now() + 5_000);
+			expect(stamped).toBeGreaterThan(deal.updated_at);
+			// The next ordinary write is stamped near now, not after next year.
+			const next = server.update('deal', deal.id, { city: 'Hays' });
+			expect(next.updated_at).toBeLessThan(Date.now() + 60_000);
 		});
 	});
 
@@ -207,13 +231,18 @@ describe('raw SQL writes', () => {
 				})),
 			);
 			const cursor = (
-				server.sync({ entity: { deal: { start_updated_at: 0, limit: 500 } } } as never) as {
+				server.sync({
+					entity: { deal: { start_updated_at: 0, limit: 500 } },
+				} as never) as {
 					entity: { deal: { end_updated_at: number } };
 				}
 			).entity.deal.end_updated_at;
 			// Backdated, and a raw insert stamped with the (now lagging) wall clock
 			const backdated = seedDeal(server);
-			server.exec(`UPDATE deal SET updated_at = 1, city = 'Hays' WHERE id = ?`, backdated.id);
+			server.exec(
+				`UPDATE deal SET updated_at = 1, city = 'Hays' WHERE id = ?`,
+				backdated.id,
+			);
 			server.exec(
 				`INSERT INTO deal (id, address, city, state, postal_code, kind, status, created_at, updated_at)
 				 VALUES ('rawnow', '5 Raw Road', 'Hays', 'KS', '67601', 'listing', 'draft', ?, ?)`,
@@ -225,7 +254,9 @@ describe('raw SQL writes', () => {
 			} as never) as {
 				entity: { deal: { created: { id: string }[]; updated: { id: string }[] } };
 			};
-			const seen = [...next.entity.deal.created, ...next.entity.deal.updated].map((d) => d.id);
+			const seen = [...next.entity.deal.created, ...next.entity.deal.updated].map(
+				(d) => d.id,
+			);
 			expect(seen).toContain(backdated.id);
 			expect(seen).toContain('rawnow');
 			expect(server.get('deal', backdated.id).updated_at).toBeGreaterThan(cursor);
@@ -335,7 +366,10 @@ describe('foreign-key cascades', () => {
 			expect(
 				Number(
 					db.state.storage.sql
-						.exec(`SELECT COUNT(*) AS n FROM search_documents WHERE doc_id = ?`, participant.id)
+						.exec(
+							`SELECT COUNT(*) AS n FROM search_documents WHERE doc_id = ?`,
+							participant.id,
+						)
 						.one().n,
 				),
 			).toBe(0);
@@ -402,7 +436,9 @@ describe('a database wiped under a live instance', () => {
 			seedDeal(server);
 			await db.state.storage.deleteAll();
 			// No `_changes` table any more: the pending check must not throw
-			expect(server.exec(`SELECT name FROM sqlite_schema WHERE type = 'table'`)).toEqual([]);
+			expect(server.exec(`SELECT name FROM sqlite_schema WHERE type = 'table'`)).toEqual(
+				[],
+			);
 		});
 	});
 });
@@ -422,11 +458,18 @@ describe('a row the catch-up cannot process', () => {
 				const good = server.create('clip', { title: 'good one' });
 				const bad = server.create('clip', { title: 'bad one', embedding: [1, 0, 0] });
 				// A zero vector can't be normalized: indexing it throws
-				bare.state.storage.sql.exec(`UPDATE clip SET embedding = '[0,0,0]' WHERE id = ?`, bad.id);
-				bare.state.storage.sql.exec(`UPDATE clip SET title = 'good two' WHERE id = ?`, good.id);
+				bare.state.storage.sql.exec(
+					`UPDATE clip SET embedding = '[0,0,0]' WHERE id = ?`,
+					bad.id,
+				);
+				bare.state.storage.sql.exec(
+					`UPDATE clip SET title = 'good two' WHERE id = ?`,
+					good.id,
+				);
 				// Reads keep working, and the good row is caught up
-				const titles = (server.list('clip', { term: 'two' } as never) as { hits: { id: string }[] })
-					.hits.map((hit) => hit.id);
+				const titles = (
+					server.list('clip', { term: 'two' } as never) as { hits: { id: string }[] }
+				).hits.map((hit) => hit.id);
 				expect(titles).toEqual([good.id]);
 				const report = server.schemaReport();
 				expect(report.pending_changes).toBe(0);

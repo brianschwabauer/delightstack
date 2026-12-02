@@ -135,7 +135,11 @@ export class WebsocketClient<
 	 */
 	#live_grace_ms = 60_000;
 
-	/** Current connection status (reactive) */
+	/**
+	 * Current connection status (reactive). `'unauthorized'` means the server
+	 * refused the session with 401 or 403 and reconnecting has stopped; call
+	 * `connect()` again (after signing in) or let the tab wake up to retry.
+	 */
 	get status(): ConnectionStatus {
 		return this.#status;
 	}
@@ -182,8 +186,13 @@ export class WebsocketClient<
 
 		const channel_name = `ws:${room}`;
 
-		// Already connected to this room — nothing to do
-		if (this.#channel_name === channel_name) return;
+		// Already connected to this room — nothing to do, unless the server
+		// refused the session: calling connect() again is how an app retries
+		// after signing in.
+		if (this.#channel_name === channel_name) {
+			if (this.#status === 'unauthorized') await this.checkConnection();
+			return;
+		}
 
 		// Disconnect from previous room if switching
 		if (this.#channel_name && this.#worker) {

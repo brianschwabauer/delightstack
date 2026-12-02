@@ -61,12 +61,20 @@ export interface WebsocketServerConfig<
 	 *
 	 * A filter that throws withholds the event from that one session and is
 	 * logged once per broadcast; the remaining sessions are unaffected.
+	 *
+	 * `data` and `sparse` are the payload the event would deliver, so a filter
+	 * can decide by owner without a database read. Both are absent on a
+	 * delete, and `data` is absent when the database runs with
+	 * `broadcast_data: false`. Treat them as read-only: every admitted session
+	 * receives the same serialized message.
 	 */
 	filterEntityChange?: (
 		change: {
 			action: 'created' | 'updated' | 'deleted';
 			entity_type: string;
 			id: string | number;
+			data?: Record<string, unknown>;
+			sparse?: Record<string, unknown>;
 		},
 		session: WebsocketSessionMeta<Meta>,
 	) => boolean;
@@ -88,7 +96,12 @@ export interface WebsocketServerConfig<
 		ephemeral_events?: string[];
 		/** Max tokens for the ephemeral bucket. @default 60 */
 		ephemeral_max_tokens?: number;
-		/** Refill interval (seconds) for the ephemeral bucket. @default 1 */
+		/**
+		 * Seconds per refilled token in the ephemeral bucket. The default, 1/30,
+		 * refills 30 tokens a second: enough for a presence cursor sending every
+		 * 45 ms, with room for bursts.
+		 * @default 1 / 30
+		 */
 		ephemeral_refill_every_seconds?: number;
 	};
 
@@ -362,7 +375,13 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 		// Serialize ONCE and reuse: a per-session JSON.stringify would scale the
 		// cost of every write with the size of the room.
 		const serialized = JSON.stringify(message);
-		const change = { action, entity_type, id };
+		const change = {
+			action,
+			entity_type,
+			id,
+			data: data as Record<string, unknown> | undefined,
+			sparse: sparse as Record<string, unknown> | undefined,
+		};
 		const disconnected: WebsocketSessionMeta<Meta>[] = [];
 		let logged_filter_error = false;
 
@@ -532,7 +551,7 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 			this.ephemeral_buckets,
 			key,
 			this.config.rate_limit?.ephemeral_max_tokens ?? 60,
-			this.config.rate_limit?.ephemeral_refill_every_seconds ?? 1,
+			this.config.rate_limit?.ephemeral_refill_every_seconds ?? 1 / 30,
 		);
 	}
 
@@ -561,8 +580,11 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 			}
 		}
 
-		// Consume one token
-		bucket.count--;
+		// Consume one token. A denied message takes nothing: an empty bucket
+		// stays at zero, so the sender is allowed again as soon as one token
+		// refills rather than after paying back every message it was refused.
+		const allowed = bucket.count > 0;
+		if (allowed) bucket.count--;
 		buckets.set(key, bucket);
 
 		// Clean up stale buckets (older than 10 minutes)
@@ -574,7 +596,7 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 			}
 		}
 
-		return bucket.count >= 0;
+		return allowed;
 	}
 }
 

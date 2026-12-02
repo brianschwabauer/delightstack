@@ -295,18 +295,14 @@ describe('query planning', () => {
 		);
 		expect(zero.result.hits.length).toBeGreaterThan(0);
 		const one = at(1);
-		expect(one.log.some((entry) => entry.sql.includes('search_entries'))).toBe(
-			false,
-		);
+		expect(one.log.some((entry) => entry.sql.includes('search_entries'))).toBe(false);
 		expect(one.result.hits.length).toBeGreaterThan(0);
 		// An intermediate weight reads both sides — the skip is the endpoints'.
 		const blend = at(0.5);
 		expect(blend.log.some((entry) => entry.sql.includes('FROM search_vectors'))).toBe(
 			true,
 		);
-		expect(blend.log.some((entry) => entry.sql.includes('search_entries'))).toBe(
-			true,
-		);
+		expect(blend.log.some((entry) => entry.sql.includes('search_entries'))).toBe(true);
 	});
 
 	it('DS-08: a skipped vector scan still validates the vector query', () => {
@@ -363,6 +359,49 @@ describe('query planning', () => {
 		for (const entry of sql.log) {
 			expect(entry.params.length).toBeLessThanOrEqual(100);
 		}
+	});
+
+	it('keeps a term plus a 100-parameter filter within 100 bindings', () => {
+		const { sql, engine } = load();
+		// Exactly the whole budget: the filter compiles exactly, and the term
+		// path must still find room to check the matched ids against it.
+		const statuses = ['published', ...Array.from({ length: 99 }, (_, i) => `s${i}`)];
+		sql.log.length = 0;
+		const result = engine.list('article', {
+			term: 'data',
+			where: { status: { in: statuses } },
+		});
+		for (const entry of sql.log) {
+			expect(entry.params.length).toBeLessThanOrEqual(100);
+		}
+		expect(result.hits.map((hit) => hit.id).sort()).toEqual(['a', 'c']);
+	});
+
+	it('counts an unfiltered browse from search_state, not COUNT(*)', () => {
+		const { sql, engine } = load();
+		const statements = statementsFor(sql, () => {
+			const result = engine.list('article', {
+				order: [{ field: 'updated_at', direction: 'DESC' }],
+				limit: 2,
+			});
+			expect(result.count).toBe(3);
+			expect(result.hits.map((hit) => hit.id)).toEqual(['c', 'b']);
+		});
+		expect(statements.some((entry) => entry.sql.includes('COUNT(*)'))).toBe(false);
+		// A filter still counts its own matches.
+		expect(engine.list('article', { where: { status: 'published' } }).count).toBe(2);
+	});
+
+	it('refuses more than 100 number-facet ranges', () => {
+		const { engine } = load();
+		const ranges = Array.from({ length: 101 }, (_, i) => ({ from: i, to: i + 1 }));
+		expect(() => engine.list('article', { facets: { rating: { ranges } } })).toThrowError(
+			expect.objectContaining({ status: 400, code: 'invalid_facet_definition' }),
+		);
+		expect(
+			engine.list('article', { facets: { rating: { ranges: ranges.slice(0, 100) } } })
+				.facets?.rating.count,
+		).toBe(100);
 	});
 
 	it('batches df and posting reads per token expansion, preserving scores', () => {

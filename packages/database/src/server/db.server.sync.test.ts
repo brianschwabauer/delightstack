@@ -414,3 +414,107 @@ describe('DatabaseServer.sync(): backfill ceiling (defer_over)', () => {
 		expect(entity.config_version).toBe(1);
 	});
 });
+
+describe('DatabaseServer.sync() — runs of equal timestamps', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.setSystemTime(T0);
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	/**
+	 * Give rows one shared timestamp behind the library's back, the way a
+	 * cascade or a migration can leave them. The capture log is cleared so the
+	 * next read does not re-stamp them.
+	 */
+	function stampTogether(
+		state: ReturnType<typeof createServer>['state'],
+		sql: string,
+		...params: (string | number)[]
+	) {
+		state.db.prepare(sql).run(...params);
+		try {
+			state.db.exec('DELETE FROM _changes;');
+		} catch {
+			// No capture table: nothing to clear.
+		}
+	}
+
+	it('never ends a page inside a run of rows that share a timestamp', () => {
+		const { db, state } = createServer();
+		const ids: string[] = [];
+		for (let i = 0; i < 3; i++) {
+			vi.setSystemTime(T0 + i * 1000);
+			ids.push(db.create('item', { name: `item ${i}` }).id as string);
+		}
+		stampTogether(state, 'UPDATE item SET updated_at = ?;', T0 + 5000);
+		expect(new Set(ids.map((id) => db.get('item', id).updated_at))).toEqual(
+			new Set([T0 + 5000]),
+		);
+		vi.setSystemTime(T0 + 10_000);
+		const doomed = db.create('item', { name: 'doomed' }).id as string;
+		vi.setSystemTime(T0 + 20_000);
+		db.delete('item', doomed);
+
+		const { created, updated, deleted, pages } = pageThroughSync(db, 1);
+		const seen = [...created, ...updated].map((doc: { id: string }) => doc.id).sort();
+		expect(seen).toEqual([...ids].sort());
+		expect(deleted).toEqual([doomed]);
+		// The run came back whole, on one page.
+		expect(pages.some((page) => page.created.length + page.updated.length === 3)).toBe(
+			true,
+		);
+	});
+
+	it('never ends a page inside a run of deletes that share a timestamp', () => {
+		const { db, state } = createServer();
+		const ids: string[] = [];
+		for (let i = 0; i < 4; i++) {
+			vi.setSystemTime(T0 + i * 1000);
+			ids.push(db.create('item', { name: `item ${i}` }).id as string);
+		}
+		vi.setSystemTime(T0 + 10_000);
+		for (const id of ids.slice(0, 3)) db.delete('item', id);
+		stampTogether(
+			state,
+			'UPDATE search_tombstones SET deleted_at = ? WHERE entity_type = ?;',
+			T0 + 20_000,
+			'item',
+		);
+		expect(
+			state.db
+				.prepare(
+					'SELECT DISTINCT deleted_at FROM search_tombstones WHERE entity_type = ?;',
+				)
+				.all('item'),
+		).toEqual([{ deleted_at: T0 + 20_000 }]);
+		vi.setSystemTime(T0 + 30_000);
+		db.update('item', ids[3], { name: 'later' });
+
+		const { created, updated, deleted } = pageThroughSync(db, 1);
+		expect(deleted.map(String).sort()).toEqual(ids.slice(0, 3).sort());
+		expect([...created, ...updated].map((doc: { id: string }) => doc.id)).toEqual([
+			ids[3],
+		]);
+	});
+
+	it('reads only as many tombstones as the page can use', () => {
+		const { db, state } = createServer();
+		for (let i = 0; i < 20; i++) {
+			vi.setSystemTime(T0 + i * 1000);
+			const id = db.create('item', { name: `item ${i}` }).id as string;
+			db.delete('item', id);
+		}
+		state.log.length = 0;
+		const entity = db.sync({ entity: { item: { start_updated_at: 0, limit: 3 } } }).entity
+			.item as SyncEntity;
+		expect(entity.deleted).toHaveLength(3);
+		const reads = state.log.filter((entry) =>
+			entry.sql.includes('FROM search_tombstones'),
+		);
+		expect(reads.length).toBeGreaterThan(0);
+		for (const read of reads) expect(read.sql).toMatch(/LIMIT 4;$/);
+	});
+});

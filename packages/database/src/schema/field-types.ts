@@ -497,6 +497,19 @@ export interface FileField extends Omit<
 	 * is what a reference gets when it does not say otherwise.
 	 */
 	store: string;
+	/**
+	 * The store names a client may put in {@link FileReference.store} through
+	 * the HTTP routes. Without it, a client-written reference may not name a
+	 * store at all. Writes made on the server through the Durable Object are
+	 * not restricted.
+	 */
+	stores?: string[];
+	/**
+	 * A prefix every client-written {@link FileReference.key} must start with
+	 * when it arrives through the HTTP routes. Writes made on the server through
+	 * the Durable Object are not restricted.
+	 */
+	key_prefix?: string;
 	/** The validator used to validate/parse the reference field */
 	schema: FieldValidator;
 }
@@ -786,7 +799,7 @@ export type StorageType<T> = T extends {
 			? 0 | 1
 			: TypeString extends 'object' | 'array' | 'vector' | 'geopoint' | 'file'
 				? // Always nullable at the SQL level (see table.ts), required or not
-					string | null
+						string | null
 				: TypeString extends 'enum'
 					? T extends { _: { options: infer EnumOptions extends string[] } }
 						? EnumOptions[number]
@@ -797,7 +810,9 @@ export type StorageType<T> = T extends {
 							? number
 							: TypeString extends 'primary_key'
 								? T extends {
-										_: { primary_key: { type: infer PKType extends 'string' | 'number' } };
+										_: {
+											primary_key: { type: infer PKType extends 'string' | 'number' };
+										};
 									}
 									? PKType extends 'string'
 										? string
@@ -805,7 +820,9 @@ export type StorageType<T> = T extends {
 									: never
 								: TypeString extends 'foreign_key'
 									? T extends {
-											_: { foreign_key: { type: infer FKType extends 'string' | 'number' } };
+											_: {
+												foreign_key: { type: infer FKType extends 'string' | 'number' };
+											};
 										}
 										? FKType extends 'string'
 											? string
@@ -836,7 +853,9 @@ export type IndexFieldType<T> = T extends {
 					? ArrayType extends 'string'
 						? T extends { _: { keyword: true } }
 							? `enum[]`
-							: T extends { _: { items: { _: { keyword: true } | { format: KeywordFormat } } } }
+							: T extends {
+										_: { items: { _: { keyword: true } | { format: KeywordFormat } } };
+								  }
 								? `enum[]`
 								: `string[]`
 						: ArrayType extends 'number'
@@ -862,20 +881,20 @@ export type IndexFieldType<T> = T extends {
 							? `enum`
 							: `string`
 						: TypeString extends 'number' | 'boolean' | 'geopoint' | 'enum'
-						? TypeString
-						: TypeString extends 'vector'
-							? `vector[${number}]`
-							: TypeString extends 'foreign_key'
-								? T extends {
-										_: {
-											foreign_key: { type: infer FKType extends 'string' | 'number' };
-										};
-									}
-									? FKType extends 'string'
-										? `enum`
-										: `number`
+							? TypeString
+							: TypeString extends 'vector'
+								? `vector[${number}]`
+								: TypeString extends 'foreign_key'
+									? T extends {
+											_: {
+												foreign_key: { type: infer FKType extends 'string' | 'number' };
+											};
+										}
+										? FKType extends 'string'
+											? `enum`
+											: `number`
+										: never
 									: never
-								: never
 					: never
 	: never;
 

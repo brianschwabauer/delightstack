@@ -431,3 +431,64 @@ describe('DatabaseServer: reserved-word identifiers', () => {
 		);
 	});
 });
+
+/* -------------------------------------------------------------------------- */
+/* Constraint violations                                                      */
+/* -------------------------------------------------------------------------- */
+
+const accountTable = Database.table('accounts', (s) => ({
+	id: s.primaryKey(),
+	name: s.string().searchable(),
+	handle: s.string().unique(),
+}));
+
+describe('DatabaseServer: constraint violations', () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it('answers a duplicate unique value with a 409 naming the field, not the SQL', () => {
+		const fixture = createServer({ accounts: accountTable } as unknown as Record<
+			string,
+			Database.Table
+		>);
+		fixture.db.create('accounts', { name: 'Ann', handle: 'ann' } as never);
+		let caught: unknown;
+		try {
+			fixture.db.create('accounts', { name: 'Other Ann', handle: 'ann' } as never);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toMatchObject({
+			status: 409,
+			code: 'unique_violation',
+			detail: 'handle',
+		});
+		expect((caught as Error).message).not.toMatch(/constraint|accounts\./i);
+		fixture.state.close();
+	});
+
+	it('answers a dangling foreign key with a 409', () => {
+		const fixture = createServer(FK_CONFIG);
+		// DO SQLite enforces foreign keys; the harness turns them off by default.
+		fixture.state.db.exec('PRAGMA foreign_keys = ON;');
+		let caught: unknown;
+		try {
+			fixture.db.create('books', { title: 'Orphan', author_id: 'nobody' } as never);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toMatchObject({ status: 409, code: 'foreign_key_violation' });
+		expect((caught as Error).message).not.toMatch(/constraint/i);
+		fixture.state.close();
+	});
+
+	it('keeps the existing 409 for a preserved id that is already taken', () => {
+		const fixture = createServer();
+		fixture.db.create('users', { id: 'u1', name: 'A' } as never, { preserve_id: true });
+		expect(() =>
+			fixture.db.create('users', { id: 'u1', name: 'B' } as never, { preserve_id: true }),
+		).toThrowError(expect.objectContaining({ status: 409, code: 'entity_exists' }));
+		fixture.state.close();
+	});
+});

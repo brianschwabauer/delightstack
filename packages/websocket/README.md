@@ -11,7 +11,7 @@ Real-time WebSocket layer for SvelteKit apps on Cloudflare Workers. Room-scoped 
 - **Typed custom events** — Pass a custom event map as a generic parameter for fully typed `on()` and `once()` listeners, while built-in events remain typed automatically.
 - **Typed session metadata** — Generic `Meta` parameter controls the shape of session metadata. Defaults to `AuthSessionMeta` for apps using `@delightstack/auth`. Pass your own type for custom metadata.
 - **Lifecycle hooks** — `onConnect`, `onDisconnect`, and `onMessage` hooks on the server for side effects like logging, analytics, or database writes.
-- **Automatic reconnection** — Exponential backoff with jitter (1s → 30s cap, 20 max attempts) and 30s client-side ping keep-alive.
+- **Automatic reconnection** — Exponential backoff with jitter (1s → 30s cap) and 30s client-side ping keep-alive.
 - **Rate limiting** — Built-in token bucket rate limiter on the server (per session, configurable burst and refill).
 - **DatabaseClient integration** — `ws.databaseHooks()` wires entity change events into `DatabaseClient` for automatic real-time sync of local search indexes.
 - **SvelteKit Handle** — `createWebsocketHandle()` intercepts upgrade requests, authorizes via `@delightstack/auth` locals or a custom callback, and forwards to the Durable Object.
@@ -141,6 +141,10 @@ export const ws = new WebsocketClient({ dev: import.meta.env.DEV });
 | `onDisconnect`                    | `(session, server) => void`                     | —       | Called after disconnect (session:disconnected broadcast). Session metadata still available. |
 | `rate_limit.max_tokens`           | `number`                                        | `30`    | Max burst size for the token bucket rate limiter.                                           |
 | `rate_limit.refill_every_seconds` | `number`                                        | `10`    | Seconds between token refills (1 token per interval).                                       |
+| `rate_limit.ephemeral_events`     | `string[]`                                      | —       | Event names, or prefixes ending in `:`, that use the separate ephemeral bucket.             |
+| `rate_limit.ephemeral_max_tokens` | `number`                                        | `60`    | Max burst size for the ephemeral bucket.                                                    |
+| `rate_limit.ephemeral_refill_every_seconds` | `number`                              | `1/30`  | Seconds per refilled ephemeral token (30 a second).                                         |
+| `filterEntityChange`              | `(change, session) => boolean`                  | —       | Withhold an `entity:*` event from a session. `change` carries `action`, `entity_type`, `id`, `data` and `sparse`. |
 
 ### WebsocketServer API
 
@@ -253,7 +257,7 @@ const websocketHandle = createWebsocketHandle({
 
 | Property       | Type                           | Description                                                       |
 | -------------- | ------------------------------ | ----------------------------------------------------------------- |
-| `ws.status`    | `ConnectionStatus`             | `'disconnected' \| 'connecting' \| 'connected' \| 'reconnecting'` |
+| `ws.status`    | `ConnectionStatus`             | `'disconnected' \| 'connecting' \| 'connected' \| 'reconnecting' \| 'unauthorized'` |
 | `ws.connected` | `boolean`                      | Derived from `status === 'connected'`                             |
 | `ws.sessions`  | `readonly SessionInfo<Meta>[]` | Currently connected sessions. Auto-updates from session events.   |
 
@@ -393,8 +397,10 @@ Attempt 2:  ~2s    (1000ms × 2¹ ± 30% jitter)
 Attempt 3:  ~4s    (1000ms × 2² ± 30% jitter)
 ...
 Attempt 15: ~30s   (capped at 30s)
-Attempt 20: ~30s   (last attempt, then gives up)
+Attempt 20+: ~30s  (keeps retrying)
 ```
+
+When an attempt closes before it ever opened, the worker asks the same URL once over plain HTTP; a `401` or `403` stops the retries and sets `ws.status` to `'unauthorized'` until `connect()` is called again or the tab wakes up (visible, focused, back online).
 
 The client also sends a `ping` every 30 seconds to detect dead connections and keep the WebSocket alive through proxies. The server responds with `pong` via the hibernation auto-response.
 
@@ -403,7 +409,8 @@ The client also sends a `ping` every 30 seconds to detect dead connections and k
 The server applies a token bucket rate limiter per session:
 
 - **Default:** 30 tokens max, refills 1 token every 10 seconds
-- When a client exceeds the limit, it receives an `error` event with status 429
+- When a client exceeds the limit, it receives an `error` event with status 429. A refused message costs no token, so the client is allowed again as soon as one refills
+- Events listed in `ephemeral_events` (presence cursors) use a separate bucket: 60 tokens max, refilling 30 a second
 - Stale buckets (inactive >10 minutes) are cleaned up when the map exceeds 100 entries
 
 ```typescript
@@ -512,7 +519,7 @@ type WebsocketMessage =
 | `AuthSessionMeta`             | Default metadata shape for `@delightstack/auth`                   |
 | `WebsocketSessionMeta`        | Full session metadata (ws_session_id, room, meta)                 |
 | `SessionInfo`                 | Client-side session info (ws_session_id, meta)                    |
-| `ConnectionStatus`            | `'disconnected' \| 'connecting' \| 'connected' \| 'reconnecting'` |
+| `ConnectionStatus`            | `'disconnected' \| 'connecting' \| 'connected' \| 'reconnecting' \| 'unauthorized'` |
 | `EntityChangeEvent`           | Entity change event for DatabaseClient integration                |
 
 ## Project Structure

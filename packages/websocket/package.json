@@ -60,7 +60,7 @@
 		"dev": "svelte-package -w -i src",
 		"check": "tsgo --noEmit",
 		"typecheck": "tsgo --noEmit",
-		"test": "vitest"
+		"test": "vitest run"
 	},
 	"peerDependencies": {
 		"svelte": "^5.36.0"

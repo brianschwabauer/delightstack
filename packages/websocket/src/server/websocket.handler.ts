@@ -127,15 +127,11 @@ export function createWebsocketHandle(options: WebsocketHandleOptions): Handle {
 	const path = options.path ?? '/api/websocket';
 
 	return async ({ event, resolve }) => {
-		// Only intercept upgrade requests to the configured path
-		if (
-			event.url.pathname !== path ||
-			event.request.headers.get('Upgrade') !== 'websocket'
-		) {
-			return resolve(event);
-		}
+		if (event.url.pathname !== path) return resolve(event);
 
-		// Authorize the connection
+		// Authorize before looking for an upgrade. The client worker cannot see
+		// the status of a refused upgrade, so after a failed attempt it asks the
+		// same URL over plain HTTP; a 401 here is what stops it retrying.
 		const session_meta = options.authorize
 			? await options.authorize(event)
 			: defaultAuthorize(event);
@@ -146,6 +142,9 @@ export function createWebsocketHandle(options: WebsocketHandleOptions): Handle {
 				headers: { 'Content-Type': 'application/json' },
 			});
 		}
+
+		// An authorized request that is not an upgrade is not ours to answer
+		if (event.request.headers.get('Upgrade') !== 'websocket') return resolve(event);
 
 		const ws_stub = options.getWebsocket(event);
 		if (!ws_stub) {

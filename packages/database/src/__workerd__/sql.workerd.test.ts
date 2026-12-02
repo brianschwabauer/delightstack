@@ -66,7 +66,13 @@ describe('declared indexes', () => {
 			server.create('event', { document_id: 'd1', kind: 'opened', code: 'A' });
 			expect(() =>
 				server.create('event', { document_id: 'd2', kind: 'opened', code: 'A' }),
-			).toThrow(/UNIQUE/);
+			).toThrowError(
+				expect.objectContaining({
+					status: 409,
+					code: 'unique_violation',
+					detail: 'code',
+				}),
+			);
 			// Partial: rows outside the condition don't collide
 			server.create('event', { document_id: 'd3', kind: 'opened' });
 			server.create('event', { document_id: 'd4', kind: 'opened' });
@@ -220,25 +226,38 @@ describe('schemaSql', () => {
 			env.BARE.get(env.BARE.idFromName(`schema-${crypto.randomUUID()}`)),
 			(bare: BareDatabase) => {
 				const sql = bare.state.storage.sql;
-				sql.exec(`CREATE TABLE _changes (seq INTEGER PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, op TEXT NOT NULL, before TEXT)`);
+				sql.exec(
+					`CREATE TABLE _changes (seq INTEGER PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, op TEXT NOT NULL, before TEXT)`,
+				);
 				for (const statement of statements) sql.exec(statement);
 			},
 		);
 		// Every trigger and index it lists is exactly what the server built
-		await runInDurableObject(stub(`schema-live-${crypto.randomUUID()}`), (db: TestDatabase) => {
-			const live = new Map(
-				db.state.storage.sql
-					.exec(`SELECT name, sql FROM sqlite_schema WHERE type IN ('trigger', 'index') AND sql IS NOT NULL`)
-					.toArray()
-					.map((row) => [String(row.name), String(row.sql).replace(/\s+/g, ' ').replace(/;$/, '')]),
-			);
-			for (const statement of statements) {
-				const match = /^CREATE (?:UNIQUE )?(?:INDEX|TRIGGER) "([^"]+)"/.exec(statement);
-				if (!match) continue;
-				expect(live.get(match[1]), match[1]).toBe(
-					statement.replace(/\s+/g, ' ').replace(/;$/, '').replace(/ IF NOT EXISTS/, ''),
+		await runInDurableObject(
+			stub(`schema-live-${crypto.randomUUID()}`),
+			(db: TestDatabase) => {
+				const live = new Map(
+					db.state.storage.sql
+						.exec(
+							`SELECT name, sql FROM sqlite_schema WHERE type IN ('trigger', 'index') AND sql IS NOT NULL`,
+						)
+						.toArray()
+						.map((row) => [
+							String(row.name),
+							String(row.sql).replace(/\s+/g, ' ').replace(/;$/, ''),
+						]),
 				);
-			}
-		});
+				for (const statement of statements) {
+					const match = /^CREATE (?:UNIQUE )?(?:INDEX|TRIGGER) "([^"]+)"/.exec(statement);
+					if (!match) continue;
+					expect(live.get(match[1]), match[1]).toBe(
+						statement
+							.replace(/\s+/g, ' ')
+							.replace(/;$/, '')
+							.replace(/ IF NOT EXISTS/, ''),
+					);
+				}
+			},
+		);
 	});
 });

@@ -281,6 +281,94 @@ function requestOpId(event: RequestEvent): string | undefined {
 }
 
 // ---------------------------------------------------------------------------
+// File reference restrictions
+// ---------------------------------------------------------------------------
+
+/** The slice of a field definition the file check walks. */
+type FieldShape = {
+	type?: string;
+	store?: string;
+	stores?: string[];
+	key_prefix?: string;
+	properties?: Record<string, { _?: FieldShape } | undefined>;
+	items?: { _?: FieldShape };
+};
+
+/**
+ * Rejects a client-written file reference that names a store other than the
+ * field's own `store` or one it lists in `stores`, or a key outside the field's
+ * `key_prefix`.
+ *
+ * Apps pick the binding to read from or clean up in from `reference.store`, so
+ * a client free to name any store (or any key) could point a row at another
+ * tenant's object. Only the HTTP routes call this: server code writing through
+ * the Durable Object stub is trusted. A partial reference counts too, because
+ * an update merges it into the stored one.
+ */
+function checkClientFileReferences(
+	field: FieldShape | undefined,
+	value: unknown,
+	path: string,
+) {
+	if (!field || value === null || typeof value !== 'object') return;
+	if (field.type === 'file') {
+		if (Array.isArray(value)) return;
+		const reference = value as { store?: unknown; key?: unknown };
+		if (reference.store !== undefined) {
+			// The field's own default `store` is always allowed: every reference
+			// the server wrote carries it, so a client sending one back names it.
+			const allowed =
+				typeof reference.store === 'string' &&
+				(reference.store === field.store ||
+					(field.stores ?? []).includes(reference.store));
+			if (!allowed) {
+				throw new DelightError({
+					message: `'${path}' may not name the store '${String(reference.store)}'`,
+					status: 400,
+					code: 'file_store_not_allowed',
+					detail: path,
+				});
+			}
+		}
+		if (
+			field.key_prefix &&
+			reference.key !== undefined &&
+			(typeof reference.key !== 'string' || !reference.key.startsWith(field.key_prefix))
+		) {
+			throw new DelightError({
+				message: `'${path}' must have a key starting with '${field.key_prefix}'`,
+				status: 400,
+				code: 'file_key_not_allowed',
+				detail: path,
+			});
+		}
+		return;
+	}
+	if (field.type === 'object' && field.properties && !Array.isArray(value)) {
+		for (const [name, child] of Object.entries(field.properties)) {
+			const child_value = (value as Record<string, unknown>)[name];
+			if (child_value === undefined) continue;
+			checkClientFileReferences(child?._, child_value, `${path}.${name}`);
+		}
+		return;
+	}
+	if (field.type === 'array' && field.items && Array.isArray(value)) {
+		value.forEach((item, index) => {
+			checkClientFileReferences(field.items?._, item, `${path}.${index}`);
+		});
+	}
+}
+
+/** Runs {@link checkClientFileReferences} over every top-level field in a body. */
+function checkClientFiles(table: Database.Table, body: Record<string, unknown>) {
+	const fields = table._ as Record<string, { _?: FieldShape } | undefined>;
+	for (const [name, value] of Object.entries(body)) {
+		if (value === undefined) continue;
+		checkClientFileReferences(fields[name]?._, value, name);
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Response helpers
 // ---------------------------------------------------------------------------
 
@@ -439,6 +527,8 @@ async function handleCreate(
 	} catch (error) {
 		throw DelightError.from(error);
 	}
+	// Before the hooks: what a hook returns is the app's own choice, not the client's
+	checkClientFiles(route.table, data);
 
 	if (route.hooks?.beforeCreate) {
 		const result = await route.hooks.beforeCreate({
@@ -491,6 +581,8 @@ async function handleUpdate(
 	if (!data || typeof data !== 'object') {
 		throw DelightError.badRequest('Request body must be a JSON object');
 	}
+	// Before the hooks: what a hook returns is the app's own choice, not the client's
+	checkClientFiles(route.table, data);
 
 	// The existing entity is only needed by the hook (commonly for ownership
 	// checks) — without one, fetching it would be a wasted RPC round trip:

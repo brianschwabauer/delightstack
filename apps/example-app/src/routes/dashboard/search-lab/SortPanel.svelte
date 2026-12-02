@@ -83,9 +83,9 @@
 		if (!cursor) return;
 		cursor_trail = [...cursor_trail, cursor];
 		paging_by_cursor = true;
-		// `cursor` is authoritative — the engine ignores every other key when one
-		// is present, which is exactly what makes deep paging cheap.
-		await runner.run({ cursor });
+		// The cursor carries only the position: the query it was made for has to
+		// be sent again with it, or the server answers 400.
+		await runner.run({ ...base_query, offset: undefined, cursor });
 	}
 
 	async function restart() {
