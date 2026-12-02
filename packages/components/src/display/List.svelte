@@ -148,6 +148,46 @@
 		value = tempSelected;
 		if (onchange) onchange(value);
 	}
+
+	/** Each row's own control: its button, link, or checkbox/toggle input. */
+	const ROW_CONTROL = 'li.list-item > :is(button, a[href]), li.list-item > label > input';
+
+	/**
+	 * Up/Down (and Home/End) move focus between the rows' controls, so a List
+	 * used as a menu or picker works from the keyboard. Only when a row's control
+	 * has focus, so a field or an action button inside a row keeps its own keys.
+	 * Tab order is unchanged. Radio rows are left alone: the browser's own arrow
+	 * keys already move between them and check the one they land on.
+	 */
+	function handleKeyDown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+		if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+		if (!element || context.type === 'text' || context.type === 'radio') return;
+		const controls = Array.from(
+			element.querySelectorAll<HTMLElement>(ROW_CONTROL),
+		).filter(
+			(control) =>
+				control.closest('ul') === element &&
+				!control.matches(':disabled, [aria-disabled="true"]'),
+		);
+		const current = controls.indexOf(e.target as HTMLElement);
+		if (current === -1) return;
+		const last = controls.length - 1;
+		const next =
+			e.key === 'Home'
+				? 0
+				: e.key === 'End'
+					? last
+					: e.key === 'ArrowDown'
+						? current === last
+							? 0
+							: current + 1
+						: current === 0
+							? last
+							: current - 1;
+		e.preventDefault();
+		controls[next].focus();
+	}
 </script>
 
 {#if skeleton && !parentContext?.level}
@@ -183,6 +223,7 @@
 		{style}
 		{role}
 		bind:this={element}
+		onkeydown={handleKeyDown}
 		onchange={handleChangeEvent}>
 		{#if children}{@render children()}{/if}
 	</ul>
