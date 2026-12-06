@@ -101,8 +101,25 @@
 	} = $props();
 
 	const ARROW_SIZE = 20;
-	/** Half the arrow's visible base (element + fillet shoulders) plus breathing room */
-	const ARROW_HALF_BASE = ARROW_SIZE / 2 + 4;
+	/** Half the arrow's visible base: the shape is 28px wide, shoulders included */
+	const ARROW_HALF_BASE = 14;
+	/**
+	 * The arrow, pointing up, in a 28×10 box whose bottom row lies over the
+	 * panel's 1px border. The edge runs along y = 9.5 at both ends — the
+	 * border's own centre line — curves up into the slopes, and turns over a
+	 * rounded tip.
+	 *
+	 * The fill is that outline closed 1.5px *inside* the panel, plus the whole
+	 * border strip under the shape. Closing it exactly on the border's bottom
+	 * edge left a hairline: the border is snapped to device pixels and the SVG
+	 * is not, so at a fractional position the two anti-aliased edges each
+	 * cover part of a pixel and some border shows through under the mouth.
+	 * Overdrawing into the panel (surface on surface, invisible) hides all of
+	 * it, and the stroke then draws the one edge.
+	 */
+	const ARROW_EDGE =
+		'M0 9.5C4.6 9.5 7.4 8.4 9.5 5.8L12.3 2.2Q14 0.2 15.7 2.2L18.5 5.8C20.6 8.4 23.4 9.5 28 9.5';
+	const ARROW_FILL = `${ARROW_EDGE}V11.5H0Z M0 9H28V11.5H0Z`;
 	/** Minimum gap kept between the popover and the viewport edges when shifting */
 	const VIEWPORT_MARGIN = 8;
 	const OFFSET = 4;
@@ -1197,6 +1214,14 @@
 					style:--arrow-size={`${ARROW_SIZE}px`}
 					style:left={arrowX}
 					style:top={arrowY}>
+					<!-- One shape, stroked once (CO-14): the fill covers the panel's
+					     border under the arrow's mouth, and the stroke is a separate
+					     open path that runs only along the outer edge, so no seam is
+					     drawn across the mouth or under the tip. -->
+					<svg viewBox="0 0 28 10" width="28" height="10" aria-hidden="true">
+						<path class="arrow-fill" d={ARROW_FILL} />
+						<path class="arrow-edge" d={ARROW_EDGE} />
+					</svg>
 				</div>
 			{/if}
 			{#if open_on_hover && !forcedOpened}
@@ -1315,6 +1340,42 @@
 		.content > :global(ul.list:only-child > li) {
 			--_radius: var(--_popover-radius);
 		}
+		/* A menu's corners follow its rows, not the token. A squircle's radius
+		 * is capped at half its box, and the token's radius doubled for the
+		 * squircle is more than half a row's highlight — so the highlight in a
+		 * corner row comes out tighter than the panel around it, and the panel
+		 * reads too round. The panel takes the row's corner plus the gap
+		 * between them (outside = inside + gap: half the row's highlight, then
+		 * the inset and the 1px border), and the rows take the panel's corner
+		 * less that gap, so a taller row stays concentric too. */
+		@supports (corner-shape: squircle) {
+			&:has(> .content > :global(ul.list:only-child)) {
+				--_list-row: 3rem;
+				--_list-inset: 6px;
+				--_menu-corner: min(
+					calc(var(--_radius) * var(--squircle-ratio, 2)),
+					calc((var(--_list-row) - var(--_list-inset) - 1px) / 2 + var(--_list-inset) + 1px)
+				);
+				border-radius: var(--_menu-corner);
+			}
+			&:has(> .content > :global(ul.list.dense:only-child)) {
+				--_list-row: 2.5rem;
+				--_list-inset: 4px;
+			}
+			&:has(> .content > :global(ul.list.comfortable:only-child)) {
+				--_list-row: 3.5rem;
+				--_list-inset: 8px;
+			}
+			.content > :global(ul.list:only-child) {
+				--_radius: calc(var(--_menu-corner) / var(--squircle-ratio, 2));
+			}
+			.content > :global(ul.list:only-child > li) {
+				--_radius: calc(
+					(var(--_menu-corner) - var(--_list-inset) - 1px) / var(--squircle-ratio, 2) +
+						var(--_list-inset)
+				);
+			}
+		}
 		/* A list used as a menu reads as one set of choices: no hairline between
 		 * every item (the hover highlight already separates the row in play). */
 		& > .content > :global(ul.list) {
@@ -1343,28 +1404,9 @@
 		.arrow {
 			position: absolute;
 			pointer-events: none;
-			background-color: var(--color-surface, var(--color-bg));
 			width: calc(var(--arrow-size) / 2);
 			height: calc(var(--arrow-size) / 2);
 			top: calc(var(--arrow-size) / -2);
-			/* Stroke the arrow's outline so it carries the same border as the
-			 * panel — otherwise, with no shadow and a surface color near the page
-			 * color (especially in dark mode), the arrow is invisible. Three 1px
-			 * drop-shadows trace the two slanted sides + the rounded tip/shoulders
-			 * (built by the ::before/::after fillets, which the filter includes);
-			 * the base needs no stroke since it sits on the panel's own border.
-			 * Directions are in the arrow's local "points up" space — the
-			 * rotate() on .bottom/.left/.right carries them to the right edges. */
-			filter: drop-shadow(0 -1px 0 var(--color-border, transparent))
-				drop-shadow(-1px 0 0 var(--color-border, transparent))
-				drop-shadow(1px 0 0 var(--color-border, transparent));
-			/* The fillets reach below the panel edge (into the panel) to blend the
-			 * shoulders; the filter would stroke the side-edges of that hidden
-			 * extension, drawing a border line across the arrow's mouth ("floor").
-			 * Clip everything past the base (`bottom: 0` = the panel edge) so the
-			 * mouth stays open and the panel's own border draws the shoulders. The
-			 * negative insets leave the tip, slants, and stroke unclipped. */
-			clip-path: inset(-100px -100px 0 -100px);
 			&.bottom {
 				top: 100%;
 				transform: rotate(180deg);
@@ -1377,25 +1419,23 @@
 				left: 100%;
 				transform: rotate(90deg);
 			}
-			&::before,
-			&::after {
-				content: '';
+			/* Centred on the element (which the positioning code places by its
+			 * 10px box) and sitting on its bottom edge: the shape's last row is
+			 * the panel's border, which the fill hides under the mouth. */
+			svg {
 				position: absolute;
-				height: var(--arrow-size);
-				width: var(--arrow-size);
+				left: calc(50% - 14px);
 				bottom: 0;
+				display: block;
+				overflow: visible;
 			}
-
-			&::after {
-				right: calc(var(--arrow-size) * -1 + 3px);
-				border-radius: 0 0 0 var(--arrow-size);
-				box-shadow: min(-2px, calc(var(--arrow-size) / -2 + 8px)) 8px 0 0 var(--color-bg);
+			.arrow-fill {
+				fill: var(--color-surface, var(--color-bg));
 			}
-
-			&::before {
-				left: calc(var(--arrow-size) * -1 + 3px);
-				border-radius: 0px 0px var(--arrow-size) 0;
-				box-shadow: max(2px, calc(var(--arrow-size) / 2 - 8px)) 8px 0 0 var(--color-bg);
+			.arrow-edge {
+				fill: none;
+				stroke: var(--color-border, transparent);
+				stroke-width: 1;
 			}
 		}
 	}

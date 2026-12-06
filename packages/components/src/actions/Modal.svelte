@@ -319,6 +319,10 @@
 		--_shadow: var(--shadow-lg);
 		display: grid;
 		position: fixed;
+		/* The modal renders where it is declared, so a host's flow spacing
+		   (a prose `> * + *` margin) can land on it; on a fixed, inset-0 box
+		   that margin shifts the whole layer and opens a strip of page. */
+		margin: 0;
 		z-index: var(--layer);
 		top: 0;
 		left: 0;
@@ -519,6 +523,8 @@
 	.modal-bg {
 		--layer: var(--layer-modal);
 		position: fixed;
+		/* See .modal: no host margin may move the backdrop off the viewport edge */
+		margin: 0;
 		top: 0;
 		bottom: 0;
 		right: 0;
