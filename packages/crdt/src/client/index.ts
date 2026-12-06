@@ -39,7 +39,6 @@ export type {
 } from './transport.js';
 
 export {
-	IdbCrdtStorage,
 	MemoryCrdtStorage,
 	decodePendingLog,
 	encodeAckRecord,
@@ -52,6 +51,8 @@ export {
 } from './storage.js';
 
 export { OpfsCrdtStorage } from './opfs.storage.js';
+
+export { IdbCrdtStorage } from './idb.storage.js';
 
 export {
 	EMPTY_FRONTIER,

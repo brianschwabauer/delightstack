@@ -429,6 +429,9 @@ importers:
       '@types/node':
         specifier: ^24.1.0
         version: 24.1.0
+      fake-indexeddb:
+        specifier: ^6.2.5
+        version: 6.2.5
       prosemirror-model:
         specifier: ^1.25.0
         version: 1.25.9

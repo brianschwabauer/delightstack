@@ -45,12 +45,8 @@ import { DelightError, generateTimestampID } from '@delightstack/utilities';
 import { LoroDoc, VersionVector, type LoroEventBatch } from '../loro.client.js';
 import type { Actor, Frontier } from '../types.js';
 import { EMPTY_FRONTIER, encodeFrontier } from './frontier.js';
-import {
-	IdbCrdtStorage,
-	MemoryCrdtStorage,
-	type CrdtDocStore,
-	type CrdtStorage,
-} from './storage.js';
+import { MemoryCrdtStorage, type CrdtDocStore, type CrdtStorage } from './storage.js';
+import { IdbCrdtStorage } from './idb.storage.js';
 import { OpfsCrdtStorage } from './opfs.storage.js';
 import type { CrdtInboundMessage, CrdtTransport } from './transport.js';
 
@@ -105,10 +101,11 @@ export interface CrdtClientConfig {
 	/** Moves bytes. This package never opens a socket — see `transport.ts`. */
 	transport: CrdtTransport;
 	/**
-	 * `'opfs'` (default) is the only durable backend. `'idb'` throws
-	 * `not_implemented` — IndexedDB cannot offer the synchronous append
-	 * `transact()` guarantees, so supporting it would weaken the contract rather
-	 * than widen support. A `CrdtStorage` instance may be passed instead.
+	 * `'opfs'` (default) is durable in a dedicated worker, where it gets a sync
+	 * access handle. `'idb'` is durable everywhere IndexedDB is, a `SharedWorker`
+	 * included, where OPFS is not — its appends land a moment after they are
+	 * issued (see `IdbCrdtStorage`). A `CrdtStorage` instance may be passed
+	 * instead, which is how to give either backend its own name.
 	 */
 	storage?: 'opfs' | 'idb' | CrdtStorage;
 	/** Soft cap on local body bytes. Default 2GB. */

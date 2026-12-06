@@ -79,9 +79,10 @@ export interface CrdtDocStore {
 	/**
 	 * Append one update blob.
 	 *
-	 * **Synchronous by contract.** The bytes must be handed to the filesystem
-	 * before control returns to the event loop — see
-	 * {@link OpfsCrdtStorage} for what that costs and when it is not achievable.
+	 * **Issued synchronously.** The write must be issued before control returns
+	 * to the event loop. {@link OpfsCrdtStorage} with a sync access handle (a
+	 * dedicated worker) also *lands* it by then; `IdbCrdtStorage` and OPFS
+	 * anywhere else land it a moment later, and `flush()` says when.
 	 */
 	appendUpdate(record: Omit<PendingRecord, 'seq'>): PendingRecord;
 	/** Record that the server acked `op_id`; the blob stops being resendable. */
@@ -327,50 +328,4 @@ function concat(chunks: Uint8Array[]): Uint8Array {
 		offset += chunk.length;
 	}
 	return out;
-}
-
-/* -------------------------------------------------------------------------- */
-/* IndexedDB — declared, not built                                            */
-/* -------------------------------------------------------------------------- */
-
-/**
- * The IndexedDB fallback, deliberately unimplemented.
- *
- * OPFS is available in every browser this package targets (Safari 15.2+,
- * Chrome 86+, Firefox 111+) and, crucially, is the *only* API that can offer
- * the synchronous append `transact()` promises. An IndexedDB backend could not
- * make that guarantee, so it would silently weaken the durability contract
- * rather than widen support. `storage: 'idb'` therefore throws rather than
- * quietly degrading; use {@link MemoryCrdtStorage} if you want a non-durable
- * backend on purpose.
- */
-export class IdbCrdtStorage implements CrdtStorage {
-	readonly available = false;
-
-	constructor() {
-		throw new DelightError({
-			message: 'Offline document storage is not available in this browser.',
-			status: 501,
-			code: 'not_implemented',
-			detail:
-				'The IndexedDB CRDT backend is not implemented. IndexedDB cannot offer the ' +
-				'synchronous append that transact() guarantees, so OPFS is the only supported ' +
-				'durable backend. Pass storage: "opfs", or supply your own CrdtStorage.',
-		});
-	}
-
-	async open(): Promise<CrdtDocStore> {
-		throw new DelightError({
-			message: 'not implemented',
-			status: 501,
-			code: 'not_implemented',
-		});
-	}
-	async list(): Promise<StoredDocMeta[]> {
-		return [];
-	}
-	async remove(): Promise<void> {}
-	async usage(): Promise<number> {
-		return 0;
-	}
 }

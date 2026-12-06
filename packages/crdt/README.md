@@ -244,9 +244,16 @@ store, and the client goes to `error` with `last_error.code === 'storage_write_f
 that document is reopened. A custom `CrdtStorage` can report the same through its document
 store's optional `onWriteError()`.
 
-`storage: 'idb'` throws `not_implemented`. IndexedDB cannot offer the synchronous append, so
-an IndexedDB backend would silently weaken the contract rather than widen support. Pass a
-`CrdtStorage` of your own, or `MemoryCrdtStorage` for a deliberately non-durable one.
+**In a `SharedWorker`, use IndexedDB.** Browsers give `createSyncAccessHandle()` to dedicated
+workers only, so `OpfsCrdtStorage` is not durable in a `SharedWorker` — the one place a single
+client per device naturally lives. `storage: 'idb'` (or `new IdbCrdtStorage(name)`, one name per
+workspace) stores the same framed records in IndexedDB: each append is its own transaction,
+issued before `transact()` returns and committed in order a moment later; a snapshot fold is one
+transaction that writes the snapshot and deletes the log together. A crash inside that moment can
+lose the newest blob — the same window a tab's `postMessage` to the worker already has, and the
+reconnect diff still finds anything the server is missing. `flush()` resolves when every issued
+write has landed. The default stays `'opfs'`, so switching an existing app is a choice, not an
+upgrade side effect: what OPFS already holds is not migrated.
 
 ### Eviction and quota
 
