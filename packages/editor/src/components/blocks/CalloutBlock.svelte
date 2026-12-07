@@ -38,7 +38,9 @@
 		min-width: 0;
 
 		:global {
-			> * + * {
+			/* The content hole is the node view's own element, appended inside
+			   this one — the blocks are its children, not this element's. */
+			> [data-editor-content] > * + * {
 				margin-block-start: 0.5em;
 			}
 

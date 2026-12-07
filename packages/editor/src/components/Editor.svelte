@@ -12,6 +12,9 @@
 	import BlockGutter from './BlockGutter.svelte';
 	import MobileBar from './MobileBar.svelte';
 
+	// Quick-start chips shown under the placeholder while the doc is empty
+	const QUICK_STARTERS = ['heading_2', 'bullet_list', 'image', 'gallery'] as const;
+
 	interface Props {
 		editor: EditorInstance;
 		/** Forces read-only display mode (menus and chrome hidden) */
@@ -22,6 +25,9 @@
 		floating_menu?: boolean;
 		/** Show the gutter plus button. Default true */
 		plus_button?: boolean;
+		/** Commands offered as chips under the placeholder while the document is
+		 * empty. Default: heading, bullet list, image, gallery. `[]` turns the row off. */
+		quick_starters?: readonly string[];
 		/** Fixed bottom formatting bar on small viewports. Default true */
 		mobile_toolbar?: boolean;
 		class?: string;
@@ -34,6 +40,7 @@
 		slash_menu = true,
 		floating_menu = true,
 		plus_button = true,
+		quick_starters = QUICK_STARTERS,
 		mobile_toolbar = true,
 		class: class_name = '',
 		id = undefined,
@@ -59,11 +66,16 @@
 	});
 
 	function attach(el: HTMLElement) {
-		editor.setNodeViews(svelteNodeViews(editor));
-		editor.mount(el);
+		// The instance this attachment mounted is the one it unmounts. The
+		// teardown runs while the parent is tearing down too, when a prop the
+		// host derives from its own state (`session.editor`) may already be gone;
+		// reading `editor` again there threw, and took the whole flush with it.
+		const mounted_editor = editor;
+		mounted_editor.setNodeViews(svelteNodeViews(mounted_editor));
+		mounted_editor.mount(el);
 		mounted = true;
 		return () => {
-			editor.unmount();
+			mounted_editor.unmount();
 			mounted = false;
 		};
 	}
@@ -110,13 +122,14 @@
 		editor.focus();
 	}
 
-	// Quick-start chips shown under the placeholder while the doc is empty
-	const QUICK_STARTERS = ['heading_2', 'bullet_list', 'image', 'gallery'] as const;
 	const quick_chips = $derived.by(() => {
 		if (!mounted || readonly || !editor.is_empty || !editor.editable) return [];
-		return QUICK_STARTERS.map((name) => editor.commands.get(name)).filter(
-			(command) => command && (!command.is_enabled || command.is_enabled(editor)),
-		) as NonNullable<ReturnType<typeof editor.commands.get>>[];
+		if (quick_starters.length === 0) return [];
+		return quick_starters
+			.map((name) => editor.commands.get(name))
+			.filter(
+				(command) => command && (!command.is_enabled || command.is_enabled(editor)),
+			) as NonNullable<ReturnType<typeof editor.commands.get>>[];
 	});
 </script>
 

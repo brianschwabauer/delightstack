@@ -355,6 +355,12 @@ export class Editor {
 					},
 				},
 			);
+			// A plugin view may dispatch while the view is being constructed —
+			// a CRDT binding projecting its document does exactly that. The
+			// transaction reaches `#apply()` while `#view` is still null, so
+			// `#pmState` moves on and the view does not: the document would stay
+			// off screen until some later `setState()` happened to push it.
+			if (this.#view.state !== this.#pmState) this.#view.updateState(this.#pmState);
 		});
 	}
 

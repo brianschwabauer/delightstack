@@ -211,6 +211,29 @@ describe('Editor', () => {
 		editor.destroy();
 	});
 
+	it('shows a transaction a plugin view dispatches while the view is built', () => {
+		// A CRDT binding projects its document from its plugin view's
+		// constructor, before `mount()` has stored the view it is building.
+		let projected = false;
+		const projector = new Plugin({
+			view(view) {
+				if (!projected) {
+					projected = true;
+					view.dispatch(view.state.tr.insertText('projected', 1));
+				}
+				return {};
+			},
+		});
+		const editor = new Editor({ content: textDoc(''), history: () => [projector] });
+		const el = document.createElement('div');
+		document.body.appendChild(el);
+		editor.mount(el);
+		expect(editor.getText()).toBe('projected');
+		expect(el.textContent).toBe('projected');
+		editor.destroy();
+		el.remove();
+	});
+
 	it('validateLink applies the built-in scheme check, then link.validate', () => {
 		const editor = new Editor({
 			link: {

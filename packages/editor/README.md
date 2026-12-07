@@ -24,7 +24,7 @@ A delightful rich text / block editor for Svelte 5, built on raw ProseMirror. Sl
 <button onclick={() => save(editor.getJSON())}>Save</button>
 ```
 
-`<Editor>` includes the slash menu (`/`), floating selection menu, and gutter plus/drag handles by default (`slash_menu`/`floating_menu`/`plus_button` props to disable). The `Editor` class is runes-reactive: `editor.doc`, `editor.selection`, `editor.active_marks`, `editor.active_block`, `editor.can_undo`, `editor.is_empty`, `editor.focused`, and `editor.uploads` all work directly in templates.
+`<Editor>` includes the slash menu (`/`), floating selection menu, and gutter plus/drag handles by default (`slash_menu`/`floating_menu`/`plus_button` props to disable). While the document is empty it offers quick-start chips under the placeholder (heading, bullet list, image, gallery); `quick_starters` takes the command names to offer instead, and `[]` turns the row off. The `Editor` class is runes-reactive: `editor.doc`, `editor.selection`, `editor.active_marks`, `editor.active_block`, `editor.can_undo`, `editor.is_empty`, `editor.focused`, and `editor.uploads` all work directly in templates.
 
 ## Uploads
 

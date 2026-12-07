@@ -32,7 +32,7 @@ function mountEditor(content: JSONContent = CONTENT): {
 }
 
 describe('SvelteNodeView bridge', () => {
-	it('mounts a Svelte component with contentDOM claimed synchronously', () => {
+	it('mounts a Svelte component with its contentDOM in place', () => {
 		const { editor, el } = mountEditor();
 		const aside = el.querySelector('div.callout');
 		expect(aside).toBeTruthy();
@@ -105,14 +105,14 @@ describe('SvelteNodeView bridge', () => {
 				},
 			],
 		});
-		const before = el.querySelector('code[data-editor-content]');
+		const before = el.querySelector('code > [data-editor-content]');
 		expect(before?.textContent).toBe('const a = 1;');
 		editor.editable = false;
 		flushSync();
 		editor.editable = true;
 		flushSync();
 		// The same element ProseMirror captured as contentDOM, still holding the text
-		const after = el.querySelector('code[data-editor-content]');
+		const after = el.querySelector('code > [data-editor-content]');
 		expect(after).toBe(before);
 		expect(after?.textContent).toBe('const a = 1;');
 		editor.dispatch(editor.state.tr.insertText('!', 13));

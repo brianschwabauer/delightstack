@@ -1,4 +1,4 @@
-import { flushSync, mount, unmount } from 'svelte';
+import { mount, unmount } from 'svelte';
 import type { Node as PMNode } from 'prosemirror-model';
 import type { EditorView, NodeView, NodeViewConstructor } from 'prosemirror-view';
 import type { BlockSpec } from '../../types/index.js';
@@ -41,8 +41,14 @@ export function svelteNodeViews(editor: Editor): Record<string, NodeViewConstruc
  * imperative node views:
  * - the bridge owns the wrapper `dom` (never the component's root, so Svelte
  *   re-renders can't desync ProseMirror)
- * - `contentDOM` is claimed synchronously via the `content` attachment
- *   (flushSync during mount) for non-atom blocks
+ * - `contentDOM` is built here, synchronously, for non-leaf nodes, and the
+ *   component's `content` attachment adopts it (appends it) when it runs. No
+ *   `flushSync`: ProseMirror builds node views from inside view updates, and
+ *   those run inside Svelte effects (`<Editor>`'s mount attachment, every
+ *   `suggest()` menu's `$effect`). A nested synchronous flush there re-enters
+ *   the batch being processed, and in async mode the batch it starts next
+ *   time-travels the outer batch's uncommitted writes away — the parent's
+ *   props read their previous values mid-mount.
  * - node updates mutate ONE reactive props object; the component is never
  *   re-mounted
  * - everything outside `contentDOM` is opaque to ProseMirror
@@ -75,29 +81,35 @@ class SvelteNodeView implements NodeView {
 			attrs: node.attrs,
 			pos: getPos,
 			content: (el) => {
-				el.setAttribute('data-editor-content', '');
-				this.contentDOM = el;
-				return () => {
-					if (this.contentDOM === el) this.contentDOM = undefined;
-				};
+				// Adopt the hole: the element ProseMirror already renders into
+				// moves under the component's. Moving it again (a component that
+				// re-renders its hole) is the same call.
+				if (this.contentDOM) el.appendChild(this.contentDOM);
 			},
 		});
 
+		// ProseMirror reads `contentDOM` once, right after this constructor
+		// returns, so it has to exist now — not when an attachment gets round to
+		// running. A leaf has none; ProseMirror then treats the view as opaque.
+		if (!node.isLeaf) {
+			this.contentDOM = document.createElement(node.inlineContent ? 'span' : 'div');
+			this.contentDOM.setAttribute('data-editor-content', '');
+		}
+
 		const interactive = spec.interactive === false ? false : (spec.interactive ?? {});
-		let instance: Record<string, unknown>;
-		flushSync(() => {
-			instance =
-				interactive === false
-					? (mount(spec.component!, {
-							target: this.dom,
-							props: this.#props as never,
-						}) as Record<string, unknown>)
-					: (mount(BlockWrapper, {
-							target: this.dom,
-							props: { props: this.#props, spec, interactive },
-						}) as Record<string, unknown>);
-		});
-		this.#instance = instance!;
+		// `mount` builds the template synchronously; only effects and
+		// attachments wait for the batch, and nothing ProseMirror needs now is
+		// in either.
+		this.#instance =
+			interactive === false
+				? (mount(spec.component!, {
+						target: this.dom,
+						props: this.#props as never,
+					}) as Record<string, unknown>)
+				: (mount(BlockWrapper, {
+						target: this.dom,
+						props: { props: this.#props, spec, interactive },
+					}) as Record<string, unknown>);
 	}
 
 	update(node: PMNode): boolean {
