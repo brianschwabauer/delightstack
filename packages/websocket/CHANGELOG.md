@@ -1,5 +1,12 @@
 # @delightstack/websocket
 
+## 2.4.2
+
+### Patch Changes
+
+- Updated dependencies [1059254]
+  - @delightstack/database@3.2.2
+
 ## 2.4.1
 
 ### Patch Changes

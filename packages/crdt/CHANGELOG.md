@@ -1,5 +1,11 @@
 # @delightstack/crdt
 
+## 0.6.1
+
+### Patch Changes
+
+- b1133ae: `/client` now instantiates the `loro-crdt/web` wasm before it creates any `LoroDoc` (`CrdtClient.open()` awaits the new `loroReady()`), and `EMPTY_FRONTIER` is a literal instead of being computed at import. Before this, importing `/client` threw in every browser.
+
 ## 0.6.0
 
 ### Minor Changes
