@@ -41,5 +41,11 @@ export function decodeFrontier(frontier: Frontier): Frontiers {
 	return decodeFrontiers(fromBase64(frontier));
 }
 
-/** The frontier of an empty document. */
-export const EMPTY_FRONTIER: Frontier = encodeFrontier([]);
+/**
+ * The frontier of an empty document: `encodeFrontier([])`, written out.
+ *
+ * A literal because this module is evaluated before the `web` wasm can have
+ * been instantiated (see `loroReady()`), and computing it here threw at import
+ * in every browser. The encoding is a zero-length varint, one `0x00` byte.
+ */
+export const EMPTY_FRONTIER: Frontier = 'AA==';

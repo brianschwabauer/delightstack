@@ -32,6 +32,8 @@ export {
 	type CrdtSyncState,
 } from './crdt.client.svelte.js';
 
+export { loroReady } from '../loro.client.js';
+
 export type {
 	CrdtInboundMessage,
 	CrdtOutboundMessage,

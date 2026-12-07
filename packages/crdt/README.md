@@ -37,6 +37,12 @@ import type { Frontier } from '@delightstack/crdt';              // types only, 
 Importing `/server` into a browser bundle, or `/client` into workerd, is a build error
 waiting to happen. Import the entry that matches where the code runs.
 
+`loro-crdt/web` is wasm-bindgen's `web` target, which instantiates nothing on import: every
+Loro call throws until its init has been awaited. `CrdtClient.open()` does that for you (the
+wasm is fetched once per realm, on the first open), and nothing in `/client` touches Loro at
+module scope, so importing it is safe anywhere. Code that builds a `LoroDoc` of its own
+before any `open()` awaits `loroReady()` from `/client` first.
+
 ---
 
 ## The server

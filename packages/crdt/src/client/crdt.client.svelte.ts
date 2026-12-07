@@ -42,7 +42,12 @@
  */
 
 import { DelightError, generateTimestampID } from '@delightstack/utilities';
-import { LoroDoc, VersionVector, type LoroEventBatch } from '../loro.client.js';
+import {
+	LoroDoc,
+	VersionVector,
+	loroReady,
+	type LoroEventBatch,
+} from '../loro.client.js';
 import type { Actor, Frontier } from '../types.js';
 import { EMPTY_FRONTIER, encodeFrontier } from './frontier.js';
 import { MemoryCrdtStorage, type CrdtDocStore, type CrdtStorage } from './storage.js';
@@ -846,6 +851,10 @@ export class CrdtClient {
 	}
 
 	async #openFresh(node_id: string): Promise<CrdtHandle> {
+		// `new Handle()` constructs a `LoroDoc`, so the wasm has to be up first.
+		// Before the storage open, not beside it: a failed fetch must not leave
+		// a store open (OPFS holds an exclusive handle) with no handle to close it.
+		await loroReady();
 		const store = await this.storage.open(node_id);
 		const handle = new Handle(this, node_id, store);
 		this.#residents.set(node_id, { handle, refs: 1, evict_timer: null });
