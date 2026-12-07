@@ -53,9 +53,9 @@ export type SearchValueType<Value> = Value extends 'string'
 					: Value extends 'number[]'
 						? number[]
 						: Value extends 'enum'
-							? string | number
+							? string
 							: Value extends 'enum[]'
-								? (string | number)[]
+								? string[]
 								: Value extends 'geopoint'
 									? GeoPoint
 									: Value extends VectorType
@@ -161,7 +161,7 @@ export type WhereOperator<Value> = Value extends 'string'
 					: Value extends 'number[]'
 						? ComparisonOperator
 						: Value extends 'enum'
-							? EnumComparisonOperator
+							? string | string[] | EnumComparisonOperator
 							: Value extends 'enum[]'
 								? EnumArrComparisonOperator
 								: Value extends 'geopoint'

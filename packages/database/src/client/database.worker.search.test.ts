@@ -803,16 +803,13 @@ describe('DatabaseWorker client search (IndexedDB driver)', () => {
 		// The reference is fed EXACTLY what the worker indexed — the documents the
 		// wire delivered — so any difference is the driver's, not the corpus's.
 		const docs = await readAll<DocRecord>('docs');
+		// And under exactly the schema the worker indexes with. A hand-written
+		// one declared `id` as full text where the table indexes it as `enum`:
+		// a random id with a camelCase run near a query term (`…kkaDltJe…` for
+		// `delt~1`) then matched in the reference alone, and the test failed
+		// whenever the generated ids happened to spell one.
 		const reference = new MemorySearchEngine({
-			schema: {
-				id: 'string',
-				title: 'string',
-				body: 'string',
-				folder: 'enum',
-				rank: 'number',
-				created_at: 'number',
-				updated_at: 'number',
-			},
+			schema: noteTable.config.index_schema as never,
 			primary_key: 'id',
 		});
 		reference.insertMany(docs.map((row) => row.sparse_doc));

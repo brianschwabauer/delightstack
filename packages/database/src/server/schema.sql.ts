@@ -26,6 +26,43 @@ export const WRITE_MARK_COLUMN = '_w';
 export const CHANGE_TRIGGER_PREFIX = '_chg_';
 
 /**
+ * Column pairs per JSON call in the before-image. SQLite caps a function call
+ * at SQLITE_MAX_FUNCTION_ARG arguments — 127 in the SQLite workerd ships,
+ * 1,000 in newer builds — and `json_object` takes two per column, so one call
+ * over a 70-column table (140 arguments) fails at CREATE TRIGGER in a Durable
+ * Object while passing every test run on Node. 50 pairs keeps each call at 101
+ * arguments at most.
+ */
+export const BEFORE_IMAGE_PAIRS = 50;
+
+/**
+ * The old row as one JSON object: a `json_object` over the first
+ * {@link BEFORE_IMAGE_PAIRS} columns, extended by `json_set` for the rest.
+ * `json_set` stores a NULL column as JSON `null`, exactly as `json_object`
+ * does, so the result is the same object one call would have built.
+ */
+function beforeImage(columns: readonly string[]): string {
+	if (columns.length === 0) return 'NULL';
+	const q = quoteIdentifier;
+	let sql = `json_object(${columns
+		.slice(0, BEFORE_IMAGE_PAIRS)
+		.map((column) => `'${column}', OLD.${q(column)}`)
+		.join(', ')})`;
+	for (
+		let start = BEFORE_IMAGE_PAIRS;
+		start < columns.length;
+		start += BEFORE_IMAGE_PAIRS
+	) {
+		const pairs = columns
+			.slice(start, start + BEFORE_IMAGE_PAIRS)
+			.map((column) => `'$."${column}"', OLD.${q(column)}`)
+			.join(', ');
+		sql = `json_set(${sql}, ${pairs})`;
+	}
+	return sql;
+}
+
+/**
  * The three change-capture triggers for one table, as `[name, CREATE TRIGGER]`.
  *
  * Library writes flip `_w` in the same statement, so the insert and update
@@ -42,9 +79,7 @@ export function changeTriggerStatements(
 ): [name: string, ddl: string][] {
 	const q = quoteIdentifier;
 	const literal = `'${table_name}'`;
-	const before = before_columns.length
-		? `json_object(${before_columns.map((column) => `'${column}', OLD.${q(column)}`).join(', ')})`
-		: 'NULL';
+	const before = beforeImage(before_columns);
 	// `stamped`: the raw write set `updated_at` itself (an insert with a real
 	// timestamp, an update that changed it), so the catch-up keeps that value
 	// instead of stamping a fresh one — backdating a row stays backdated.

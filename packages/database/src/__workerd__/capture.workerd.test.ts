@@ -485,3 +485,41 @@ describe('a row the catch-up cannot process', () => {
 		);
 	});
 });
+
+describe('a wide history table', () => {
+	// The before-image is a JSON call over every column, two arguments each.
+	// workerd's SQLite caps a call at 127 arguments, so one `json_object` over
+	// 70 columns threw at CREATE TRIGGER and the Durable Object could not wake.
+	// Node allows 1,000, which is why only this suite can see it.
+	it('boots, and records a raw write with the whole old row', async () => {
+		await runInDurableObject(
+			env.BARE.get(env.BARE.idFromName(`wide-${crypto.randomUUID()}`)),
+			async (bare: BareDatabase) => {
+				const COLUMNS = Array.from({ length: 70 }, (_, index) => `c_${index}`);
+				const table = Database.table(
+					'wide',
+					(s) =>
+						Object.fromEntries(
+							COLUMNS.map((column) => [column, s.string().default('')]),
+						) as Record<string, ReturnType<typeof s.string>>,
+					{ history: true },
+				);
+				const server = new DatabaseServer({ wide: table }, () => undefined, bare.state, {
+					DEV: true,
+				} as never);
+				const row = server.create('wide', { c_0: 'first', c_69: 'last' } as never) as {
+					id: string;
+				};
+				scoped(server, 'agent:claude').exec(
+					`UPDATE wide SET c_69 = 'changed' WHERE id = ?`,
+					row.id,
+				);
+				const update = server
+					.history('wide', row.id)
+					.find((entry) => entry.operation === 'update');
+				expect(update?.patch).toEqual({ c_69: 'changed' });
+				expect(update?.previous).toEqual({ c_69: 'last' });
+			},
+		);
+	});
+});
