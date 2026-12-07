@@ -242,3 +242,14 @@ describe('Button tooltip beside a popover it opened', () => {
 		expect(chevron().getAttribute('aria-label')).toBe('More export options');
 	});
 });
+
+describe('Button as a toggle', () => {
+	it("keeps the caller's aria-pressed outside a selectable group", () => {
+		const on = render({ 'aria-pressed': true, children: text('Bold') });
+		expect(on.querySelector('button')!.getAttribute('aria-pressed')).toBe('true');
+		const off = render({ 'aria-pressed': false, children: text('Italic') });
+		expect(off.querySelector('button')!.getAttribute('aria-pressed')).toBe('false');
+		const plain = render({ children: text('Save') });
+		expect(plain.querySelector('button')!.hasAttribute('aria-pressed')).toBe(false);
+	});
+});

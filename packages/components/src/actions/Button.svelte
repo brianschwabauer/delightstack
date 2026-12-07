@@ -514,7 +514,7 @@
 			? 'true'
 			: null}
 		aria-busy={isLoading ? 'true' : null}
-		aria-pressed={isOption ? isSelected : null}
+		aria-pressed={isOption ? isSelected : (rest['aria-pressed'] ?? null)}
 		{value}
 		aria-haspopup={menu ? true : (rest['aria-haspopup'] ?? null)}
 		aria-expanded={menu ? menuActive : (rest['aria-expanded'] ?? null)}

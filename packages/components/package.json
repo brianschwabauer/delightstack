@@ -110,6 +110,26 @@
 			"types": "./dist/navigation/index.d.ts",
 			"svelte": "./dist/navigation/index.js",
 			"import": "./dist/navigation/index.js"
+		},
+		"./actions/Button.svelte": {
+			"types": "./dist/actions/Button.svelte.d.ts",
+			"svelte": "./dist/actions/Button.svelte",
+			"import": "./dist/actions/Button.svelte"
+		},
+		"./display/Tree.svelte": {
+			"types": "./dist/display/Tree.svelte.d.ts",
+			"svelte": "./dist/display/Tree.svelte",
+			"import": "./dist/display/Tree.svelte"
+		},
+		"./display/SplitPane.svelte": {
+			"types": "./dist/display/SplitPane.svelte.d.ts",
+			"svelte": "./dist/display/SplitPane.svelte",
+			"import": "./dist/display/SplitPane.svelte"
+		},
+		"./feedback/Toast.svelte": {
+			"types": "./dist/feedback/Toast.svelte.d.ts",
+			"svelte": "./dist/feedback/Toast.svelte",
+			"import": "./dist/feedback/Toast.svelte"
 		}
 	},
 	"bin": {
