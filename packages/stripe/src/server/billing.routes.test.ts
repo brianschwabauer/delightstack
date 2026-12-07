@@ -677,6 +677,33 @@ describe('one-time plans (no interval)', () => {
 		>;
 		expect(args.invoice_creation).toBeUndefined();
 	});
+
+	it('merges checkout_options under its own parameters', async () => {
+		const config = defineBillingConfig({
+			...one_time_config,
+			checkout_options: (plan) => ({
+				consent_collection: { terms_of_service: 'required' },
+				custom_text: { submit: { message: `Buying ${plan.name}` } },
+				mode: 'setup',
+			}),
+		});
+		const event = makeEvent({
+			method: 'POST',
+			path: '/checkout',
+			body: { plan_id: 'lifetime' },
+			locals: baseLocals(),
+		});
+
+		await handleBillingRoute(event, config, '/checkout', 'POST', {});
+
+		expect(stripe_mock.checkout.sessions.create).toHaveBeenCalledWith(
+			expect.objectContaining({
+				consent_collection: { terms_of_service: 'required' },
+				custom_text: { submit: { message: 'Buying Lifetime' } },
+				mode: 'payment',
+			}),
+		);
+	});
 });
 
 describe('cached customer_id verification', () => {

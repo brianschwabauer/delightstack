@@ -70,6 +70,27 @@ A customer with an `active`, `trialing` or `past_due` subscription is switched t
 rather than given a second subscription. New subscriptions are created with an idempotency key, so
 a double submit returns the same subscription.
 
+## Checkout options
+
+`checkout_options` adds Stripe Checkout Session parameters to `POST /checkout`: an object, or a
+function of the plan being bought. The package's own parameters (`mode`, `customer`, `line_items`,
+`ui_mode`, `return_url`, `metadata`, and the invoice and trial settings) always win.
+
+```ts
+defineBillingConfig({
+	// ...
+	checkout_options: {
+		consent_collection: { terms_of_service: 'required' },
+		custom_text: {
+			terms_of_service_acceptance: { message: 'I agree to the [terms](https://example.com/terms).' },
+		},
+	},
+});
+```
+
+Stripe rejects `terms_of_service: 'required'` until a terms of service URL is set in the
+dashboard's public business details.
+
 ## Webhook secret
 
 Set `webhook_secret` to the endpoint's signing secret from the Stripe dashboard. Outside dev mode

@@ -1,4 +1,5 @@
 import type { RequestEvent } from '@sveltejs/kit';
+import type Stripe from 'stripe';
 
 /**
  * A plan definition that maps to a Stripe Product + Price.
@@ -224,6 +225,21 @@ export interface BillingConfig<E extends string = string> {
 	 * @example ['LAUNCH20']
 	 */
 	allowed_coupons?: readonly string[];
+
+	/**
+	 * Extra Stripe Checkout Session parameters for POST /checkout, such as
+	 * terms-of-service consent or custom text. They are merged under the
+	 * package's own: `mode`, `customer`, `line_items`, `ui_mode`,
+	 * `return_url`, `metadata` and the invoice/trial settings always win.
+	 * A function gets the plan being bought.
+	 *
+	 * Stripe refuses `consent_collection.terms_of_service` until a terms of
+	 * service URL is set in the Dashboard's public business details.
+	 * @example { consent_collection: { terms_of_service: 'required' } }
+	 */
+	checkout_options?:
+		| Partial<Stripe.Checkout.SessionCreateParams>
+		| ((plan: PlanDefinition) => Partial<Stripe.Checkout.SessionCreateParams>);
 
 	/**
 	 * Decides whether the signed-in caller may perform a billing route's

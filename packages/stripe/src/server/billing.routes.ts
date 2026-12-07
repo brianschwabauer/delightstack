@@ -694,8 +694,13 @@ export async function handleBillingRoute(
 			// Plans without an interval are one-time purchases (`mode: 'payment'`).
 			// plan_id metadata lets the webhook resolve the plan for onOneTimePurchase.
 			const one_time = !plan.interval;
+			const extra =
+				typeof config.checkout_options === 'function'
+					? config.checkout_options(plan)
+					: (config.checkout_options ?? {});
 			const session = await stripeCall(() =>
 				stripe.checkout.sessions.create({
+					...extra,
 					mode: one_time ? 'payment' : 'subscription',
 					customer: customer_id,
 					line_items: [{ price: price.id, quantity: 1 }],
