@@ -101,15 +101,20 @@ function knownSize(
 }
 
 /**
- * Schedule an alarm for processing. Sets the alarm to now if there isn't one
- * already scheduled for the future — i.e. if no alarm exists, or the existing
- * alarm is already in the past (meaning it should fire or refire immediately).
+ * Arm the alarm to fire now, unconditionally.
+ *
+ * A Durable Object has one alarm slot, shared by every subsystem that uses it.
+ * The old guard (set only when no alarm was scheduled for the future) was
+ * wrong both ways: a host's daily retention sweep armed for tomorrow made every
+ * upload wait until tomorrow, and inside a running alarm `getAlarm()` can read
+ * that alarm's own past time, so the re-arm for the next pending image was
+ * skipped and the alarm was cleared when the handler returned. Re-setting is
+ * idempotent and only ever moves a later alarm earlier; an early fire is benign
+ * for hosts that run every handler on every tick and let each re-arm itself
+ * (`DatabaseServer.alarm()` does, and its own rebuild alarm follows this rule).
  */
 async function scheduleAlarm(storage: DurableObjectStorage): Promise<void> {
-	const existing = await storage.getAlarm();
-	if (existing === null || existing <= Date.now()) {
-		await storage.setAlarm(Date.now());
-	}
+	await storage.setAlarm(Date.now());
 }
 
 /**

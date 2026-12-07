@@ -326,6 +326,38 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		expect(record.variants).toBeNull();
 	});
 
+	it('an upload pulls a later alarm (another subsystem’s) forward to now', async () => {
+		// A host's daily sweep holds the one alarm slot for tomorrow.
+		const tomorrow = Date.now() + 24 * 60 * 60 * 1000;
+		await db.ctx.storage.setAlarm(tomorrow);
+
+		await images.upload(new File(['data'], 'photo.jpg', { type: 'image/jpeg' }));
+
+		expect(await db.ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+	});
+
+	it('a failed attempt re-arms even when a later alarm holds the slot', async () => {
+		const failing = {
+			getByName: vi.fn(() => ({
+				process: vi.fn(async () => {
+					throw Object.assign(new Error('down'), { code: 'CONTAINER_UNAVAILABLE' });
+				}),
+			})),
+		};
+		images = imageProcessing(db, {
+			container: () => failing,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		await images.upload(new File(['data'], 'photo.jpg', { type: 'image/jpeg' }));
+
+		// Inside the tick, an earlier handler armed tomorrow's sweep.
+		await db.ctx.storage.setAlarm(Date.now() + 24 * 60 * 60 * 1000);
+		await images.processAlarm();
+
+		expect(await db.ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+	});
+
 	it('processAlarm handles missing R2 original gracefully', async () => {
 		// Upload but then delete the original from R2
 		const file = new File(['data'], 'test.jpg', { type: 'image/jpeg' });
