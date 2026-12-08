@@ -1315,6 +1315,9 @@
 					// clicks — reaching into a rename field should not also
 					// re-select the row it is in.
 					if (isFromEditable(e)) return;
+					// the clicked row becomes the active one, so keys act on it next
+					// (focusing the tree by pointer makes the first row active)
+					focused = node.id;
 					if (isNodeSelectable(node)) {
 						selectNode(node, e);
 					} else if (has_kids || hasLoadableChildren(node)) {
@@ -1381,6 +1384,7 @@
 						aria-hidden="true"
 						onclick={(e) => {
 							e.stopPropagation();
+							focused = node.id;
 							selectNode(node);
 						}}>
 						<svg
