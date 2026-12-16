@@ -1,5 +1,11 @@
 # @delightstack/images
 
+## 1.2.6
+
+### Patch Changes
+
+- 446c199: The built-in "Image not found" placeholder is a translucent gray instead of a light `#f0f0f0` box, so it no longer shows as a bright slab on dark pages.
+
 ## 1.2.5
 
 ### Patch Changes
