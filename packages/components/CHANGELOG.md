@@ -1,5 +1,12 @@
 # @delightstack/components
 
+## 2.6.2
+
+### Patch Changes
+
+- c6c3f36: Select search keeps an option when every word of the query appears in its label, in any order, with case and accents ignored: "mabel aldridge" finds "Mabel Anne Aldridge" and "jose nunez" finds "José Núñez". Ranking is unchanged: labels that start with the query, then labels where every word starts a word, then the rest.
+- 05cb52a: Toaster's bottom positions honor a `--toast-offset-bottom` CSS variable (default `0px`), so an app with its own fixed bottom bar, such as a phone tab bar, can lift the toasts above it.
+
 ## 2.6.1
 
 ### Patch Changes
