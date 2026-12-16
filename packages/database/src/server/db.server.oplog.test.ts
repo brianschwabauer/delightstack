@@ -161,6 +161,70 @@ describe('op_id dedupe', () => {
 		expect(second).toEqual(first);
 	});
 
+	it('records a transaction one row per operation, so its size is bounded by a row', () => {
+		const { db, state } = createServer();
+		const operations = Array.from({ length: 3 }, (_, i) => ({
+			create: { type: 'item' as const, data: { name: `row ${i}` } },
+		}));
+		const first = db.transaction(operations, { op_id: 'op-split' });
+
+		const rows = opLogRows(state);
+		// The parent, and one part per operation.
+		expect(rows).toHaveLength(4);
+		const parent = rows.find((row) => row.op_id === 'op-split')!;
+		expect(JSON.parse(String(parent.result_json))).toEqual({ $parts: 3 });
+		const parts = rows.filter((row) => row.kind === 'transaction_part');
+		expect(parts.map((row) => row.entity_id).sort()).toEqual(
+			first.map((one) => String('entity' in one ? one.entity.id : '')).sort(),
+		);
+
+		// A replay — and `appliedOperation` — reassemble them in order.
+		expect(db.transaction(operations, { op_id: 'op-split' })).toEqual(first);
+		expect(db.appliedOperation('op-split')?.result).toEqual(first);
+		expect(db.list('item', { limit: 10 }).count).toBe(3);
+		// A part is not an operation anyone can ask about.
+		expect(db.appliedOperation('op-split\u001f0')).toBeUndefined();
+	});
+
+	it('commits a transaction whose results would not fit in one SQLite value', () => {
+		const { db, state } = createServer();
+		// SQLite's default ceiling for one value is 1e9 bytes; a Durable Object's
+		// is ~2MB. Lowered here to the same order, so this fails the way the
+		// Durable Object did (`SQLITE_TOOBIG`) if the log goes back to one value.
+		(state.db as unknown as { limits: { length: number } }).limits.length = 256 * 1024;
+		const name = 'x'.repeat(20_000);
+		const operations = Array.from({ length: 40 }, () => ({
+			create: { type: 'item' as const, data: { name } },
+		}));
+		// 40 × 20KB is 800KB of results: past the limit as one value, well
+		// under it as forty.
+		const first = db.transaction(operations, { op_id: 'op-big' });
+		expect(first).toHaveLength(40);
+		expect(db.transaction(operations, { op_id: 'op-big' })).toEqual(first);
+		expect(db.list('item', { limit: 100 }).count).toBe(40);
+	});
+
+	it('treats a transaction whose parts were half-swept as expired', () => {
+		const { db, state } = createServer();
+		const operations = [
+			{ create: { type: 'item' as const, data: { name: 'a' } } },
+			{ create: { type: 'item' as const, data: { name: 'b' } } },
+		];
+		db.transaction(operations, { op_id: 'op-half' });
+		state.db.prepare(`DELETE FROM _op_log WHERE op_id = ?`).run('op-half\u001f1');
+
+		expect(db.appliedOperation('op-half')).toBeUndefined();
+		// And the leftovers are gone, so the id can be recorded again.
+		expect(opLogRows(state)).toHaveLength(0);
+	});
+
+	it('refuses an op_id containing the part separator', () => {
+		const { db } = createServer();
+		expect(() => db.create('item', { name: 'x' }, { op_id: 'op\u001f0' })).toThrowError(
+			/unit separator/,
+		);
+	});
+
 	it('records nothing when the write throws, so a real retry still applies', () => {
 		const { db, state } = createServer();
 		expect(() =>

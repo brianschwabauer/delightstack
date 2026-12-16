@@ -352,6 +352,24 @@ const OP_LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 /** Op-log rows deleted per sweeper invocation. */
 const OP_LOG_SWEEP_BATCH = 1000;
 
+/**
+ * Between a transaction's `op_id` and the index of one of its recorded parts.
+ *
+ * A transaction's result is recorded **one operation per row**, not as one
+ * JSON value: a 5000-operation transaction's results are 5000 rows, and as a
+ * single `result_json` they passed SQLite's per-value ceiling (`SQLITE_TOOBIG`),
+ * which rolled back the write the log was only meant to describe. One part is
+ * one row's result, so it is bounded by what the row itself already fits in.
+ * A unit separator because no client mints one into an id by accident.
+ */
+const OP_LOG_PART_SEPARATOR = '\u001f';
+
+/** The `kind` a transaction's recorded part carries — never a write's own kind. */
+const OP_LOG_PART_KIND = 'transaction_part';
+
+/** The parent row's `result_json` key holding how many parts it was split into. */
+const OP_LOG_PARTS_KEY = '$parts';
+
 /** How often the op-log sweeper runs when nothing is left to delete. */
 const OP_LOG_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -3582,7 +3600,72 @@ export class DatabaseServer<
 		if ((kind === 'create' || kind === 'update') && entity_type) {
 			return this.historyPayload(entity_type, result as Record<string, unknown>);
 		}
+		// A transaction's entity results are rows too, and get the same rule —
+		// recorded verbatim, a blob column was JSON-expanded bytes and every
+		// vector ~15KB of text per row.
+		if (kind === 'transaction' && Array.isArray(result)) {
+			return (result as DatabaseServerTransactionResult<DatabaseConfig>[]).map((part) =>
+				'entity' in part && part.entity.data
+					? {
+							...part,
+							entity: {
+								...part.entity,
+								data: this.historyPayload(part.entity.type, part.entity.data),
+							},
+						}
+					: part,
+			);
+		}
 		return result;
+	}
+
+	/** The `op_id` range a transaction's parts occupy: `[low, high)`. */
+	private opLogPartRange(op_id: string): [string, string] {
+		return [`${op_id}${OP_LOG_PART_SEPARATOR}`, `${op_id}${OP_LOG_PART_SEPARATOR}\uffff`];
+	}
+
+	/** Remove a recorded operation and any parts it was split into. */
+	private forgetOpLog(op_id: string): void {
+		const [low, high] = this.opLogPartRange(op_id);
+		this.ctx.storage.sql.exec(
+			`DELETE FROM ${quoteIdentifier(
+				OP_LOG_TABLE,
+			)} WHERE op_id = ? OR (op_id > ? AND op_id < ?);`,
+			op_id,
+			low,
+			high,
+		);
+	}
+
+	/**
+	 * A transaction's results, reassembled from its parts — or `undefined` when
+	 * any are missing. The sweep deletes oldest-first in bounded batches, so a
+	 * batch boundary can fall inside one transaction's rows; a partial set is
+	 * treated as what it is about to be, expired, rather than replayed short.
+	 */
+	private readOpLogParts(op_id: string, count: number): unknown[] | undefined {
+		const [low, high] = this.opLogPartRange(op_id);
+		const rows = this.ctx.storage.sql
+			.exec(
+				`SELECT op_id, result_json FROM ${quoteIdentifier(
+					OP_LOG_TABLE,
+				)} WHERE op_id > ? AND op_id < ?;`,
+				low,
+				high,
+			)
+			.toArray() as { op_id: string; result_json: string | null }[];
+		if (rows.length !== count) return undefined;
+		const parts = new Array<unknown>(count);
+		for (const row of rows) {
+			const index = Number(String(row.op_id).slice(low.length));
+			if (!Number.isInteger(index) || index < 0 || index >= count) return undefined;
+			try {
+				parts[index] = row.result_json === null ? null : JSON.parse(row.result_json);
+			} catch {
+				return undefined;
+			}
+		}
+		return parts;
 	}
 
 	/** Read one recorded operation, or `undefined` when it has not been applied. */
@@ -3601,6 +3684,20 @@ export class DatabaseServer<
 				result = JSON.parse(row.result_json);
 			} catch {
 				result = undefined;
+			}
+		}
+		const parts =
+			row.kind === 'transaction' &&
+			result &&
+			typeof result === 'object' &&
+			!Array.isArray(result)
+				? (result as Record<string, unknown>)[OP_LOG_PARTS_KEY]
+				: undefined;
+		if (typeof parts === 'number') {
+			result = this.readOpLogParts(op_id, parts);
+			if (result === undefined) {
+				this.forgetOpLog(op_id);
+				return undefined;
 			}
 		}
 		return {
@@ -3625,7 +3722,7 @@ export class DatabaseServer<
 	 */
 	appliedOperation(op_id: string): AppliedOperation | undefined {
 		const trimmed = op_id?.trim();
-		if (!trimmed) return undefined;
+		if (!trimmed || trimmed.includes(OP_LOG_PART_SEPARATOR)) return undefined;
 		if (this.#op_log_ready === undefined) this.bootstrapOpLog();
 		return this.readOpLog(trimmed);
 	}
@@ -3646,6 +3743,13 @@ export class DatabaseServer<
 		entity_id: string | number | undefined,
 		run: () => T,
 	): T {
+		if (op_id.includes(OP_LOG_PART_SEPARATOR)) {
+			throw new DelightError({
+				message: 'An operation id cannot contain the U+001F unit separator',
+				status: 400,
+				code: 'invalid_operation_id',
+			});
+		}
 		this.ensureOpLog();
 		const replay = this.readOpLog(op_id);
 		if (replay) {
@@ -3677,14 +3781,47 @@ export class DatabaseServer<
 							this.config[entity_type]?.config?.primary_key || 'id'
 						] as string | number | undefined)
 					: undefined);
+			const insert = `INSERT INTO ${quoteIdentifier(OP_LOG_TABLE)} (op_id, kind, "table", entity_id, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?);`;
+			const created_at = Date.now();
+			const recorded = this.opLogResult(kind, entity_type, result);
+			if (kind === 'transaction' && Array.isArray(recorded)) {
+				// Parts an expired copy of this id left behind (the sweep can
+				// stop between a parent and its parts) would collide below.
+				this.forgetOpLog(op_id);
+				this.ctx.storage.sql.exec(
+					insert,
+					op_id,
+					kind,
+					null,
+					null,
+					JSON.stringify({ [OP_LOG_PARTS_KEY]: recorded.length }),
+					created_at,
+				);
+				recorded.forEach((part, index) => {
+					const entity =
+						part && typeof part === 'object' && 'entity' in part
+							? (part as { entity: { type: string; id: string | number } }).entity
+							: undefined;
+					this.ctx.storage.sql.exec(
+						insert,
+						`${op_id}${OP_LOG_PART_SEPARATOR}${index}`,
+						OP_LOG_PART_KIND,
+						entity?.type ?? null,
+						entity ? String(entity.id) : null,
+						JSON.stringify(part ?? null),
+						created_at,
+					);
+				});
+				return result;
+			}
 			this.ctx.storage.sql.exec(
-				`INSERT INTO ${quoteIdentifier(OP_LOG_TABLE)} (op_id, kind, "table", entity_id, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?);`,
+				insert,
 				op_id,
 				kind,
 				entity_type ?? null,
 				recorded_id === undefined || recorded_id === null ? null : String(recorded_id),
-				JSON.stringify(this.opLogResult(kind, entity_type, result) ?? null),
-				Date.now(),
+				JSON.stringify(recorded ?? null),
+				created_at,
 			);
 			return result;
 		});
