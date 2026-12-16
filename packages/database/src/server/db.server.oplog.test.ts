@@ -191,7 +191,21 @@ describe('op_id dedupe', () => {
 		// SQLite's default ceiling for one value is 1e9 bytes; a Durable Object's
 		// is ~2MB. Lowered here to the same order, so this fails the way the
 		// Durable Object did (`SQLITE_TOOBIG`) if the log goes back to one value.
-		(state.db as unknown as { limits: { length: number } }).limits.length = 256 * 1024;
+		// Enforced at the binding, because Node 22's `node:sqlite` cannot set
+		// SQLite's own limit.
+		const MAX_VALUE_BYTES = 256 * 1024;
+		const sql = state.ctx.storage.sql;
+		const exec = sql.exec.bind(sql);
+		sql.exec = (query, ...bindings) => {
+			if (
+				bindings.some(
+					(value) => typeof value === 'string' && value.length > MAX_VALUE_BYTES,
+				)
+			) {
+				throw new Error('string or blob too big: SQLITE_TOOBIG');
+			}
+			return exec(query, ...bindings);
+		};
 		const name = 'x'.repeat(20_000);
 		const operations = Array.from({ length: 40 }, () => ({
 			create: { type: 'item' as const, data: { name } },
