@@ -1,5 +1,15 @@
 # @delightstack/example-server
 
+## 0.0.43
+
+### Patch Changes
+
+- Updated dependencies [de45a71]
+  - @delightstack/database@3.2.3
+  - @delightstack/ai@1.2.4
+  - @delightstack/images@1.2.7
+  - @delightstack/websocket@2.4.3
+
 ## 0.0.42
 
 ### Patch Changes
