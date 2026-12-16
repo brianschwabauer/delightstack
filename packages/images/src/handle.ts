@@ -1,8 +1,13 @@
 import type { CreateImageHandleOptions, RequestEventLike } from './types.js';
 
+/**
+ * Mid-gray at low opacity rather than a light fill: the placeholder sits on
+ * whatever the page is, and a #f0f0f0 box is a glaring white slab on a dark
+ * one. A translucent gray reads as a quiet empty frame on light and dark alike.
+ */
 const DEFAULT_PLACEHOLDER = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
-  <rect width="400" height="300" fill="#f0f0f0"/>
-  <text x="200" y="158" text-anchor="middle" fill="#999"
+  <rect width="400" height="300" fill="#808080" fill-opacity="0.14"/>
+  <text x="200" y="158" text-anchor="middle" fill="#808080"
     font-family="system-ui,sans-serif" font-size="16">Image not found</text>
 </svg>`;
 
