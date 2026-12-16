@@ -680,16 +680,18 @@
 		--toast-fg: var(--color-text, light-dark(#18181b, #f4f4f5));
 		--toast-border: light-dark(rgb(0 0 0 / 0.08), rgb(255 255 255 / 0.12));
 
+		/* --toast-offset-bottom lifts the stack clear of an app's own fixed
+		   bottom bar (a phone tab bar), which would otherwise sit under it. */
 		&.bottom-right {
-			bottom: 1rem;
+			bottom: calc(1rem + var(--toast-offset-bottom, 0px));
 			right: 1rem;
 		}
 		&.bottom-left {
-			bottom: 1rem;
+			bottom: calc(1rem + var(--toast-offset-bottom, 0px));
 			left: 1rem;
 		}
 		&.bottom-center {
-			bottom: 1rem;
+			bottom: calc(1rem + var(--toast-offset-bottom, 0px));
 			left: 50%;
 			transform: translateX(-50%);
 		}
