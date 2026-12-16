@@ -1,6 +1,7 @@
 /**
- * Select's search ranks what it keeps: a label that starts with the query
- * beats one where a later word does, which beats one that only contains it.
+ * Select's search keeps a label that has every query word, and ranks what it
+ * keeps: a label that starts with the query beats one where every word starts
+ * a word, which beats one that only contains them.
  */
 import { describe, expect, it } from 'vitest';
 import { filterOptions, matchRank } from './select-filter.js';
@@ -53,6 +54,26 @@ describe('filterOptions', () => {
 		expect(filterOptions(STATES, 'zz')).toEqual([]);
 	});
 
+	it('keeps a label that has every query word, in any order', () => {
+		const people = [
+			{ label: 'Mabel Alderman' },
+			{ label: 'Mabel Smith' },
+			{ label: 'Alder Mabelson' },
+		];
+		expect(labels(filterOptions(people, 'mabel ald'))).toEqual([
+			'Mabel Alderman',
+			'Alder Mabelson',
+		]);
+		expect(labels(filterOptions(people, 'alderman mabel'))).toEqual(['Mabel Alderman']);
+		expect(labels(filterOptions(STATES, 'new  york'))).toEqual(['New York']);
+	});
+
+	it('ignores accents on either side', () => {
+		const opts = [{ label: 'José Núñez' }, { label: 'Renee Marchetti' }];
+		expect(labels(filterOptions(opts, 'jose nunez'))).toEqual(['José Núñez']);
+		expect(labels(filterOptions(opts, 'renée'))).toEqual(['Renee Marchetti']);
+	});
+
 	it('treats punctuation and hyphens as word breaks', () => {
 		const opts = [{ label: 'Reprise' }, { label: 'Wilkes-Barre' }, { label: '(Barre)' }];
 		expect(labels(filterOptions(opts, 'barre'))).toEqual(['Wilkes-Barre', '(Barre)']);
@@ -71,6 +92,7 @@ describe('matchRank', () => {
 
 	it('treats non-Latin letters as part of a word', () => {
 		expect(matchRank('Zürich', 'rich')).toBe(2);
+		expect(matchRank('Zürich', 'zur')).toBe(0);
 		expect(matchRank('São Paulo', 'paulo')).toBe(1);
 	});
 });
