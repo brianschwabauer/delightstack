@@ -252,4 +252,16 @@ describe('Button as a toggle', () => {
 		const plain = render({ children: text('Save') });
 		expect(plain.querySelector('button')!.hasAttribute('aria-pressed')).toBe(false);
 	});
+	it('says active (true or false) as aria-pressed', () => {
+		const on = render({ active: true, children: text('Bold') });
+		expect(on.querySelector('button')!.getAttribute('aria-pressed')).toBe('true');
+		const off = render({ active: false, children: text('Italic') });
+		expect(off.querySelector('button')!.getAttribute('aria-pressed')).toBe('false');
+		const mixed = render({
+			active: true,
+			'aria-pressed': 'mixed',
+			children: text('Some'),
+		});
+		expect(mixed.querySelector('button')!.getAttribute('aria-pressed')).toBe('mixed');
+	});
 });

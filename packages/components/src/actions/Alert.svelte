@@ -108,7 +108,8 @@
 		/** Called when Cancel is clicked */
 		oncancel = undefined as (() => void) | undefined,
 
-		/** Called when Confirm is clicked; promise-aware */
+		/** Called when Continue is clicked. The alert closes afterwards; a returned promise
+		 * holds it open (Cancel, Escape and the backdrop wait) until it resolves */
 		oncontinue = undefined as (() => void | Promise<void>) | undefined,
 	} = $props();
 
@@ -116,9 +117,32 @@
 	 * (the ARIA alertdialog pattern) — keyboard focus never stays on the trigger behind it */
 	let cancel_button = $state(undefined as HTMLElement | undefined);
 
+	/** Continue's promise is still running: the alert waits for it */
+	let pending = $state(false);
+
 	function handleCancel() {
+		if (pending) return;
 		open = false;
 		oncancel?.();
+	}
+
+	function handleContinue() {
+		const result = oncontinue?.();
+		if (!(result instanceof Promise)) {
+			open = false;
+			return;
+		}
+		pending = true;
+		return result.then(
+			() => {
+				pending = false;
+				open = false;
+			},
+			(error: unknown) => {
+				pending = false;
+				throw error;
+			},
+		);
 	}
 
 	/**
@@ -127,6 +151,7 @@
 	 * answered, so only an alert that is still open counts as cancelled.
 	 */
 	function handleClose() {
+		if (pending) return false;
 		if (open) handleCancel();
 		return true;
 	}
@@ -159,12 +184,13 @@
 			<p id="{id}-message">{message}</p>
 		{/if}
 		<div class="actions">
-			<Button error={destructive} full_width onclick={oncontinue}>
+			<Button error={destructive} full_width onclick={handleContinue}>
 				{continue_text}
 			</Button>
 			<Button
 				translucent
 				full_width
+				disabled={pending}
 				onclick={handleCancel}
 				bind:button_element={cancel_button}>
 				{cancel_text}

@@ -103,7 +103,7 @@ ${'  '}}
 
 ### Promise-Aware Confirm
 
-When `oncontinue` returns a `Promise`, the confirm button automatically enters loading state until the promise resolves.
+Continue closes the alert. When `oncontinue` returns a `Promise`, the alert stays open with the button loading until it resolves: Cancel, Escape and the backdrop wait for it. If the promise rejects, the alert stays open.
 
 <ComponentPreview code={`<script>
 ${'  '}import { Alert, Button } from '@delightstack/components';
@@ -112,7 +112,6 @@ ${'  '}let showAlert = $state(false);
 
 ${'  '}async function handleContinue() {
 ${'  '}${'  '}await api.processData();
-${'  '}${'  '}showAlert = false;
 ${'  '}}
 </script>
 
@@ -142,14 +141,14 @@ ${'  '}oncontinue={handleContinue}
 | `id` | `string` | auto-generated | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
 | `oncancel` | `() => void` | `undefined` | Called when Cancel is clicked |
-| `oncontinue` | `() => void \| Promise<void>` | `undefined` | Called when Confirm is clicked; promise-aware (button shows loading until resolved) |
+| `oncontinue` | `() => void \| Promise<void>` | `undefined` | Called when Continue is clicked; the alert then closes, or waits for a returned promise to resolve |
 
 ## Events
 
 | Event | Detail | Description |
 |-------|--------|-------------|
 | `oncancel` | none | Fires when the user cancels (Cancel button, backdrop click, or Escape key) |
-| `oncontinue` | none | Fires when the user confirms. If it returns a `Promise`, the button shows a loading state. |
+| `oncontinue` | none | Fires when the user confirms. The alert closes afterwards; a returned `Promise` holds it open, with the button loading, until it resolves. |
 
 ## Types
 

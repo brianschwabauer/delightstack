@@ -973,6 +973,10 @@
 			width: 10px;
 			height: 10px;
 		}
+		/* The ripple fills the bubble only, not the whole 32px touch target around it */
+		> :global(.ripple) {
+			clip-path: circle(11px);
+		}
 
 		.toaster.expanded .toast &,
 		.toast.front & {

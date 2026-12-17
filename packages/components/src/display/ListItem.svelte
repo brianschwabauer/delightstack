@@ -48,8 +48,8 @@
 		/** The content to show in a dropdown menu when the button is clicked */
 		menu = undefined as undefined | Snippet,
 
-		/** Whether the dropdown menu should close when the user clicks a button like element inside of it */
-		popover_close_on_inside_click = false,
+		/** Whether the `menu` closes when the user clicks a button or link in it */
+		popover_close_on_inside_click = true,
 
 		/** The placement of the popover (used when either "menu" or "dropdown" is provided) */
 		popover_placement = 'bottom-end' as PopoverPlacement,

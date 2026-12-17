@@ -6,7 +6,6 @@
 
 	async function handleContinue() {
 		await new Promise((resolve) => setTimeout(resolve, 2000));
-		showAlert = false;
 		status = 'Processed!';
 		setTimeout(() => (status = ''), 2000);
 	}

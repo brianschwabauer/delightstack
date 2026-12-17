@@ -126,8 +126,8 @@
 		/** Whether the button is disabled */
 		disabled = false,
 
-		/** Whether the button is in in the 'active' state (similar to how a toggle button would be 'selected') */
-		active = false,
+		/** Whether the button is on, as a toggle button. Giving it (true or false) sets `aria-pressed`. */
+		active = undefined as boolean | undefined,
 
 		/** Inside a ButtonGroup with `bind:value`, the option this button selects.
 		 *  Also forwarded as the native button `value`. */
@@ -534,7 +534,7 @@
 			? 'true'
 			: null}
 		aria-busy={isLoading ? 'true' : null}
-		aria-pressed={isOption ? isSelected : (rest['aria-pressed'] ?? null)}
+		aria-pressed={isOption ? isSelected : (rest['aria-pressed'] ?? active ?? null)}
 		{value}
 		aria-haspopup={menu ? true : (rest['aria-haspopup'] ?? null)}
 		aria-expanded={menu ? menuActive : (rest['aria-expanded'] ?? null)}

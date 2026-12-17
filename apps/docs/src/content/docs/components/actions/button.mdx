@@ -247,7 +247,7 @@ ${'  '}{/snippet}
 | `target` | `'_self' \| '_blank' \| '_parent' \| '_top'` | `undefined` | Link target attribute (when `href` is set) |
 | `tooltip` | `string` | `''` | Hover tooltip text |
 | `disabled` | `boolean` | `false` | Disable interaction |
-| `active` | `boolean` | `false` | Visually pressed/selected state (useful in toggle groups) |
+| `active` | `boolean` | `undefined` | The toggle state: shown pressed, and set as `aria-pressed` when given (true or false) |
 | `value` | `string \| number` | `undefined` | Inside a `ButtonGroup` with `bind:value`, the option this button selects |
 | `loading` | `boolean` | `undefined` | Show the loading spinner manually. Leave unset to let a promise-returning `onclick` drive it |
 | `loading_success` | `boolean` | `false` | For the manual `loading` path: flash a success checkmark when `loading` goes `true` → `false`. The promise path shows it automatically on resolve |

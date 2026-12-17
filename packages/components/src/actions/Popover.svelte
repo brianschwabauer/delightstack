@@ -215,6 +215,7 @@
 			shiftX = 0;
 			shiftY = 0;
 			flipped = false;
+			crossed = null;
 			fitHeight = undefined;
 			// Closed again before the tick: stay hidden
 			tick().then(() => {
@@ -254,12 +255,27 @@
 	 * main axis alone.
 	 */
 	let flipped = $state(false);
+	/**
+	 * A side placement (left or right) too wide for the room on either side of its
+	 * target goes below it or above it instead, whichever has more room, rather than
+	 * being shifted back on screen over the target.
+	 */
+	let crossed = $state<'top' | 'bottom' | null>(null);
+	/** The placement the popover tries before flipping: `placement`, or its crossing */
+	const basePlacement = $derived.by((): PopoverPlacement => {
+		if (!crossed) return placement;
+		const align = placement.split('-')[1];
+		return `${crossed}${align ? `-${align}` : ''}` as PopoverPlacement;
+	});
 	/** A height cap for a popover too tall for the room on either side. */
 	let fitHeight = $state<string | undefined>(undefined);
 	const OPPOSITE_SIDE = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' };
 	const tryPlacement = $derived.by((): PopoverPlacement => {
-		if (!flipped) return placement;
-		const [side, align] = placement.split('-') as [keyof typeof OPPOSITE_SIDE, string?];
+		if (!flipped) return basePlacement;
+		const [side, align] = basePlacement.split('-') as [
+			keyof typeof OPPOSITE_SIDE,
+			string?,
+		];
 		return `${OPPOSITE_SIDE[side]}${align ? `-${align}` : ''}` as PopoverPlacement;
 	});
 
@@ -524,10 +540,31 @@
 		const popRect = layoutRect(popoverElement);
 		const refRect = ref_element.getBoundingClientRect();
 
+		// A side placement too wide for either side crosses to below or above (see
+		// `crossed`), then measures again once it has moved
+		const own_side = placement.split('-')[0];
+		if (own_side === 'left' || own_side === 'right') {
+			const too_wide =
+				popRect.width > refRect.left - anchorOffset &&
+				popRect.width > window.innerWidth - refRect.right - anchorOffset;
+			const cross = too_wide
+				? window.innerHeight - refRect.bottom >= refRect.top
+					? 'bottom'
+					: 'top'
+				: null;
+			if (cross !== crossed) {
+				crossed = cross;
+				flipped = false;
+				requestAnimationFrame(() => detectAndUpdate());
+				return;
+			}
+		}
+		const base = basePlacement;
+
 		// Flip to the other side when the popover doesn't fit on its own side
 		// but does on the other (see `flipped`), then measure again once it
 		// has moved
-		const side = placement.split('-')[0];
+		const side = base.split('-')[0];
 		const vertical = side === 'top' || side === 'bottom';
 		// Its full height, as if nothing capped it (see `fitHeight`)
 		const content = popoverElement.querySelector<HTMLElement>(':scope > .content');
@@ -554,8 +591,8 @@
 		}
 
 		// Detect primary axis based on which side of the ref the popover ended up
-		const suffix = placement.includes('-') ? '-' + placement.split('-')[1] : '';
-		if (placement.startsWith('bottom') || placement.startsWith('top')) {
+		const suffix = base.includes('-') ? '-' + base.split('-')[1] : '';
+		if (base.startsWith('bottom') || base.startsWith('top')) {
 			const popMidY = (popRect.top + popRect.bottom) / 2;
 			const refMidY = (refRect.top + refRect.bottom) / 2;
 			realPlacement = ((popMidY > refMidY ? 'bottom' : 'top') +
