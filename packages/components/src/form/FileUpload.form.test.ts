@@ -50,6 +50,17 @@ describe('FileUpload in a native form', () => {
 		expect(names(input)).toEqual(['a.txt', 'b.txt']);
 	});
 
+	it('skips a file it already holds when it is picked again', () => {
+		const { input } = render({ name: 'docs', multiple: true });
+		const a = new File(['a'], 'a.txt', { lastModified: 1 });
+		pick(input, [a]);
+		pick(input, [
+			new File(['a'], 'a.txt', { lastModified: 1 }),
+			new File(['b'], 'b.txt'),
+		]);
+		expect(names(input)).toEqual(['a.txt', 'b.txt']);
+	});
+
 	it('keeps the list on the input when a pick is turned away', () => {
 		const { input } = render({ name: 'docs', multiple: true, accept: '.txt' });
 		pick(input, [new File(['a'], 'a.txt')]);

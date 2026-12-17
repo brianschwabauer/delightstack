@@ -217,3 +217,11 @@ describe('Range in a native form', () => {
 		expect(new FormData(form).get('volume')).toBe('20');
 	});
 });
+
+describe('a two-thumb Range in a native form', () => {
+	it('submits both values under its name', () => {
+		const { target } = render({ name: 'price', range: true, value: [10, 90] }, true);
+		const data = new FormData(target as HTMLFormElement);
+		expect(data.getAll('price')).toEqual(['10', '90']);
+	});
+});

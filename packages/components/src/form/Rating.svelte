@@ -195,6 +195,12 @@
 
 	function onKeyDown(e: KeyboardEvent) {
 		if (!isInteractive) return;
+		// A key change shows at once, not hidden behind the preview of a star the mouse rests on
+		if (
+			['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown', 'Home', 'End'].includes(e.key)
+		) {
+			hoverEnd();
+		}
 		const step = precision === 0.5 ? 0.5 : 1;
 		if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
 			e.preventDefault();

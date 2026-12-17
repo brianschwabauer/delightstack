@@ -1262,6 +1262,27 @@
 		{/if}
 	{/if}
 
+	<!-- `required` as a native constraint: hidden inputs can't carry one, so an
+	     invisible, unnamed text input does, filled while there is a value. A form
+	     that checks it focuses it, and it hands focus to the trigger. -->
+	{#if required}
+		<input
+			class="constraint"
+			tabindex="-1"
+			aria-hidden="true"
+			required
+			disabled={is_disabled}
+			value={(
+				multiple
+					? Array.isArray(value) && value.length > 0
+					: value !== undefined && value !== null && value !== ''
+			)
+				? 'filled'
+				: ''}
+			data-constraint-for={name}
+			onfocus={() => triggerElement?.focus()} />
+	{/if}
+
 	<!-- Error message / description text. Inside the root so they inherit its
 	     custom properties (--_border-error etc.) and sit at Input's spacing. -->
 	{#if resolved_error}
@@ -2208,6 +2229,21 @@
 		color: var(--_text-muted, light-dark(hsl(0 0% 46%), hsl(0 0% 62%)));
 		margin-top: 0.35em;
 		padding: 0 0.5em;
+	}
+
+	/* The invisible input that carries `required` as a native constraint. It covers
+	   the field, so the browser's message points at it. */
+	.constraint {
+		position: absolute;
+		inset: 0;
+		z-index: -1;
+		width: 100%;
+		height: var(--_height);
+		margin: 0;
+		padding: 0;
+		border: 0;
+		opacity: 0;
+		pointer-events: none;
 	}
 
 	/* Icons scale with the control's font size */

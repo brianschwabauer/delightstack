@@ -24,6 +24,9 @@
 		/** Secondary descriptive text shown under the label */
 		description?: string;
 	}
+
+	/** What ends a chip: a comma, or the full-width comma of Chinese and Japanese keyboards. */
+	const CHIP_SEPARATOR = /[,\uFF0C]/;
 </script>
 
 <script lang="ts">
@@ -580,13 +583,14 @@
 	});
 
 	const strength_label = $derived.by(() => {
-		const labels = ['', 'Weak', 'Fair', 'Strong', 'Very strong'];
+		// A password too weak to score still reads "Weak", not a blank meter
+		const labels = ['Weak', 'Weak', 'Fair', 'Strong', 'Very strong'];
 		return strength?.label ?? labels[password_strength] ?? '';
 	});
 
 	const strength_color = $derived.by(() => {
 		const colors = [
-			'var(--color-border, hsl(0 0% 80%))',
+			'var(--color-error, #d32f2f)',
 			'var(--color-error, #d32f2f)',
 			'var(--color-warning, #f59e0b)',
 			'var(--color-success, #16a34a)',
@@ -1155,7 +1159,7 @@
 		/* A comma that got into the draft anyway (its beforeinput couldn't be cancelled,
 		   or it came without one, as a paste) still ends a chip. Text an IME is still
 		   composing waits for compositionend. */
-		if (!(e as InputEvent).isComposing && text.includes(',')) {
+		if (!(e as InputEvent).isComposing && CHIP_SEPARATOR.test(text)) {
 			splitDraft(text, target.selectionStart ?? text.length);
 			return;
 		}
@@ -1183,7 +1187,7 @@
 	 */
 	function handleChipBeforeInput(e: InputEvent) {
 		const data = e.data;
-		if (e.isComposing || !data?.includes(',')) return;
+		if (e.isComposing || !data || !CHIP_SEPARATOR.test(data)) return;
 		const el = e.currentTarget as HTMLInputElement;
 		const text = el.value;
 		const start = el.selectionStart ?? text.length;
@@ -1194,7 +1198,7 @@
 
 	function handleChipCompositionEnd(e: CompositionEvent) {
 		const el = e.currentTarget as HTMLInputElement;
-		if (el.value.includes(','))
+		if (CHIP_SEPARATOR.test(el.value))
 			splitDraft(el.value, el.selectionStart ?? el.value.length);
 	}
 
@@ -1210,7 +1214,7 @@
 	 * `text`).
 	 */
 	function splitDraft(text: string, caret: number) {
-		const pieces = text.split(',');
+		const pieces = text.split(CHIP_SEPARATOR);
 		const rest = pieces.pop() ?? '';
 		addChips(pieces.map((piece) => fitChipText(piece.trim())));
 		const trimmed = rest.trimStart();
@@ -1235,6 +1239,7 @@
 		/* Enter that only confirms an IME composition belongs to the IME. Safari sends
 		   that keydown after compositionend, so only its keyCode (229) gives it away. */
 		if (e.isComposing || e.keyCode === 229) return;
+		if (reopenSuggestions(e)) return;
 		/* With the autocomplete panel showing, navigation keys go to the panel and
 		   Enter picks the highlighted suggestion; text matching no suggestion
 		   falls back to a raw chip. */
@@ -1276,6 +1281,12 @@
 		reparseIfErrored();
 		oninput?.({ value });
 		commitChange({ value });
+	}
+
+	/** Leaving the field turns a half-typed draft into a chip, so it isn't lost. */
+	function handleChipBlur(e: FocusEvent) {
+		addChip();
+		handleBlur(e);
 	}
 
 	function addChip() {
@@ -1332,8 +1343,17 @@
 	}
 
 	/* ---- Autocomplete keyboard ---- */
+	/** ArrowDown brings back suggestions closed with Escape (the ARIA combobox pattern). */
+	function reopenSuggestions(e: KeyboardEvent) {
+		if (e.key !== 'ArrowDown' || ac_open || !has_autocomplete) return false;
+		if (e.isComposing || e.keyCode === 229) return false;
+		e.preventDefault();
+		openAutocomplete();
+		return true;
+	}
+
 	function handleKeyDown(e: KeyboardEvent) {
-		if (!ac_shown) return;
+		if (reopenSuggestions(e) || !ac_shown) return;
 		/* Keys an IME is using to compose (Enter to confirm, arrows through candidates,
 		   Escape to cancel) are its own. Safari's confirming Enter comes after
 		   compositionend, so only keyCode 229 gives it away. */
@@ -1607,7 +1627,7 @@
 					autocorrect="off"
 					spellcheck={spellcheck ?? false}
 					onfocus={handleFocus}
-					onblur={handleBlur}
+					onblur={handleChipBlur}
 					onbeforeinput={handleChipBeforeInput}
 					oninput={handleChipInput}
 					oncompositionend={handleChipCompositionEnd}
@@ -1616,6 +1636,20 @@
 						onkeydown?.(e);
 					}}
 					{onkeyup} />
+				<!-- `required` as a native constraint: hidden inputs can't carry one, so an
+				     invisible, unnamed text input does, filled while there are chips. A form
+				     that checks it focuses it, and it hands focus to the field. -->
+				{#if required}
+					<input
+						class="constraint"
+						tabindex="-1"
+						aria-hidden="true"
+						required
+						disabled={hard_disabled}
+						value={chip_list.length > 0 ? 'filled' : ''}
+						data-constraint-for={name}
+						onfocus={() => field_element?.focus()} />
+				{/if}
 			</div>
 		{:else if is_textarea}
 			<!-- Textarea -->
@@ -3096,6 +3130,21 @@
 	/* ================================================================== */
 	/*  CHIPS (Multiple mode)                                              */
 	/* ================================================================== */
+
+	/* The invisible input that carries `required` as a native constraint. It covers
+	   the field, so the browser's message points at it. */
+	.constraint {
+		position: absolute;
+		inset: 0;
+		z-index: -1;
+		width: 100%;
+		height: 100%;
+		margin: 0;
+		padding: 0;
+		border: 0;
+		opacity: 0;
+		pointer-events: none;
+	}
 
 	.chips {
 		display: flex;

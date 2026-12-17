@@ -312,11 +312,14 @@
 				(element instanceof HTMLInputElement ||
 					element instanceof HTMLSelectElement ||
 					element instanceof HTMLTextAreaElement) &&
-				element.name &&
+				(element.name || element.dataset.constraintFor) &&
 				element.willValidate &&
 				!element.validity.valid
 			) {
-				field_errors[element.name] ??= element.validationMessage;
+				// A Select or chips Input carries `required` on an unnamed input that names
+				// its field in `data-constraint-for`
+				const field = element.name || element.dataset.constraintFor!;
+				field_errors[field] ??= element.validationMessage;
 			}
 		}
 

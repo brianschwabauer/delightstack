@@ -611,6 +611,7 @@
 			<input
 				bind:this={upper_input}
 				type="range"
+				{name}
 				{min}
 				{max}
 				{step}

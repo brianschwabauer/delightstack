@@ -205,6 +205,25 @@ describe('chip drafts', () => {
 		expect(field.value).toBe('');
 	});
 
+	it('ends a chip at the full-width comma of Chinese and Japanese keyboards', () => {
+		const field = render({ label: 'Tags', multiple: true });
+		insert(field, '标签');
+		insert(field, '\uFF0C');
+		expect(chips(field)).toEqual(['标签']);
+		expect(field.value).toBe('');
+	});
+
+	it('turns the draft into a chip when the field loses focus', () => {
+		const onchange = vi.fn();
+		const field = render({ label: 'Tags', multiple: true, onchange });
+		type(field, 'alpha');
+		field.dispatchEvent(new FocusEvent('blur'));
+		flushSync();
+		expect(chips(field)).toEqual(['alpha']);
+		expect(field.value).toBe('');
+		expect(onchange).toHaveBeenLastCalledWith({ value: ['alpha'] });
+	});
+
 	it('makes a chip of each piece of a pasted list', () => {
 		const field = render({ label: 'Tags', multiple: true });
 		insert(field, 'red, green,blue', 'insertFromPaste');
@@ -239,5 +258,34 @@ describe('chip drafts', () => {
 		expect(field.value).toBe('12-3');
 		press(field, 'Enter');
 		expect(chips(field)).toEqual(['12-3']);
+	});
+});
+
+describe('the password meter and suggestions', () => {
+	it('reads "Weak" for a password too weak to score', () => {
+		const field = render({ type: 'password', strength_indicator: true, value: 'abc' });
+		const meter = field.closest('.input')!.parentElement!;
+		expect(meter.querySelector('.strength-label')!.textContent).toBe('Weak');
+		expect(meter.querySelectorAll('.strength-segment.active')).toHaveLength(0);
+	});
+
+	it('brings back suggestions closed with Escape on ArrowDown', () => {
+		const field = render({
+			label: 'City',
+			options: [
+				{ value: 'Oslo', label: 'Oslo' },
+				{ value: 'Rome', label: 'Rome' },
+			],
+		});
+		field.dispatchEvent(new FocusEvent('focus'));
+		press(field, 'ArrowDown');
+		flushSync();
+		expect(field.getAttribute('aria-expanded')).toBe('true');
+		press(field, 'Escape');
+		flushSync();
+		expect(field.getAttribute('aria-expanded')).toBe('false');
+		press(field, 'ArrowDown');
+		flushSync();
+		expect(field.getAttribute('aria-expanded')).toBe('true');
 	});
 });

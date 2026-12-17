@@ -51,6 +51,18 @@ describe('Rating hover preview', () => {
 		expect(filled(target)).toBe(1);
 	});
 
+	it('shows a key change at once while the mouse rests on a star', () => {
+		const { target, slider, stars } = render({ value: 2 });
+		enter(stars[4], 'mouse');
+		expect(filled(target)).toBe(5);
+		slider.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }),
+		);
+		flushSync();
+		expect(filled(target)).toBe(3);
+		expect(slider.getAttribute('aria-valuenow')).toBe('3');
+	});
+
 	it('shows no preview for a touch', () => {
 		const onhover = vi.fn();
 		const { target, stars } = render({ value: 1, onhover });

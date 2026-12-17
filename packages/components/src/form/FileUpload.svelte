@@ -257,7 +257,15 @@
 
 		let new_files: File[];
 		if (multiple) {
-			new_files = [...files, ...valid_files];
+			// A file picked again (same name, size and date) is already in the list
+			const same = (a: File, b: File) =>
+				a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
+			const added: File[] = [];
+			for (const file of valid_files) {
+				if (![...files, ...added].some((other) => same(file, other))) added.push(file);
+			}
+			if (added.length === 0) return;
+			new_files = [...files, ...added];
 			// Count validation
 			if (max_files && new_files.length > max_files) {
 				const excess = new_files.slice(max_files);
