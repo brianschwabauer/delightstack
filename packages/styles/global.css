@@ -168,6 +168,25 @@
 }
 
 @layer delight.utilities {
+	/* The press of a large pressable (a row, a card, an option), the one
+	   ListItem has: down 2px, the width giving up --press-shrink, the height
+	   squashed to --press-scale-y. Set either on the element to tune it. The
+	   width is measured against the nearest inline-size container (100cqi), so
+	   the parent needs container-type: inline-size with the element filling
+	   it; without one the window is used and the element barely narrows. An
+	   element with a `transition` of its own adds `translate 200ms ease, scale
+	   200ms ease` to it. */
+	.press {
+		transition:
+			translate 200ms ease,
+			scale 200ms ease;
+		&:active:not(:disabled, [aria-disabled='true'], [aria-busy='true']) {
+			translate: 0 2px;
+			scale: clamp(0.9, 1 - tan(atan2(var(--press-shrink, 20px), 100cqi)), 1)
+				var(--press-scale-y, 0.85);
+		}
+	}
+
 	*.loading {
 		position: relative;
 		pointer-events: none;

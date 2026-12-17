@@ -57,6 +57,33 @@ Two things are deliberately left **unlayered** so they stay hard to override: th
 The design **tokens** (`tokens.css`) are plain custom properties on `html`, also unlayered —
 override any of them with normal specificity (see below).
 
+## Press effect
+
+Give a custom pressable (a card, a row, an option) the press delightstack's own list rows have:
+
+```svelte
+<button class="press card">…</button>
+```
+
+It drops 2px and squashes: the width gives up `--press-shrink` (20px), and the height scales to
+`--press-scale-y` (0.85). Set either on the element to tune it.
+
+The width is measured against the nearest inline-size container, so give the element's parent
+`container-type: inline-size`, with the element filling it:
+
+```css
+.cards {
+	display: grid;
+	container-type: inline-size;
+}
+```
+
+Without a container the window's width is used instead, and a narrow element barely narrows (a
+320px card on a 1280px window gives up 5px). Containment stops a parent from taking its width from
+its content, so use it on a list, a grid or a grid cell, not on a shrink-wrapped box. The class
+eases `translate` and `scale`; an element with a `transition` of its own adds
+`translate 200ms ease, scale 200ms ease` to it.
+
 ## Theming
 
 Every token is derived from a single brand seed. Override it (and, optionally, the neutral/secondary
