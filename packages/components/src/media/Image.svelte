@@ -263,6 +263,11 @@
 			onerror={handleError} />
 	{/if}
 
+	<!-- No fallback shows nothing, but the alt text still says what was here -->
+	{#if load_state === 'error' && fallback === false && alt}
+		<span role="img" aria-label={alt}></span>
+	{/if}
+
 	{#if show_fallback}
 		{#if fallback_is_url}
 			<img

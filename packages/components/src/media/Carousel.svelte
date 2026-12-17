@@ -402,8 +402,12 @@
 		untrack(() => {
 			clearTimeout(pdfPixelDensityDebounce);
 			pdfPixelDensityDebounce = setTimeout(() => {
-				const targetDensity = scale > 1.05 ? Math.min(4, Math.ceil(scale)) : 1;
-				if ((list[index]._pdf_pixel_density || 1) !== targetDensity) {
+				// At rest the PDF matches the screen itself; zoomed, the screen's density
+				// (up to 2) multiplies the zoom
+				const screen_density = Math.min(2, window.devicePixelRatio || 1);
+				const targetDensity =
+					scale > 1.05 ? Math.min(4, Math.ceil(scale * screen_density)) : undefined;
+				if (list[index]._pdf_pixel_density !== targetDensity) {
 					list[index]._pdf_pixel_density = targetDensity;
 				}
 			}, 220);
@@ -2253,7 +2257,7 @@
 										auto_paginate={false}
 										text_layer={false}
 										fit="page"
-										pixel_density={item._pdf_pixel_density || 1}
+										pixel_density={item._pdf_pixel_density}
 										onload={(detail: { total_pages: number }) =>
 											onPdfLoadEvent(i, detail.total_pages)}
 										onpagechange={(detail: { page: number; total_pages: number }) => {

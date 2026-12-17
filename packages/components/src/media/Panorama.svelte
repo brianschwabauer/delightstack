@@ -115,6 +115,8 @@
 	const FOV_MAX = 120;
 	const AUTO_RESUME_DELAY = 3000;
 	const INERTIA_DAMPING = 0.92;
+	/** How far a press on a hotspot moves before it is a drag of the view (px) */
+	const HOTSPOT_DRAG_SLOP = 4;
 	const VIEWCHANGE_THROTTLE = 50;
 
 	const propId = $props.id();
@@ -239,6 +241,8 @@
 
 	let animation_frame_id = 0;
 	let is_dragging = $state(false);
+	/** A drag that started on a hotspot: captured once it moves, so a tap stays its click */
+	let capture_on_move = false;
 	let drag_start_x = 0;
 	let drag_start_y = 0;
 	let drag_start_yaw = 0;
@@ -337,6 +341,7 @@
 
 	function handlePointerDown(e: PointerEvent) {
 		if (!interactive) return;
+		capture_on_move = e.currentTarget !== canvas_el;
 		is_dragging = true;
 		drag_start_x = e.clientX;
 		drag_start_y = e.clientY;
@@ -348,7 +353,7 @@
 		last_move_y = e.clientY;
 		last_move_time = performance.now();
 		pauseAutoRotate();
-		(e.currentTarget as HTMLElement)?.setPointerCapture(e.pointerId);
+		if (!capture_on_move) canvas_el?.setPointerCapture(e.pointerId);
 	}
 
 	function handlePointerMove(e: PointerEvent) {
@@ -357,6 +362,13 @@
 		const dt = Math.max(1, now - last_move_time);
 		const dx = e.clientX - drag_start_x;
 		const dy = e.clientY - drag_start_y;
+		if (capture_on_move) {
+			if (Math.hypot(dx, dy) < HOTSPOT_DRAG_SLOP) return;
+			// A drag now, not a press on the hotspot: the canvas takes the pointer, and
+			// the hotspot gets no click
+			capture_on_move = false;
+			canvas_el?.setPointerCapture(e.pointerId);
+		}
 
 		velocity_x = (e.clientX - last_move_x) / dt;
 		velocity_y = (e.clientY - last_move_y) / dt;
@@ -374,7 +386,9 @@
 	function handlePointerUp(e: PointerEvent) {
 		if (!is_dragging) return;
 		is_dragging = false;
-		(e.currentTarget as HTMLElement)?.releasePointerCapture(e.pointerId);
+		capture_on_move = false;
+		if (canvas_el?.hasPointerCapture(e.pointerId))
+			canvas_el.releasePointerCapture(e.pointerId);
 
 		// Start inertia unless reduced motion
 		if (!prefers_reduced_motion) {
@@ -1109,7 +1123,15 @@
 					type="button"
 					title={hotspot.label}
 					aria-label={hotspot.label ?? `Hotspot ${i + 1}`}
-					onclick={() => onhotspotclick?.({ hotspot })}>
+					onclick={() => onhotspotclick?.({ hotspot })}
+					onpointerdown={handlePointerDown}
+					onpointermove={handlePointerMove}
+					onpointerup={handlePointerUp}
+					onpointercancel={handlePointerUp}
+					onwheel={handleWheel}
+					ontouchstart={handleTouchStart}
+					ontouchmove={handleTouchMove}
+					ontouchend={handleTouchEnd}>
 					<span class="marker" {@attach ripple({ centered: true, opacity: 0.25 })}>
 						<svg
 							xmlns="http://www.w3.org/2000/svg"
@@ -1241,7 +1263,17 @@
 		display: block;
 		width: 100%;
 		height: 100%;
-		touch-action: none;
+	}
+
+	/* A vertical swipe scrolls the page past the panorama; sideways turns it, two fingers
+	   zoom. Fullscreen, there is no page to scroll, and every direction turns it. */
+	canvas,
+	.hotspot {
+		touch-action: pan-y;
+
+		.panorama.fullscreen & {
+			touch-action: none;
+		}
 	}
 
 	/* ── Skeleton ─────────────────────────────────────────────── */

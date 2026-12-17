@@ -75,4 +75,19 @@ describe('Image fallback', () => {
 		expect(fallback.getAttribute('role')).toBe('img');
 		expect(fallback.getAttribute('aria-label')).toBe('Harbor at dusk');
 	});
+
+	it('keeps its alt text for a screen reader with no fallback', () => {
+		const target = document.createElement('div');
+		document.body.append(target);
+		component = mount(Image, {
+			target,
+			props: { src: 'https://example.com/broken.jpg', alt: 'Photo' },
+		});
+		flushSync();
+		target.querySelector('img.main')!.dispatchEvent(new Event('error'));
+		flushSync();
+		const left = target.querySelector('[role="img"]');
+		expect(left?.getAttribute('aria-label')).toBe('Photo');
+		expect(left?.textContent).toBe('');
+	});
 });

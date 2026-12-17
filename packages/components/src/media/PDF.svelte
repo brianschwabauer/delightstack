@@ -67,10 +67,11 @@
 		 * Multiplier applied to the rendered canvas resolution without changing
 		 * the displayed CSS size. Lets an external orchestrator (Carousel pinch
 		 * zoom) push more pixels into the canvas so a magnified page stays
-		 * crisp. Defaults to 1; bumping to 2 quadruples the rasterized pixel
+		 * crisp. Defaults to the screen's pixel density, up to 2, so text is
+		 * sharp on a high-density screen; 2 quadruples the rasterized pixel
 		 * count of each rendered page.
 		 */
-		pixel_density = 1,
+		pixel_density = undefined as number | undefined,
 
 		/**
 		 * Show a loading skeleton while the document loads (including before
@@ -303,7 +304,9 @@
 				// A copy: pdf.js transfers `data` to its worker, which detaches the
 				// buffer, and the caller's bytes (the `src` prop, used again for
 				// downloads) would be left empty.
-				params.data = new Uint8Array(source instanceof ArrayBuffer ? source.slice(0) : source);
+				params.data = new Uint8Array(
+					source instanceof ArrayBuffer ? source.slice(0) : source,
+				);
 			}
 
 			const task = getDocument(params);
@@ -428,7 +431,12 @@
 		// `pixel_density` so the canvas holds extra pixels for crisp display
 		// when an external orchestrator scales the canvas up (e.g. pinch zoom).
 		const display_viewport = typedPage.getViewport({ scale: zoom, rotation });
-		const effective_density = Math.max(1, pixel_density || 1);
+		// The screen's pixel density, up to 2: past that the extra pixels cost more
+		// than they show
+		const effective_density = Math.max(
+			1,
+			pixel_density ?? Math.min(2, window.devicePixelRatio || 1),
+		);
 		const render_viewport =
 			effective_density === 1
 				? display_viewport
