@@ -1,5 +1,17 @@
 # @delightstack/images
 
+## 1.2.8
+
+### Patch Changes
+
+- 2d3fc7d: Depend on other delightstack packages by caret range instead of an exact version, so an app gets one copy of each (one `DelightError` class, so `instanceof` checks work across packages).
+- Updated dependencies [2d3fc7d]
+- Updated dependencies [a3b6364]
+- Updated dependencies [282b3ef]
+- Updated dependencies [22e5232]
+  - @delightstack/database@3.2.4
+  - @delightstack/utilities@1.5.0
+
 ## 1.2.7
 
 ### Patch Changes

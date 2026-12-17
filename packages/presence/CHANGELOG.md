@@ -1,5 +1,19 @@
 # @delightstack/presence
 
+## 2.1.2
+
+### Patch Changes
+
+- 2d3fc7d: Depend on other delightstack packages by caret range instead of an exact version, so an app gets one copy of each (one `DelightError` class, so `instanceof` checks work across packages).
+- Updated dependencies [2d3fc7d]
+- Updated dependencies [a3b6364]
+- Updated dependencies [91cf8f5]
+- Updated dependencies [22e5232]
+- Updated dependencies [7e7aebf]
+  - @delightstack/auth@1.7.4
+  - @delightstack/websocket@2.5.0
+  - @delightstack/utilities@1.5.0
+
 ## 2.1.1
 
 ### Patch Changes

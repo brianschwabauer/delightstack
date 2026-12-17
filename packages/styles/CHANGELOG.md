@@ -1,5 +1,11 @@
 # @delightstack/styles
 
+## 1.5.0
+
+### Minor Changes
+
+- 09a846e: `.press`: the press effect of delightstack's list rows (down 2px, width shrinking by `--press-shrink`, height squashed to `--press-scale-y`) for an app's own cards, rows and options. The element's parent needs `container-type: inline-size` for the width to shrink by `--press-shrink`.
+
 ## 1.4.1
 
 ### Patch Changes
