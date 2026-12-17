@@ -378,13 +378,16 @@
 		if (_page === page) return;
 		untrack(() => goToPage(index, page));
 	});
+	// initItems starts the active slide's animation once the slides render; this
+	// follows later changes to `animation` only, so the zoom doesn't start twice.
+	let animation_effect_ran = false;
 	$effect(() => {
-		if (animation === 'none') return;
-		untrack(() => startItemAnimation());
-	});
-	$effect(() => {
-		if (animation !== 'none') return;
-		untrack(() => stopItemAnimation());
+		const value = animation;
+		if (!animation_effect_ran) {
+			animation_effect_ran = true;
+			return;
+		}
+		untrack(() => (value === 'none' ? stopItemAnimation() : startItemAnimation()));
 	});
 
 	// Watch the active PDF page's scale and, after it settles, push a
@@ -479,6 +482,17 @@
 				],
 			});
 		}
+		// Fewer items than the shown slide's index (it was removed from the end):
+		// show the last one and report it. Keeping the old index left no slide
+		// active, so the carousel went blank while announcing "5 of 3".
+		if (newList.length && index >= newList.length) {
+			const last = newList.length - 1;
+			newList[last].shouldLoad = true;
+			index = last;
+			slide = last;
+			_page = 0;
+			page = 0;
+		}
 		// Auto-play the active slide's video as soon as the carousel opens. The
 		// open is driven by a user gesture (thumbnail click / open() / slide set),
 		// so the browser permits playback. Only the active slide, only if a video.
@@ -496,8 +510,13 @@
 
 		// Animate the main active item on from the animation target
 		await tick();
-		const el = getElementAtIndex(index, 0);
-		if (!el || inline || disable_entry_exit_animation) return (opening = false);
+		// The slide itself when nothing is rendered in it yet (a PDF still loading)
+		const el = getElementAtIndex(index, 0) || getElementAtIndex(index);
+		if (!el || inline || disable_entry_exit_animation) {
+			opening = false;
+			startItemAnimation();
+			return;
+		}
 		const slideEl = getElementAtIndex(index);
 		const previewEl = slideEl?.querySelector<HTMLElement>(':scope > .preview') || null;
 		el.style.opacity = `0`;
@@ -588,7 +607,7 @@
 
 		// Mark the correct page as active
 		list[index].pages.forEach((_, j) => {
-			const pageContainer = getElementAtIndex(i, j);
+			const pageContainer = getElementAtIndex(index, j);
 			if (!pageContainer) return;
 			if (page === j) pageContainer.classList.add('active');
 			else pageContainer.classList.remove('active');
@@ -993,12 +1012,12 @@
 			const pdfContainer = parent.querySelector('.pdf-container') as HTMLElement | null;
 			if (pdfContainer) return pdfContainer;
 		}
-		const children = parent.querySelectorAll('*:not(.preview)');
-		return (
-			(children[pageIndex ?? list[itemIndex].page] as HTMLElement) ||
-			(children[0] as HTMLElement) ||
-			parent
-		);
+		const children = parent.querySelectorAll<HTMLElement>('*:not(.preview)');
+		// A slide with nothing rendered in it (a PDF slide unmounted once the user
+		// moved on) has no page, and the slide itself is not one: its transform is
+		// the PDF's page offset (`translate3d(0px, -100%, 0px)`), which DOMMatrix
+		// can't parse, so every later slide change threw halfway through its reset.
+		return children[pageIndex ?? list[itemIndex].page] || children[0];
 	}
 
 	/**
@@ -1948,8 +1967,17 @@
 		if (e.defaultPrevented || keyBelongsToTarget(e)) return;
 		e.preventDefault();
 		e.stopPropagation();
-		if (list[index]?.type === 'video' && e.key === ' ') {
-			list[index].shouldPlay = !list[index].shouldPlay;
+		const active = list[index];
+		if (active?.type === 'video' && e.key === ' ') {
+			// Play or pause the player itself: `shouldPlay` feeds the <video>'s
+			// autoplay, which never starts a video that has already loaded.
+			const player = active._player;
+			if (player?.isConnected) {
+				if (player.paused) player.play().catch(() => {});
+				else player.pause();
+			} else {
+				active.shouldPlay = !active.shouldPlay;
+			}
 			return;
 		}
 		if (e.key === ' ' && e.shiftKey) return prevSlide(1, 'keyboard');
@@ -2268,7 +2296,6 @@
 										title={item.name}
 										src={embedSrc}
 										class:show={item.loaded}
-										allowfullscreen
 										allow="fullscreen; accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; magnetometer; xr-spatial-tracking;"
 										onload={() => item.loaded || (list[i].loaded = true)}>
 									</iframe>

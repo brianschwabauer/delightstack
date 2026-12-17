@@ -14,7 +14,7 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { DelightError } from '@delightstack/utilities';
+	import { DelightError, ripple } from '@delightstack/utilities';
 	import Button from '../actions/Button.svelte';
 
 	/* ── Minimal Three.js type surface ───────────────────────── */
@@ -251,6 +251,7 @@
 	let auto_rotate_paused = false;
 	let auto_rotate_resume_timer: ReturnType<typeof setTimeout> | undefined;
 	let last_viewchange_time = 0;
+	let viewchange_timer: ReturnType<typeof setTimeout> | undefined;
 	let intersection_observer: IntersectionObserver | undefined;
 	let is_visible = true;
 	let prefers_reduced_motion = false;
@@ -303,7 +304,18 @@
 	function emitViewChange() {
 		if (!onviewchange) return;
 		const now = performance.now();
-		if (now - last_viewchange_time < VIEWCHANGE_THROTTLE) return;
+		const wait = VIEWCHANGE_THROTTLE - (now - last_viewchange_time);
+		if (wait > 0) {
+			// Inside the throttle window: send the latest view when it ends, so the
+			// last view the app hears of is where the camera stopped.
+			viewchange_timer ??= setTimeout(() => {
+				viewchange_timer = undefined;
+				emitViewChange();
+			}, wait);
+			return;
+		}
+		clearTimeout(viewchange_timer);
+		viewchange_timer = undefined;
 		last_viewchange_time = now;
 		onviewchange({
 			pitch: Math.round(current_pitch * 100) / 100,
@@ -552,6 +564,12 @@
 	}
 
 	function resetView() {
+		// Stop a zoom still animating and a fling still coasting, or they carry on
+		// past the reset (Home right after + or - would end zoomed).
+		if (fov_tween_raf) cancelAnimationFrame(fov_tween_raf);
+		fov_tween_raf = 0;
+		velocity_x = 0;
+		velocity_y = 0;
 		current_pitch = initial_view.pitch;
 		current_yaw = initial_view.yaw;
 		current_fov = fov;
@@ -898,6 +916,10 @@
 			cancelAnimationFrame(animation_frame_id);
 			animation_frame_id = 0;
 			clearTimeout(auto_rotate_resume_timer);
+			clearTimeout(viewchange_timer);
+			viewchange_timer = undefined;
+			if (fov_tween_raf) cancelAnimationFrame(fov_tween_raf);
+			fov_tween_raf = 0;
 
 			if (gyro_enabled) {
 				window.removeEventListener('deviceorientation', handleDeviceOrientation);
@@ -1069,7 +1091,7 @@
 		{#if skeleton}
 			<div class="skeleton" class:is-loaded={!loading && loaded}></div>
 		{:else}
-			<div class="loading" class:is-loaded={!loading && loaded}>
+			<div class="loader" class:is-loaded={!loading && loaded}>
 				<div class="spinner"></div>
 			</div>
 		{/if}
@@ -1088,7 +1110,7 @@
 					title={hotspot.label}
 					aria-label={hotspot.label ?? `Hotspot ${i + 1}`}
 					onclick={() => onhotspotclick?.({ hotspot })}>
-					<span class="marker">
+					<span class="marker" {@attach ripple({ centered: true, opacity: 0.25 })}>
 						<svg
 							xmlns="http://www.w3.org/2000/svg"
 							viewBox="0 0 24 24"
@@ -1278,7 +1300,9 @@
 
 	/* ── Loading ──────────────────────────────────────────────── */
 
-	.loading {
+	/* Not `.loading`: that is the global utility in @delightstack/styles, which
+	   would add its own spinner ring and dim this one. */
+	.loader {
 		position: absolute;
 		inset: 0;
 		display: flex;
@@ -1396,6 +1420,9 @@
 			display: flex;
 			align-items: center;
 			justify-content: center;
+			/* Holds the ripple (z-index -1) above its own fill */
+			position: relative;
+			isolation: isolate;
 			transition: transform 0.15s ease;
 		}
 
@@ -1405,8 +1432,14 @@
 			animation: pulse 2s 1;
 		}
 
-		&:hover .marker {
-			transform: scale(1.15);
+		@media (hover: hover) {
+			&:hover .marker {
+				transform: scale(1.15);
+			}
+		}
+
+		&:active .marker {
+			transform: scale(0.95);
 		}
 
 		.label {

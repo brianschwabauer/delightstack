@@ -53,3 +53,26 @@ describe('Image after a failed load', () => {
 		);
 	});
 });
+
+// The built-in fallback was a bare div, so the alt text went with the failed
+// <img> and a screen reader heard nothing there.
+describe('Image fallback', () => {
+	it('keeps the alt text as the fallback icon’s label', () => {
+		const target = document.createElement('div');
+		document.body.append(target);
+		component = mount(Image, {
+			target,
+			props: {
+				src: 'https://example.com/broken.jpg',
+				alt: 'Harbor at dusk',
+				fallback: true,
+			},
+		});
+		flushSync();
+		target.querySelector('img.main')!.dispatchEvent(new Event('error'));
+		flushSync();
+		const fallback = target.querySelector('.fallback')!;
+		expect(fallback.getAttribute('role')).toBe('img');
+		expect(fallback.getAttribute('aria-label')).toBe('Harbor at dusk');
+	});
+});

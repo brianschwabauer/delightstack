@@ -121,6 +121,7 @@
 </script>
 
 <script lang="ts">
+	import { tick, untrack } from 'svelte';
 	import { ripple } from '@delightstack/utilities';
 	import { scale } from 'svelte/transition';
 	import { backOut } from 'svelte/easing';
@@ -309,6 +310,13 @@
 	// Settings popover refs (for focus management)
 	let settings_btn = $state<HTMLElement | undefined>(undefined);
 	let settings_pop = $state<HTMLElement | undefined>(undefined);
+	// The speed and quality menus' buttons, which take focus back from the menus
+	let speed_btn = $state<HTMLElement | undefined>(undefined);
+	let quality_btn = $state<HTMLElement | undefined>(undefined);
+
+	// A touch landed on the picture while the controls were hidden: that tap
+	// only brings them back. Taken at pointerdown, before the touch shows them.
+	let tap_reveals_controls = false;
 
 	// Thumbnail track parsed cues
 	interface ThumbCue {
@@ -718,6 +726,8 @@
 	function selectSpeed(speed: number) {
 		if (!player) return;
 		playback_rate = speed;
+		// The default rate too: load() (a quality switch) resets the speed to it
+		player.defaultPlaybackRate = speed;
 		player.playbackRate = speed;
 		speed_open = false;
 	}
@@ -761,11 +771,75 @@
 		}
 	}
 	function onSelectorKeydown(kind: 'speed' | 'quality', e: KeyboardEvent) {
+		if (closeMenuOnEscape(kind, e)) return;
 		if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
 		e.preventDefault();
+		const open = kind === 'speed' ? speed_open : quality_open;
+		if (open) {
+			// Into the open menu: its current choice, or the end the arrow points to
+			const items = menuItems(e.currentTarget as HTMLElement);
+			const current = items.find((item) => item.classList.contains('active'));
+			(current ?? (e.key === 'ArrowDown' ? items[0] : items.at(-1)))?.focus();
+			return;
+		}
 		const dir = e.key === 'ArrowUp' ? 1 : -1;
 		if (kind === 'speed') cycleSpeed(dir);
 		else cycleQuality(dir);
+	}
+
+	/** The items of the speed or quality menu that `from` sits in */
+	function menuItems(from: HTMLElement): HTMLElement[] {
+		const menu = from.closest('.menu')?.querySelector('[role="menu"]');
+		return Array.from(menu?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+	}
+
+	/** Escape closes an open speed or quality menu, back onto its button */
+	function closeMenuOnEscape(kind: 'speed' | 'quality', e: KeyboardEvent): boolean {
+		const open = kind === 'speed' ? speed_open : quality_open;
+		if (e.key !== 'Escape' || !open) return false;
+		e.preventDefault();
+		e.stopPropagation();
+		if (kind === 'speed') speed_open = false;
+		else quality_open = false;
+		(kind === 'speed' ? speed_btn : quality_btn)?.focus();
+		return true;
+	}
+
+	/** Arrow keys, Home and End move through the speed or quality menu */
+	function onMenuKeydown(kind: 'speed' | 'quality', e: KeyboardEvent) {
+		if (closeMenuOnEscape(kind, e)) return;
+		const items = menuItems(e.currentTarget as HTMLElement);
+		if (!items.length) return;
+		const i = items.indexOf(document.activeElement as HTMLElement);
+		let next: HTMLElement | undefined;
+		if (e.key === 'ArrowDown') next = items[(i + 1) % items.length];
+		else if (e.key === 'ArrowUp') next = items[(i - 1 + items.length) % items.length];
+		else if (e.key === 'Home') next = items[0];
+		else if (e.key === 'End') next = items.at(-1);
+		else return;
+		e.preventDefault();
+		e.stopPropagation();
+		next?.focus();
+	}
+
+	/**
+	 * A pick closes the menu, and the focus in it goes back to the menu's button:
+	 * the picked item leaves with the menu, which dropped focus on the page.
+	 */
+	function refocusMenuButton(kind: 'speed' | 'quality', e: MouseEvent) {
+		const menu = (e.currentTarget as HTMLElement).closest('[role="menu"]');
+		if (!menu?.contains(document.activeElement)) return;
+		(kind === 'speed' ? speed_btn : quality_btn)?.focus();
+	}
+
+	/** Focus that leaves a menu closes it. Its items are no tab stops (the arrows move
+	 * between them), so Tab from any of them leaves the menu. */
+	function closeMenuOnFocusOut(kind: 'speed' | 'quality' | 'settings', e: FocusEvent) {
+		const container = e.currentTarget as HTMLElement;
+		if (container.contains(e.relatedTarget as Node | null)) return;
+		if (kind === 'speed') speed_open = false;
+		else if (kind === 'quality') quality_open = false;
+		else settings_open = false;
 	}
 
 	// --- Seek bar (Range-driven) ---
@@ -910,6 +984,15 @@
 					: items[(idx - 1 + items.length) % items.length];
 			next?.focus();
 		}
+		// Home and End from an item (the volume slider keeps its own)
+		if (e.key === 'Home' || e.key === 'End') {
+			const items = Array.from(
+				settings_pop?.querySelectorAll<HTMLElement>('[data-pop-focusable]') ?? [],
+			);
+			if (!items.includes(e.target as HTMLElement)) return;
+			e.preventDefault();
+			(e.key === 'Home' ? items[0] : items.at(-1))?.focus();
+		}
 	}
 
 	// Move focus into the popover when it opens.
@@ -1043,6 +1126,22 @@
 			vid.removeEventListener('enterpictureinpicture', onEnterPip);
 			vid.removeEventListener('leavepictureinpicture', onLeavePip);
 		};
+	});
+
+	// --- Source errors ---
+	// A <source> that fails fires its error at the <source>, not the video, so
+	// the video's own handler never hears of it (the event doesn't bubble, hence
+	// the capture). When the last one fails, none of them could play.
+	$effect(() => {
+		if (!player) return;
+		const vid = player;
+		function onSourceError(e: Event) {
+			if (!(e.target instanceof HTMLSourceElement)) return;
+			const all = vid.querySelectorAll('source');
+			if (e.target === all[all.length - 1]) handleVideoError();
+		}
+		vid.addEventListener('error', onSourceError, true);
+		return () => vid.removeEventListener('error', onSourceError, true);
 	});
 
 	// --- Near-viewport gate ---
@@ -1196,6 +1295,42 @@
 		else applyCaptions(false);
 	});
 
+	// --- A new source ---
+	// Load it: changing a <source> child's src never reloads the element, so the
+	// player went on showing the first video, with its start, error and quality.
+	const source_key = $derived(sources.map((source) => source.src).join('\n'));
+	let loaded_source_key: string | undefined;
+	$effect(() => {
+		const key = source_key;
+		const vid = player;
+		if (!vid) return;
+		untrack(() => {
+			const previous = loaded_source_key;
+			loaded_source_key = key;
+			if (previous === undefined || previous === key) return;
+			has_error = false;
+			has_started = false;
+			current_time = 0;
+			duration = 0;
+			buffered_end = 0;
+			pending_seek = undefined;
+			metadata_requested = false;
+			// load() pauses without a pause event
+			if (playing) handleVideoPause();
+			// HLS attaches through its own effect
+			if (key && is_hls_source) return;
+			if (active_source_index === 0) {
+				vid.load();
+				return;
+			}
+			// The highest quality again: load once its <source> is in
+			active_source_index = 0;
+			tick().then(() => {
+				if (player === vid) vid.load();
+			});
+		});
+	});
+
 	// --- Close menus on outside click ---
 	$effect(() => {
 		if (!any_menu_open) return;
@@ -1283,7 +1418,18 @@
 		muted={is_muted}
 		playsinline
 		{crossorigin}
-		onclick={togglePlay}
+		onpointerdown={(e) => {
+			tap_reveals_controls =
+				controls && e.pointerType !== 'mouse' && playing && !show_controls;
+		}}
+		onclick={() => {
+			if (tap_reveals_controls) {
+				tap_reveals_controls = false;
+				resetInactivityTimer();
+				return;
+			}
+			togglePlay();
+		}}
 		onplay={handleVideoPlay}
 		onpause={handleVideoPause}
 		onended={handleVideoEnded}
@@ -1314,14 +1460,22 @@
 		{/each}
 	</video>
 
-	<!-- Big play button overlay (skip when autoplay+muted will start on its own) -->
-	{#if !has_started && !playing && !show_skeleton && !(autoplay && is_muted)}
+	<!-- Big play button overlay (skip when autoplay+muted will start on its own, and
+	     under the error, whose icon it covered and whose clicks it took) -->
+	{#if !has_started && !playing && !show_skeleton && !has_error && !(autoplay && is_muted)}
 		<div class="play-layer" class:with-title={!!title && controls}>
 			<button
 				class="big-play"
 				type="button"
 				aria-label="Play video"
-				onclick={togglePlay}
+				onclick={(e) => {
+					// It goes away once playing: its focus goes to the player, whose keys
+					// (Space, the arrows) control the video, not to the page.
+					if (document.activeElement === e.currentTarget) {
+						element?.focus({ preventScroll: true });
+					}
+					togglePlay();
+				}}
 				{@attach ripple({})}>
 				<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
 					<path
@@ -1459,13 +1613,16 @@
 
 				<!-- Quality selector -->
 				{#if has_quality}
-					<div class="ctl menu rank-{ranks.quality}">
+					<div
+						class="ctl menu rank-{ranks.quality}"
+						onfocusout={(e) => closeMenuOnFocusOut('quality', e)}>
 						<button
 							class="btn btn-text"
 							type="button"
 							aria-label="Video quality"
 							aria-haspopup="true"
 							aria-expanded={quality_open}
+							bind:this={quality_btn}
 							onclick={() => {
 								quality_open = !quality_open;
 								speed_open = false;
@@ -1479,6 +1636,8 @@
 							<div
 								class="dropdown"
 								role="menu"
+								tabindex="-1"
+								onkeydown={(e) => onMenuKeydown('quality', e)}
 								transition:scale={{ duration: 150, start: 0.92, easing: backOut }}>
 								{#if has_quality_options}
 									{#each quality_sources as source, i}
@@ -1487,7 +1646,11 @@
 											class:active={active_source_index === i}
 											type="button"
 											role="menuitem"
-											onclick={() => selectQuality(i)}
+											tabindex="-1"
+											onclick={(e) => {
+												refocusMenuButton('quality', e);
+												selectQuality(i);
+											}}
 											{@attach ripple({ color: '#fff', opacity: 0.18 })}>
 											{source.size}p
 										</button>
@@ -1498,7 +1661,11 @@
 										class:active={hls_current_level === -1}
 										type="button"
 										role="menuitem"
-										onclick={() => selectHlsLevel(-1)}
+										tabindex="-1"
+										onclick={(e) => {
+											refocusMenuButton('quality', e);
+											selectHlsLevel(-1);
+										}}
 										{@attach ripple({ color: '#fff', opacity: 0.18 })}>
 										Auto
 									</button>
@@ -1508,7 +1675,11 @@
 											class:active={hls_current_level === level.index}
 											type="button"
 											role="menuitem"
-											onclick={() => selectHlsLevel(level.index)}
+											tabindex="-1"
+											onclick={(e) => {
+												refocusMenuButton('quality', e);
+												selectHlsLevel(level.index);
+											}}
 											{@attach ripple({ color: '#fff', opacity: 0.18 })}>
 											{level.height}p
 										</button>
@@ -1520,13 +1691,16 @@
 				{/if}
 
 				<!-- Playback speed -->
-				<div class="ctl menu rank-{ranks.speed}">
+				<div
+					class="ctl menu rank-{ranks.speed}"
+					onfocusout={(e) => closeMenuOnFocusOut('speed', e)}>
 					<button
 						class="btn btn-text"
 						type="button"
 						aria-label="Playback speed"
 						aria-haspopup="true"
 						aria-expanded={speed_open}
+						bind:this={speed_btn}
 						onclick={() => {
 							speed_open = !speed_open;
 							quality_open = false;
@@ -1540,6 +1714,8 @@
 						<div
 							class="dropdown"
 							role="menu"
+							tabindex="-1"
+							onkeydown={(e) => onMenuKeydown('speed', e)}
 							transition:scale={{ duration: 150, start: 0.92, easing: backOut }}>
 							{#each SPEEDS as speed}
 								<button
@@ -1547,7 +1723,11 @@
 									class:active={playback_rate === speed}
 									type="button"
 									role="menuitem"
-									onclick={() => selectSpeed(speed)}
+									tabindex="-1"
+									onclick={(e) => {
+										refocusMenuButton('speed', e);
+										selectSpeed(speed);
+									}}
 									{@attach ripple({ color: '#fff', opacity: 0.18 })}>
 									{speed}x
 								</button>
@@ -1585,7 +1765,9 @@
 				{/if}
 
 				<!-- Settings (gear) — appears only when ≥2 controls have collapsed -->
-				<div class="menu settings-menu">
+				<div
+					class="menu settings-menu"
+					onfocusout={(e) => closeMenuOnFocusOut('settings', e)}>
 					<button
 						class="btn settings-btn"
 						class:open={settings_open}
@@ -1902,6 +2084,21 @@
 		outline-offset: -2px;
 	}
 
+	/* An open menu can be taller than a short player (the settings menu at
+	   phone width): let it out, and round the full-bleed layers themselves
+	   while the root stops clipping them. */
+	.video:has(.dropdown) {
+		overflow: visible;
+		& > video,
+		& > .error,
+		& > .controls {
+			border-radius: inherit;
+			@supports (corner-shape: squircle) {
+				corner-shape: inherit;
+			}
+		}
+	}
+
 	.video.is-fullscreen {
 		border-radius: 0;
 		width: 100%;
@@ -2039,9 +2236,11 @@
 		-webkit-tap-highlight-color: transparent;
 	}
 
-	.big-play:hover {
-		transform: translate(-50%, -50%) scale(1.06);
-		background: rgba(0, 0, 0, 0.55);
+	@media (hover: hover) {
+		.big-play:hover {
+			transform: translate(-50%, -50%) scale(1.06);
+			background: rgba(0, 0, 0, 0.55);
+		}
 	}
 
 	.big-play:active {
@@ -2108,7 +2307,11 @@
 
 	.controls.visible {
 		opacity: 1;
-		pointer-events: auto;
+		/* The scrim reaches up over the picture (over the big play button on a
+		   short player), so it lets taps through: only the bar takes them. */
+		& .control-bar {
+			pointer-events: auto;
+		}
 	}
 
 	.controls.hidden {
@@ -2196,11 +2399,13 @@
 			transform 140ms var(--ease-out, ease);
 	}
 
-	.btn:hover {
-		background: rgba(255, 255, 255, 0.14);
-		color: #fff;
-		/* Snap the tint in on hover; the base rule eases it back out on leave. */
-		transition: transform 140ms var(--ease-out, ease);
+	@media (hover: hover) {
+		.btn:hover {
+			background: rgba(255, 255, 255, 0.14);
+			color: #fff;
+			/* Snap the tint in on hover; the base rule eases it back out on leave. */
+			transition: transform 140ms var(--ease-out, ease);
+		}
 	}
 
 	.btn:focus-visible {
@@ -2279,9 +2484,11 @@
 		left: 0;
 		background: rgba(255, 255, 255, 0.45);
 	}
-	.seek:hover .seek-base,
-	.seek:hover .seek-buffered {
-		height: 6px;
+	@media (hover: hover) {
+		.seek:hover .seek-base,
+		.seek:hover .seek-buffered {
+			height: 6px;
+		}
 	}
 
 	/* Range slider override: monochrome white + a slightly shorter handle. Uses
@@ -2423,11 +2630,17 @@
 		height: 10px;
 	}
 
-	.volume-group:hover .volume-pop,
 	.volume-group:focus-within .volume-pop {
 		opacity: 1;
 		pointer-events: auto;
 		transform: translateX(-50%) translateY(0) scale(1);
+	}
+	@media (hover: hover) {
+		.volume-group:hover .volume-pop {
+			opacity: 1;
+			pointer-events: auto;
+			transform: translateX(-50%) translateY(0) scale(1);
+		}
 	}
 
 	/* ---------- Menus / dropdowns ---------- */
@@ -2483,12 +2696,19 @@
 			transform 120ms var(--ease-out, ease);
 	}
 
-	.dropdown-item:hover,
 	.dropdown-item:focus-visible {
 		background: rgba(255, 255, 255, 0.12);
 		outline: none;
 		/* Snap the tint in on hover; the base rule eases it back out on leave. */
 		transition: transform 120ms var(--ease-out, ease);
+	}
+	@media (hover: hover) {
+		.dropdown-item:hover {
+			background: rgba(255, 255, 255, 0.12);
+			outline: none;
+			/* Snap the tint in on hover; the base rule eases it back out on leave. */
+			transition: transform 120ms var(--ease-out, ease);
+		}
 	}
 
 	.dropdown-item:active {
@@ -2508,7 +2728,9 @@
 	}
 
 	.settings-pop {
-		min-width: 240px;
+		/* Never wider than the player (less the bar's 8px inset each side): it
+		   hangs from the right edge, so a wider one pokes out of the left. */
+		min-width: min(240px, 100cqw - 16px);
 		max-width: min(320px, 80cqw);
 		display: flex;
 		flex-direction: column;
@@ -2563,10 +2785,15 @@
 		-webkit-tap-highlight-color: transparent;
 		transition: transform 120ms var(--ease-out, ease);
 	}
-	.pop-icon:hover,
 	.pop-icon:focus-visible {
 		background: rgba(255, 255, 255, 0.12);
 		outline: none;
+	}
+	@media (hover: hover) {
+		.pop-icon:hover {
+			background: rgba(255, 255, 255, 0.12);
+			outline: none;
+		}
 	}
 	.pop-icon:active {
 		transform: scale(0.88);
@@ -2613,12 +2840,19 @@
 			border-color 120ms ease,
 			transform 120ms var(--ease-out, ease);
 	}
-	.pop-opt:hover,
 	.pop-opt:focus-visible {
 		background: rgba(255, 255, 255, 0.12);
 		outline: none;
 		/* Snap the tint in on hover; the base rule eases it back out on leave. */
 		transition: transform 120ms var(--ease-out, ease);
+	}
+	@media (hover: hover) {
+		.pop-opt:hover {
+			background: rgba(255, 255, 255, 0.12);
+			outline: none;
+			/* Snap the tint in on hover; the base rule eases it back out on leave. */
+			transition: transform 120ms var(--ease-out, ease);
+		}
 	}
 	.pop-opt:active {
 		transform: scale(0.9);
@@ -2640,12 +2874,19 @@
 			background 120ms var(--ease-out, ease),
 			transform 120ms var(--ease-out, ease);
 	}
-	.pop-toggle:hover,
 	.pop-toggle:focus-visible {
 		background: rgba(255, 255, 255, 0.12);
 		outline: none;
 		/* Snap the tint in on hover; the base rule eases it back out on leave. */
 		transition: transform 120ms var(--ease-out, ease);
+	}
+	@media (hover: hover) {
+		.pop-toggle:hover {
+			background: rgba(255, 255, 255, 0.12);
+			outline: none;
+			/* Snap the tint in on hover; the base rule eases it back out on leave. */
+			transition: transform 120ms var(--ease-out, ease);
+		}
 	}
 	.pop-toggle:active {
 		transform: scale(0.97);

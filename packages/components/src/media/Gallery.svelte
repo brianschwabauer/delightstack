@@ -285,15 +285,18 @@
 
 	const list = $derived(
 		items
-			.map((v) => normalizeCarouselItem(v as string | Partial<CarouselItem>))
-			.filter((v): v is CarouselItem => !!v)
-			.map((item, i) => {
-				const original = items[i] as Partial<CarouselItem> & { favorite?: boolean };
-				return {
-					...item,
-					favorite: typeof original === 'object' ? !!original?.favorite : false,
-				};
-			}),
+			// Read `favorite` before the filter: after it, the indexes no longer
+			// line up with `items` once an item has been dropped.
+			.map((original) => {
+				const item = normalizeCarouselItem(original as string | Partial<CarouselItem>);
+				return (
+					item && {
+						...item,
+						favorite: typeof original === 'object' && !!original?.favorite,
+					}
+				);
+			})
+			.filter((v): v is CarouselItem & { favorite: boolean } => !!v),
 	);
 
 	/**
@@ -325,12 +328,16 @@
 	$effect.pre(() => {
 		const wasSliderLike = previousDisplay === 'slider' || previousDisplay === 'slideshow';
 		const isSliderLike = display === 'slider' || display === 'slideshow';
-		if (wasSliderLike) {
-			if (!isSliderLike) slide = -1;
-		} else {
-			if (isSliderLike) slide = 0;
+		// Only a change of display resets the slide: on the first run `slide`
+		// holds the starting slide, already defaulted for the display.
+		if (previousDisplay) {
+			if (wasSliderLike) {
+				if (!isSliderLike) slide = -1;
+			} else {
+				if (isSliderLike) slide = 0;
+			}
+			untrack(() => pause());
 		}
-		if (previousDisplay) untrack(() => pause());
 		previousDisplay = display;
 	});
 
@@ -439,13 +446,8 @@
 
 	/** Handles when a grid item is clicked (opens the modal) */
 	function onItemClick(i: number, evt: MouseEvent | KeyboardEvent) {
-		if (onclick) {
-			const result = onclick(evt, i);
-			if (result === false) {
-				evt.preventDefault();
-				return;
-			}
-		}
+		// A click on one of the tile's action buttons belongs to that button, not
+		// to the item: it neither opens the item nor reaches `onclick`.
 		let target = evt.target as HTMLElement;
 		let isActionButton = false;
 		while (target && !isActionButton && !target.classList.contains('gallery-item')) {
@@ -454,6 +456,13 @@
 			target = target.parentElement as HTMLElement;
 		}
 		if (isActionButton) return;
+		if (onclick) {
+			const result = onclick(evt, i);
+			if (result === false) {
+				evt.preventDefault();
+				return;
+			}
+		}
 		dismissing = 0;
 		animationTarget = (evt.target as HTMLElement) || undefined;
 		slide = i;
@@ -1054,7 +1063,9 @@
 					class="play"
 					tooltip={autoplayTransitionTimer ? 'Pause Slideshow' : 'Start Slideshow'}
 					onclick={() => (autoplayTransitionTimer ? pause() : play())}>
-					<span class="visuallyhidden">Start Slideshow</span>
+					<span class="visuallyhidden">
+						{autoplayTransitionTimer ? 'Pause Slideshow' : 'Start Slideshow'}
+					</span>
 					{#if autoplayTransitionTimer}
 						{@render iconPause()}
 					{:else}
@@ -1117,6 +1128,8 @@
 			class:fullscreen={fullscreenActive}
 			style={!isModal && (display === 'slider' || display === 'slideshow') ? style : null}
 			style:--aspect-ratio={isModal || !aspect_ratio ? null : aspect_ratio}
+			role={isModal ? 'dialog' : 'region'}
+			aria-modal={isModal ? 'true' : undefined}
 			aria-label="Media Gallery Carousel"
 			out:carouselCloseTransition
 			{@attach intersectionObserver({
@@ -1285,7 +1298,10 @@
 		.image {
 			position: absolute;
 			inset: 0;
-			transition: transform 150ms ease;
+			/* Eases the hover back out; the :hover rule snaps the tint in */
+			transition:
+				transform 150ms ease,
+				opacity 150ms ease;
 			transform: scale(1);
 			will-change: transform;
 			overflow: hidden;
@@ -1342,11 +1358,18 @@
 		&:active {
 			scale: 0.98;
 		}
-		&:hover {
-			box-shadow: var(--shadow-md);
-			.image {
-				opacity: 0.97;
-				transform: scale(1.018);
+		/* The shadow and tint snap in and ease out (the base rules above); the zoom
+		   eases both ways. Only where there is hover: a touch screen keeps :hover on
+		   what was tapped last. */
+		@media (hover: hover) {
+			&:hover {
+				box-shadow: var(--shadow-md);
+				transition: scale 150ms ease;
+				.image {
+					opacity: 0.97;
+					transform: scale(1.018);
+					transition: transform 150ms ease;
+				}
 			}
 		}
 		&:focus {

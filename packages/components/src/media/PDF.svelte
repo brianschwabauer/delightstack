@@ -10,8 +10,8 @@
 </script>
 
 <script lang="ts">
-	import { untrack } from 'svelte';
-	import { DelightError } from '@delightstack/utilities';
+	import { flushSync, untrack } from 'svelte';
+	import { DelightError, ripple } from '@delightstack/utilities';
 	import { scrollbar } from '../actions/scrollbar.js';
 
 	const propId = $props.id();
@@ -197,6 +197,10 @@
 	// causes `canvas.width = ...` to clear pixels in the middle of an
 	// already-running pdfjs render, making the page momentarily transparent.
 	const rendering_pages = new Map<number, Promise<void>>();
+	// Bumped when the rendered pages are dropped (a zoom, a rotation): a render
+	// begun before then is for the old size and is thrown away. Swapped in, it
+	// counted the page as drawn, so a page stayed at the old size.
+	let render_generation = 0;
 
 	// Track the current fit mode for cycling — seeded once from the prop on
 	// purpose; the fit-cycle control owns it afterwards.
@@ -204,6 +208,13 @@
 
 	// Prevent scroll observer feedback loop
 	let programmatic_scroll = false;
+	// The page the reader's own scrolling reached: the page effect leaves the
+	// scroll position alone for it, or it would yank the view to that page's top.
+	let scrolled_page: number | null = null;
+	// Where the reader is: the page at the top of the viewer, and how far down it
+	// the top edge is (a share of its height, or the gap in pixels above it). A
+	// zoom keeps it in place; the scroll position in pixels would show another page.
+	let reading_place: { page: number; share?: number; gap?: number } | undefined;
 
 	/* ------------------------------------------------------------------ */
 	/*  Derived                                                            */
@@ -380,12 +391,14 @@
 		try {
 			await task;
 		} finally {
-			rendering_pages.delete(page_num);
+			// Not a newer render's, begun after the pages were dropped
+			if (rendering_pages.get(page_num) === task) rendering_pages.delete(page_num);
 		}
 	}
 
 	async function renderPageImpl(page_num: number) {
 		if (!pdf_doc) return;
+		const generation = render_generation;
 		const typedDoc = pdf_doc as { getPage: (n: number) => Promise<unknown> };
 		let pg: unknown;
 		try {
@@ -441,6 +454,7 @@
 			// render cancelled or failed, ignore
 			return;
 		}
+		if (generation !== render_generation) return;
 
 		// Swap: remove the old canvas (if any), insert the freshly painted one.
 		const old_canvas = container_el.querySelector('canvas');
@@ -490,6 +504,9 @@
 			}
 		}
 
+		// The pages were dropped while the text was read
+		if (generation !== render_generation) return;
+
 		// Update container size — skipped in single_page mode where the slot
 		// is sized to fill the slide and the canvas is centered inside it.
 		if (!single_page) {
@@ -502,11 +519,11 @@
 
 	function clearRenderedPages() {
 		rendered_pages = new Set();
-		// Drop the in-flight render registrations too — any pending render
-		// will still complete and swap its (possibly stale) canvas into the
-		// DOM, but the next render call for that page will not be short-
-		// circuited by a stale promise.
+		// Drop the in-flight render registrations too, so the next render call
+		// for that page is not short-circuited by a stale promise. A pending
+		// render still completes, but its generation is stale: it is dropped.
 		rendering_pages.clear();
+		render_generation++;
 		// Note: deliberately DO NOT remove the existing <canvas> nodes here.
 		// renderPage paints into an offscreen canvas and only swaps it into
 		// the DOM once the new render is complete, so leaving the old one
@@ -518,6 +535,18 @@
 	/* ------------------------------------------------------------------ */
 	/*  Virtualized rendering with IntersectionObserver                    */
 	/* ------------------------------------------------------------------ */
+
+	/** The page under the top third of the viewer: the one being read */
+	function readingPage(): number {
+		if (!pages_container) return 0;
+		const rect = pages_container.getBoundingClientRect();
+		const line = rect.top + rect.height / 3;
+		for (let i = 0; i < page_elements.length; i++) {
+			const el = page_elements[i];
+			if (el && el.getBoundingClientRect().bottom > line) return i + 1;
+		}
+		return page_elements.length;
+	}
 
 	function setupObserver() {
 		if (!pages_container || typeof IntersectionObserver === 'undefined') return;
@@ -538,18 +567,19 @@
 						// Also render neighbors
 						if (page_num > 1) renderPage(page_num - 1);
 						if (page_num < total_pages) renderPage(page_num + 1);
+					}
+				}
 
-						// Update current page from scroll
-						if (!programmatic_scroll) {
-							if (entry.intersectionRatio > 0.3 || entry.isIntersecting) {
-								const new_page = page_num;
-								if (new_page !== page) {
-									page = new_page;
-									page_input_value = String(new_page);
-									onpagechange?.({ page: new_page, total_pages });
-								}
-							}
-						}
+				// Update current page from scroll. The entry that fired is no
+				// guide: with the root margin, the page above or below counts as
+				// intersecting too.
+				if (!programmatic_scroll) {
+					const new_page = readingPage();
+					if (new_page && new_page !== page) {
+						scrolled_page = new_page;
+						page = new_page;
+						page_input_value = String(new_page);
+						onpagechange?.({ page: new_page, total_pages });
 					}
 				}
 			},
@@ -564,7 +594,51 @@
 			if (el) observer.observe(el);
 		}
 
-		return () => observer.disconnect();
+		const container = pages_container;
+		let frame = 0;
+		const onScroll = () => {
+			if (frame) return;
+			frame = requestAnimationFrame(() => {
+				frame = 0;
+				saveReadingPlace();
+			});
+		};
+		container.addEventListener('scroll', onScroll, { passive: true });
+		saveReadingPlace();
+
+		return () => {
+			observer.disconnect();
+			container.removeEventListener('scroll', onScroll);
+			cancelAnimationFrame(frame);
+		};
+	}
+
+	function saveReadingPlace() {
+		if (!pages_container || single_page) return;
+		const top = pages_container.getBoundingClientRect().top;
+		for (let i = 0; i < page_elements.length; i++) {
+			const box = page_elements[i]?.getBoundingClientRect();
+			if (!box || box.bottom <= top) continue;
+			reading_place =
+				box.top > top
+					? { page: i + 1, gap: box.top - top }
+					: { page: i + 1, share: (top - box.top) / box.height };
+			return;
+		}
+	}
+
+	/** Back to the reading place, after a zoom resized the pages */
+	function restoreReadingPlace() {
+		const place = reading_place;
+		if (!place || !pages_container || single_page) return;
+		const box = page_elements[place.page - 1]?.getBoundingClientRect();
+		if (!box) return;
+		const at =
+			place.gap !== undefined
+				? box.top - place.gap
+				: box.top + (place.share ?? 0) * box.height;
+		const delta = at - pages_container.getBoundingClientRect().top;
+		if (Math.abs(delta) >= 1) pages_container.scrollTop += delta;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -579,7 +653,7 @@
 		scrollToPage(clamped);
 	}
 
-	function scrollToPage(page_num: number) {
+	function scrollToPage(page_num: number, behavior: ScrollBehavior = 'smooth') {
 		const el = page_elements[page_num - 1];
 		if (!el || !pages_container) return;
 		programmatic_scroll = true;
@@ -591,7 +665,7 @@
 		const elRect = el.getBoundingClientRect();
 		const containerRect = pages_container.getBoundingClientRect();
 		const target = pages_container.scrollTop + (elRect.top - containerRect.top);
-		pages_container.scrollTo({ top: target, behavior: 'smooth' });
+		pages_container.scrollTo({ top: target, behavior });
 		setTimeout(() => {
 			programmatic_scroll = false;
 		}, 500);
@@ -776,6 +850,8 @@
 	}
 
 	function handleSearchKeydown(e: KeyboardEvent) {
+		// Enter confirming an IME composition, or Escape cancelling one, is the IME's own
+		if (e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter') {
 			if (e.shiftKey) {
 				searchPrev();
@@ -941,6 +1017,12 @@
 			const timer = setTimeout(() => {
 				disconnect = setupObserver();
 				applyFit();
+				// Open on the page it was given, at the fitted size: it opened on
+				// page 1 whatever `page` said.
+				if (page > 1 && !single_page) {
+					flushSync();
+					scrollToPage(page, 'instant');
+				}
 			}, 50);
 			return () => {
 				clearTimeout(timer);
@@ -959,6 +1041,7 @@
 		void pixel_density;
 		untrack(() => {
 			if (total_pages > 0) {
+				restoreReadingPlace();
 				clearRenderedPages();
 				requestAnimationFrame(() => renderVisiblePages());
 			}
@@ -977,6 +1060,9 @@
 	$effect(() => {
 		void page;
 		untrack(() => {
+			const from_scroll = page === scrolled_page;
+			scrolled_page = null;
+			if (from_scroll) return;
 			if (total_pages > 0 && page >= 1 && page <= total_pages) {
 				if (single_page) {
 					// In single_page mode the active + adjacent pages are all
@@ -1067,6 +1153,7 @@
 						class="btn"
 						onclick={() => goToPage(page - 1)}
 						disabled={page <= 1}
+						{@attach ripple({ enabled: page > 1 })}
 						aria-label="Previous page">
 						<svg
 							width="16"
@@ -1085,6 +1172,8 @@
 
 					<input
 						type="text"
+						inputmode="numeric"
+						enterkeyhint="go"
 						value={page_input_value}
 						oninput={(e) => {
 							page_input_value = (e.target as HTMLInputElement).value;
@@ -1099,6 +1188,7 @@
 						class="btn"
 						onclick={() => goToPage(page + 1)}
 						disabled={page >= total_pages}
+						{@attach ripple({ enabled: page < total_pages })}
 						aria-label="Next page">
 						<svg
 							width="16"
@@ -1125,6 +1215,7 @@
 						class="btn"
 						onclick={zoomOut}
 						disabled={zoom <= 0.25}
+						{@attach ripple({ enabled: zoom > 0.25 })}
 						aria-label="Zoom out">
 						<svg
 							width="16"
@@ -1147,6 +1238,7 @@
 						class="btn"
 						onclick={zoomIn}
 						disabled={zoom >= 4}
+						{@attach ripple({ enabled: zoom < 4 })}
 						aria-label="Zoom in">
 						<svg
 							width="16"
@@ -1171,6 +1263,7 @@
 						type="button"
 						class="btn"
 						onclick={cycleFit}
+						{@attach ripple()}
 						aria-label="Toggle fit mode ({current_fit})"
 						title="Fit: {current_fit}">
 						{#if current_fit === 'width'}
@@ -1216,6 +1309,7 @@
 						class="btn"
 						class:active={search_open}
 						onclick={() => (search_open ? closeSearch() : openSearch())}
+						{@attach ripple()}
 						aria-label="Search">
 						<svg
 							width="16"
@@ -1239,6 +1333,7 @@
 						type="button"
 						class="btn"
 						onclick={handleDownload}
+						{@attach ripple()}
 						aria-label="Download">
 						<svg
 							width="16"
@@ -1271,6 +1366,7 @@
 							class:active={annotation_mode === 'highlight'}
 							onclick={() =>
 								(annotation_mode = annotation_mode === 'highlight' ? null : 'highlight')}
+							{@attach ripple()}
 							aria-label="Highlight mode"
 							title="Highlight text">
 							<svg
@@ -1300,6 +1396,7 @@
 							class:active={annotation_mode === 'note'}
 							onclick={() =>
 								(annotation_mode = annotation_mode === 'note' ? null : 'note')}
+							{@attach ripple()}
 							aria-label="Note mode"
 							title="Add note">
 							<svg
@@ -1333,6 +1430,7 @@
 			<div class="search-bar">
 				<input
 					type="text"
+					enterkeyhint="search"
 					placeholder="Search in document..."
 					value={search_query}
 					bind:this={search_input_el}
@@ -1347,6 +1445,7 @@
 					class="btn"
 					onclick={searchPrev}
 					disabled={search_matches.length === 0}
+					{@attach ripple({ enabled: search_matches.length > 0 })}
 					aria-label="Previous match">
 					<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
 						<path
@@ -1362,6 +1461,7 @@
 					class="btn"
 					onclick={searchNext}
 					disabled={search_matches.length === 0}
+					{@attach ripple({ enabled: search_matches.length > 0 })}
 					aria-label="Next match">
 					<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
 						<path
@@ -1372,7 +1472,12 @@
 							stroke-linejoin="round" />
 					</svg>
 				</button>
-				<button type="button" class="btn" onclick={closeSearch} aria-label="Close search">
+				<button
+					type="button"
+					class="btn"
+					onclick={closeSearch}
+					aria-label="Close search"
+					{@attach ripple()}>
 					<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
 						<path
 							d="M4 4L12 12M12 4L4 12"
@@ -1522,23 +1627,40 @@
 		}
 		cursor: pointer;
 		color: var(--color-text, light-dark(#1e293b, #e2e8f0));
-		transition: background 150ms ease;
+		/* Holds the ripple (z-index -1) above the hover tint */
+		position: relative;
+		isolation: isolate;
+		transition:
+			background 150ms ease,
+			scale 150ms ease;
 
-		&:hover {
-			background: light-dark(
-				var(--color-surface, rgb(0 0 0 / 0.06)),
-				var(--color-surface, rgb(255 255 255 / 0.08))
-			);
-			/* Snap the tint in on hover; the base rule eases it back out on leave. */
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				background: light-dark(
+					var(--color-surface, rgb(0 0 0 / 0.06)),
+					var(--color-surface, rgb(255 255 255 / 0.08))
+				);
+				/* Snap the tint in on hover; the base rule eases it back out on leave. */
+				transition: scale 150ms ease;
+			}
+		}
+
+		&:active {
+			scale: 0.9;
 		}
 
 		&:disabled {
 			opacity: 0.4;
 			cursor: default;
 
-			&:hover {
-				background: none;
+			@media (hover: hover) {
+				&:hover {
+					background: none;
+				}
+			}
+
+			&:active {
+				scale: none;
 			}
 		}
 

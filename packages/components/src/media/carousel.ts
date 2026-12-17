@@ -65,7 +65,10 @@ export type CarouselItemType = 'image' | 'video' | 'pdf' | 'embed' | 'custom';
  * Strings are also accepted as a shorthand for an image URL.
  */
 export interface CarouselItem {
-	/** A stable identifier for the item. If omitted, the src is used. */
+	/**
+	 * A stable identifier for the item. If omitted, the src is used, so a custom
+	 * item without a src needs one.
+	 */
 	id?: string;
 
 	/** The kind of media. @default 'image' */
@@ -523,10 +526,12 @@ export function normalizeCarouselItem(
 	if (typeof input === 'string') {
 		return { src: input, type: 'image' };
 	}
-	if (!input.src) return undefined;
+	// A custom slide renders the app's own content, so it needs no src.
+	if (!input.src && input.type !== 'custom') return undefined;
 	return {
 		type: input.type || 'image',
 		...input,
+		src: input.src ?? '',
 	} as CarouselItem;
 }
 

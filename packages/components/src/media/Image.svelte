@@ -272,7 +272,8 @@
 				style:object-fit={fit}
 				style:object-position={position} />
 		{:else}
-			<div class="fallback">
+			<!-- Still the image the alt text describes: the alt went with the failed <img> -->
+			<div class="fallback" role={alt ? 'img' : undefined} aria-label={alt || undefined}>
 				<svg
 					xmlns="http://www.w3.org/2000/svg"
 					viewBox="0 0 24 24"

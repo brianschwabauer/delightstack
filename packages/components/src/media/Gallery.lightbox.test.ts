@@ -135,3 +135,32 @@ describe.skip('Gallery lightbox focus trap', () => {
 		expect(modal.contains(document.activeElement)).toBe(true);
 	});
 });
+
+// The lightbox was a bare div: its label was never read and a screen reader
+// didn't hear a dialog open.
+describe('Gallery lightbox role', () => {
+	it('is a labeled modal dialog when it opens', async () => {
+		const { gallery, trigger } = setup();
+		gallery.open(1, trigger);
+		await settle();
+		const modal = lightbox()!;
+		expect(modal.getAttribute('role')).toBe('dialog');
+		expect(modal.getAttribute('aria-modal')).toBe('true');
+		expect(modal.getAttribute('aria-label')).toBe('Media Gallery Carousel');
+	});
+
+	it('is a labeled region inline', async () => {
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const gallery = mount(Gallery, {
+			target,
+			props: { items: ITEMS, display: 'slider' },
+		});
+		teardown = () => unmount(gallery, { outro: false });
+		await settle();
+		const inline = lightbox()!;
+		expect(inline.getAttribute('role')).toBe('region');
+		expect(inline.hasAttribute('aria-modal')).toBe(false);
+		expect(inline.getAttribute('aria-label')).toBe('Media Gallery Carousel');
+	});
+});
