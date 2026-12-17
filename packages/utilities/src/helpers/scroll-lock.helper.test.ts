@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from 'vitest';
-import { lockBodyScroll } from './scroll-lock.helper';
+import { lockBodyScroll } from './scroll-lock.helper.js';
 
 afterEach(() => {
 	document.body.style.overflow = '';
