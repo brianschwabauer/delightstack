@@ -306,15 +306,21 @@
 	// The content grew or shrank (a short sheet is capped at its content), or
 	// the snap points moved: a sheet at rest settles at its snap's new height
 	// instead of staying where the old one was.
-	// Tracks the busy flags too, so a change that lands mid-animation (new
-	// content mounting as a snap starts) is caught when the sheet comes to rest.
-	$effect(() => {
+	// A change that lands mid-animation (new content mounting as a snap starts)
+	// is caught when the animation ends, which calls `followSnap()` too. Not
+	// tracking `animating` here: a press stops the animation, and an effect that
+	// woke on that started the move again at once, fighting the drag.
+	function followSnap() {
+		if (!open || dragging || animating) return;
 		const height = snap_heights[current_snap];
-		const busy = !open || dragging || animating;
-		untrack(() => {
-			if (busy || height == null) return;
-			if (Math.abs(offset - height) > 1) animateSheet(height, 450, expoOut);
-		});
+		if (height == null) return;
+		if (Math.abs(offset - height) > 1) animateSheet(height, 450, expoOut);
+	}
+	$effect(() => {
+		void snap_heights[current_snap];
+		void open;
+		void dragging;
+		untrack(followSnap);
 	});
 
 	// --- Snapping ---
@@ -389,6 +395,7 @@
 					offset = target;
 					animating = false;
 					resolve();
+					followSnap();
 				}
 			}
 			raf_id = requestAnimationFrame(step);
@@ -423,7 +430,10 @@
 	const scrolledFromTop = () => (press_scroller?.scrollTop ?? 0) > 0;
 
 	function onPanelPointerDown(e: PointerEvent) {
-		if (e.button === 2 || active_pointer !== null) return;
+		// A closing sheet finishes closing: a press stopped the move, and with
+		// `open` already false nothing started it again, so the sheet stayed
+		// part-way down and `onclose` never came
+		if (!open || e.button === 2 || active_pointer !== null) return;
 		drag_from_content = isWithinContent(e.target);
 		drag_from_handle = isWithinHandle(e.target);
 		press_scroller = drag_from_content ? scrollerFor(e.target) : null;
@@ -515,6 +525,10 @@
 			releaseToSnap();
 		} else if (mode === 'pending' && tapped_handle) {
 			toggleSnap();
+		} else {
+			// A press that never became a drag stopped the sheet where it was; let
+			// it finish its move
+			followSnap();
 		}
 	}
 

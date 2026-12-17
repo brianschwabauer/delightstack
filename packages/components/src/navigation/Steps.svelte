@@ -33,7 +33,7 @@
 
 <script lang="ts">
 	import { ripple } from '@delightstack/utilities';
-	import { getContext, setContext, untrack, type Snippet } from 'svelte';
+	import { getContext, setContext, tick, untrack, type Snippet } from 'svelte';
 	import Button from '../actions/Button.svelte';
 	import Expand from '../display/Expand.svelte';
 
@@ -218,15 +218,23 @@
 			: undefined,
 	);
 
-	function handleClick() {
+	async function handleClick(e: Event) {
 		if (!canClick || !isItem) return;
+		const focused = document.activeElement === e.currentTarget;
 		parentContext.navigate(stepIndex);
+		if (!focused) return;
+		// The step is current now, so its button gives way to the plain circle and
+		// focus would fall to the page: keep it on the step, where Tab carries on from
+		await tick();
+		const circle = step_el?.querySelector<HTMLElement>(':scope > .main > .circle');
+		const active = document.activeElement;
+		if (circle?.isConnected && (!active || active === document.body)) circle.focus();
 	}
 
 	function handleKeyDown(e: KeyboardEvent) {
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
-			handleClick();
+			handleClick(e);
 		}
 	}
 
@@ -370,7 +378,7 @@
 					{/if}
 				</button>
 			{:else}
-				<span class="circle" role="img" aria-label={ariaLabel}>
+				<span class="circle" role="img" aria-label={ariaLabel} tabindex="-1">
 					{#if isError}
 						<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
 							<path
@@ -563,9 +571,11 @@
 				0 0 0 1px light-dark(transparent, var(--color-border));
 
 			/* Button puts `disabled` on its inner <button>, so reach it via :has().
-			   Muting opacity + dropping the shadow reads as "nothing more this
-			   way" — distinct from an active, liftable pager. */
-			&:has(button:disabled) {
+			   That <button> is Button's markup, so it has to be :global — scoped
+			   to Steps, the rule never matched. Muting opacity + dropping the
+			   shadow reads as "nothing more this way" — distinct from an active,
+			   liftable pager. */
+			&:has(:global(button:disabled)) {
 				opacity: 0.32;
 				box-shadow: none;
 			}
@@ -761,30 +771,38 @@
 		/* Hover colors snap IN instantly (the :hover rule owns the in-transition
 		   and omits color properties) and ease OUT via the base .circle
 		   transition — the library's "instant in, slow out" pattern. */
-		&:hover {
-			transition: none;
-		}
-		.step.complete &:hover {
-			background: oklch(from var(--color-action, #2563eb) l c h / 0.22);
-		}
-		.step.error &:hover {
-			background: var(--color-error-active, light-dark(#ca3030, #f55d5d));
-			border-color: var(--color-error-active, light-dark(#ca3030, #f55d5d));
-		}
-		.step.upcoming &:hover {
-			background: rgb(from var(--color-text, #888888) r g b / 0.08);
-			border-color: var(--color-text, light-dark(#1a1a1a, #f5f5f5));
-			color: var(--color-text, light-dark(#1a1a1a, #f5f5f5));
-		}
-		.step.current &:hover {
-			background: var(--color-action-active, #1d4ed8);
-			border-color: var(--color-action-active, #1d4ed8);
+		@media (hover: hover) {
+			&:hover {
+				transition: none;
+			}
+			.step.complete &:hover {
+				background: oklch(from var(--color-action, #2563eb) l c h / 0.22);
+			}
+			.step.error &:hover {
+				background: var(--color-error-active, light-dark(#ca3030, #f55d5d));
+				border-color: var(--color-error-active, light-dark(#ca3030, #f55d5d));
+			}
+			.step.upcoming &:hover {
+				background: rgb(from var(--color-text, #888888) r g b / 0.08);
+				border-color: var(--color-text, light-dark(#1a1a1a, #f5f5f5));
+				color: var(--color-text, light-dark(#1a1a1a, #f5f5f5));
+			}
+			.step.current &:hover {
+				background: var(--color-action-active, #1d4ed8);
+				border-color: var(--color-action-active, #1d4ed8);
+			}
 		}
 
 		&:focus-visible {
 			outline: 2px solid var(--focus-ring-color, var(--color-action));
 			outline-offset: 2px;
 		}
+	}
+
+	/* The plain circle takes focus when the step the keyboard picked becomes current */
+	span.circle:focus-visible {
+		outline: 2px solid var(--focus-ring-color, var(--color-action));
+		outline-offset: 2px;
 	}
 
 	/* ========== Checkmark draw-in ========== */

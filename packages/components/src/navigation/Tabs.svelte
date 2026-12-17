@@ -151,6 +151,58 @@
 		}
 	}
 
+	/* ------------------------------------------------------------------ */
+	/*  Overflow: a row too long for its container scrolls with no        */
+	/*  scrollbar, and fades at each edge it can scroll toward (as Steps) */
+	/* ------------------------------------------------------------------ */
+	/** Width (rem) of the fade at an edge the row can scroll toward. */
+	const FADE = 3;
+	let can_scroll_prev = $state(false);
+	let can_scroll_next = $state(false);
+	/** The tab last scrolled into view, so only a change of tab scrolls the row. */
+	let revealed: number | undefined;
+
+	function updateFades() {
+		if (!listEl) return;
+		const vertical = orientation === 'vertical';
+		// Small thresholds absorb sub-pixel scroll positions (fractional scrollLeft,
+		// device-pixel rounding) so the end states latch cleanly.
+		const { scrollLeft, clientWidth, scrollWidth } = listEl;
+		can_scroll_prev = !vertical && scrollLeft > 2;
+		can_scroll_next = !vertical && scrollLeft + clientWidth < scrollWidth - 2;
+	}
+
+	/**
+	 * Scrolls a horizontal row too long for its container, and only the row, so the
+	 * active tab shows whole and clear of the edge fade: clicked half hidden at an
+	 * edge, set by the app, or reached with the keyboard (at once, as focus scrolls).
+	 */
+	function reveal(index: number, instant = false) {
+		const el = tabEls[index];
+		const first = revealed === undefined;
+		revealed = index;
+		if (!listEl || !el || orientation === 'vertical') return;
+		if (listEl.scrollWidth <= listEl.clientWidth) return;
+		// With the row's own padding (the boxed track's gutter) on the side it
+		// reaches, and the fade's width past that; at the row's first or last tab
+		// the scroll stops at the end, where no fade shows.
+		const style = getComputedStyle(listEl);
+		const fade = FADE * parseFloat(getComputedStyle(document.documentElement).fontSize);
+		const start = el.offsetLeft - (parseFloat(style.paddingLeft) || 0) - fade;
+		const end =
+			el.offsetLeft + el.offsetWidth + (parseFloat(style.paddingRight) || 0) + fade;
+		const { scrollLeft, clientWidth } = listEl;
+		const left =
+			start < scrollLeft
+				? start
+				: end > scrollLeft + clientWidth
+					? end - clientWidth
+					: undefined;
+		if (left === undefined) return;
+		const smooth = !first && !instant && !reduce_motion;
+		listEl.scrollTo({ left, behavior: smooth ? 'smooth' : 'instant' });
+	}
+
 	// Re-measure whenever anything that affects geometry changes. Effects run
 	// after the DOM updates, so offsets are already settled — no rAF needed.
 	$effect(() => {
@@ -158,17 +210,32 @@
 		// (measure() reads tab/orientation/variant, but not these layout inputs).
 		const _deps = [tabs.length, pills, full_width, size, skeleton];
 		void _deps;
-		if (!skeleton) measure();
+		if (skeleton) return;
+		measure();
+		const current = tab;
+		untrack(() => {
+			if (current !== revealed) reveal(current);
+		});
 	});
 
 	// Late layout shifts (font load, container resize, full-width reflow) don't
 	// touch any of the tracked state above, so observe the list directly.
 	$effect(() => {
-		if (!listEl || skeleton) return;
-		const ro = new ResizeObserver(() => measure());
-		ro.observe(listEl);
+		const list = listEl;
+		if (!list || skeleton) return;
+		void orientation;
+		const ro = new ResizeObserver(() => {
+			measure();
+			updateFades();
+		});
+		ro.observe(list);
 		for (const el of tabEls) if (el) ro.observe(el);
-		return () => ro.disconnect();
+		list.addEventListener('scroll', updateFades, { passive: true });
+		untrack(updateFades);
+		return () => {
+			ro.disconnect();
+			list.removeEventListener('scroll', updateFades);
+		};
 	});
 
 	/* ------------------------------------------------------------------ */
@@ -195,7 +262,10 @@
 
 	function focusIndex(i: number) {
 		const el = tabEls[i];
-		if (el) el.focus();
+		// A horizontal row scrolls itself, clear of its edge fade: focus's own
+		// scroll would stop with the tab at the edge, under the fade.
+		if (el) el.focus({ preventScroll: orientation !== 'vertical' });
+		reveal(i, true);
 		select(i);
 	}
 
@@ -331,6 +401,8 @@
 			class:settled
 			role="tablist"
 			aria-orientation={orientation}
+			style:--fade-l={can_scroll_prev ? `${FADE}rem` : '0px'}
+			style:--fade-r={can_scroll_next ? `${FADE}rem` : '0px'}
 			bind:this={listEl}>
 			<div class="indicator" style={indicatorStyle}></div>
 			{#each tabs as t, i (i)}
@@ -500,6 +572,64 @@
 		   an empty track trailing off to the right. `full_width` still fills. */
 		.tabs.boxed:not(.full-width):not(.vertical) & {
 			width: fit-content;
+			max-width: 100%;
+		}
+
+		/* A row too long for its container scrolls sideways (swipe, a trackpad, the
+		   keyboard) instead of widening the page. A scroll container clips at its
+		   padding box, so the underline moves inside it, 1px of padding painted by
+		   an inset shadow, where the indicator still reaches. */
+		.tabs:not(.vertical) & {
+			overflow-x: auto;
+			overscroll-behavior-x: contain;
+			/* No native scrollbar (as Steps): Chromium and Safari hide it with
+			   ::-webkit-scrollbar below; `scrollbar-width` is set only where that
+			   pseudo-element is missing (Firefox), since setting it switches the
+			   styled scrollbar off in Chromium. */
+			@supports not selector(::-webkit-scrollbar) {
+				scrollbar-width: none;
+			}
+			&::-webkit-scrollbar {
+				display: none;
+			}
+			/* Edge fades where tabs run off (--fade-l/--fade-r, set while the row can
+			   scroll that way; 0px is a no-op mask). Alpha follows a smoothstep curve
+			   over 13 stops per edge, as Steps: a plain two-stop fade shows a hard
+			   band where it ends. */
+			mask-image: linear-gradient(
+				to right,
+				rgb(0 0 0 / 0) calc(var(--fade-l, 0px) * 0),
+				rgb(0 0 0 / 0.0197) calc(var(--fade-l, 0px) * 0.0833),
+				rgb(0 0 0 / 0.0741) calc(var(--fade-l, 0px) * 0.1667),
+				rgb(0 0 0 / 0.1562) calc(var(--fade-l, 0px) * 0.25),
+				rgb(0 0 0 / 0.2593) calc(var(--fade-l, 0px) * 0.3333),
+				rgb(0 0 0 / 0.3762) calc(var(--fade-l, 0px) * 0.4167),
+				rgb(0 0 0 / 0.5) calc(var(--fade-l, 0px) * 0.5),
+				rgb(0 0 0 / 0.6238) calc(var(--fade-l, 0px) * 0.5833),
+				rgb(0 0 0 / 0.7407) calc(var(--fade-l, 0px) * 0.6667),
+				rgb(0 0 0 / 0.8438) calc(var(--fade-l, 0px) * 0.75),
+				rgb(0 0 0 / 0.9259) calc(var(--fade-l, 0px) * 0.8333),
+				rgb(0 0 0 / 0.9803) calc(var(--fade-l, 0px) * 0.9167),
+				rgb(0 0 0 / 1) calc(var(--fade-l, 0px) * 1),
+				rgb(0 0 0 / 1) calc(100% - var(--fade-r, 0px) * 1),
+				rgb(0 0 0 / 0.9803) calc(100% - var(--fade-r, 0px) * 0.9167),
+				rgb(0 0 0 / 0.9259) calc(100% - var(--fade-r, 0px) * 0.8333),
+				rgb(0 0 0 / 0.8438) calc(100% - var(--fade-r, 0px) * 0.75),
+				rgb(0 0 0 / 0.7407) calc(100% - var(--fade-r, 0px) * 0.6667),
+				rgb(0 0 0 / 0.6238) calc(100% - var(--fade-r, 0px) * 0.5833),
+				rgb(0 0 0 / 0.5) calc(100% - var(--fade-r, 0px) * 0.5),
+				rgb(0 0 0 / 0.3762) calc(100% - var(--fade-r, 0px) * 0.4167),
+				rgb(0 0 0 / 0.2593) calc(100% - var(--fade-r, 0px) * 0.3333),
+				rgb(0 0 0 / 0.1562) calc(100% - var(--fade-r, 0px) * 0.25),
+				rgb(0 0 0 / 0.0741) calc(100% - var(--fade-r, 0px) * 0.1667),
+				rgb(0 0 0 / 0.0197) calc(100% - var(--fade-r, 0px) * 0.0833),
+				rgb(0 0 0 / 0) calc(100% - var(--fade-r, 0px) * 0)
+			);
+		}
+		.tabs:not(.vertical):not(.pills):not(.boxed) & {
+			border-bottom: none;
+			padding-bottom: 1px;
+			box-shadow: inset 0 -1px var(--color-border, #e0e0e0);
 		}
 
 		.tabs.full-width & {
@@ -513,7 +643,8 @@
 	/* ========== Sliding indicator ========== */
 	.indicator {
 		position: absolute;
-		bottom: -1px;
+		/* On the underline: the list's last 1px row (see .list) */
+		bottom: 0;
 		left: 0;
 		height: 2px;
 		background: var(--color-action-fg, var(--color-action, #1976d2));
@@ -638,11 +769,13 @@
 			background-color 220ms ease,
 			scale 160ms ease;
 
-		&:hover:not(.disabled):not(.active) {
-			color: var(--color-text, #222);
-			background: rgb(from var(--color-text, #333) r g b / 0.06);
-			/* snap the colour/background in; keep the scale easing */
-			transition: scale 160ms ease;
+		@media (hover: hover) {
+			&:hover:not(.disabled):not(.active) {
+				color: var(--color-text, #222);
+				background: rgb(from var(--color-text, #333) r g b / 0.06);
+				/* snap the colour/background in; keep the scale easing */
+				transition: scale 160ms ease;
+			}
 		}
 
 		&:active:not(.disabled) {

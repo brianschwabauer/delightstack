@@ -89,6 +89,7 @@
 	const SEP_EM = 1.4; // separator glyph + its padding
 	const HOME_EM = 1; // home icon glyph
 	const ELLIPSIS_EM = SEP_EM + 1.5; // leading sep + "…" trigger
+	const MIN_LABEL_EM = 3 * CHAR_EM; // a truncated label: a character or two and the ellipsis
 
 	function estItem(
 		item: BreadcrumbItem,
@@ -106,7 +107,12 @@
 	const n = $derived(allItems.length);
 
 	// head = always-visible first item; tail = always-visible last N items.
-	const tailCount = $derived(max_items !== undefined ? Math.max(1, max_items - 2) : 2);
+	// Auto-collapse pins only the current page: the crumb before it folds last,
+	// once even the first, the "…" and the last two can't fit. Pinned, it pushed
+	// the current page out of a narrow trail (shrunk to nothing, itself cut off
+	// mid-word). A trail of three never folds: the crumb before the current page
+	// truncates instead.
+	const tailCount = $derived(max_items !== undefined ? Math.max(1, max_items - 2) : 1);
 	const tailStart = $derived(n - tailCount);
 
 	const collapsible = $derived(
@@ -130,12 +136,22 @@
 			const fullTrail = ests.reduce((a, b) => a + b, 0);
 			const baseB =
 				ests[0] + ELLIPSIS_EM + ests.slice(tailStart).reduce((a, b) => a + b, 0);
-			// Reveal middle items from the tail side inward: the right-most middle
-			// item needs the least room, the left-most needs the most. Each
-			// intermediate threshold includes the ellipsis (it's still showing).
-			let suffix = 0;
+			// The crumb before the current page is the right-most middle item. It
+			// truncates first (CSS, `.previous`) and folds last: only once even a
+			// truncated label can't fit.
+			const previous = tailStart - 1;
 			const reveals: number[] = [];
-			for (let i = tailStart - 1; i >= 1; i--) {
+			reveals[previous] =
+				baseB +
+				SEP_EM +
+				BTN_PAD_EM +
+				Math.min(allItems[previous].label.length * CHAR_EM, MIN_LABEL_EM);
+			// The rest reveal from the tail side inward, each once it fits whole
+			// beside the whole crumb before the current page: the right-most needs
+			// the least room, the left-most the most. Each intermediate threshold
+			// includes the ellipsis (it's still showing).
+			let suffix = ests[previous];
+			for (let i = previous - 1; i >= 1; i--) {
 				suffix += ests[i];
 				reveals[i] = baseB + suffix;
 			}
@@ -338,7 +354,10 @@
 			{#if !collapsible}
 				{#each allItems as item, i}
 					{@const isLast = i === n - 1}
-					<li class:current={isLast} aria-current={isLast ? 'page' : undefined}>
+					<li
+						class:current={isLast}
+						class:previous={i > 0 && i === n - 2}
+						aria-current={isLast ? 'page' : undefined}>
 						{#if i > 0}<span class="sep" aria-hidden="true">{@render sep()}</span>{/if}
 						{@render itemButton(item, i, isLast)}
 					</li>
@@ -381,6 +400,7 @@
 				{#each middleEntries as m (m.item.href ?? m.index)}
 					<li
 						class="collapse"
+						class:previous={m.index === n - 2}
 						style:--bc-reveal="{m.reveal}em"
 						data-bc-inert
 						data-bc-mid={m.index}>
@@ -391,7 +411,10 @@
 
 				<!-- Tail: always visible -->
 				{#each tailEntries as t (t.item.href ?? t.index)}
-					<li class:current={t.isLast} aria-current={t.isLast ? 'page' : undefined}>
+					<li
+						class:current={t.isLast}
+						class:previous={t.index === n - 2}
+						aria-current={t.isLast ? 'page' : undefined}>
 						<span class="sep" aria-hidden="true">{@render sep()}</span>
 						{@render itemButton(t.item, t.index, t.isLast)}
 					</li>
@@ -485,7 +508,22 @@
 		flex: 0 0 auto;
 		min-width: 0;
 
+		/* A trail that can't fit (or can't fold any further) gives way at its end
+		   rather than overflow: first the crumb before the current page, whose
+		   label ellipsizes (its Button lets it), and only then the current page. */
+		&.previous {
+			/* Against the current page's 1: so lopsided that the current page's
+			   share rounds away and its label shows whole until this one is gone. */
+			flex-shrink: 100000;
+			overflow: clip;
+
+			:global(.button) {
+				min-width: 0;
+			}
+		}
+
 		&.current {
+			flex-shrink: 1;
 			color: light-dark(var(--color-text, #1a1a1a), var(--color-text, #f5f5f5));
 			font-weight: 500;
 		}

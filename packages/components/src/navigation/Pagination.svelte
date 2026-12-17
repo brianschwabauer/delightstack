@@ -146,9 +146,20 @@
 		return range;
 	});
 
+	/**
+	 * The page run keyed by page, so a page's button stays the same element when
+	 * the run shifts: focus and the click ripple stay on the page the user chose.
+	 * (Unkeyed, the clicked button was reused for whichever page took its slot.)
+	 */
+	const page_entries = $derived.by(() => {
+		let gaps = 0;
+		return pageRange.map((item) => (item === '...' ? `gap-${gaps++}` : item));
+	});
+
 	const infoText = $derived.by(() => {
 		if (!show_info || total_items === undefined) return '';
-		const start = (page - 1) * page_size + 1;
+		// Never past the last item: no items read "0–0 of 0", not "1–0 of 0"
+		const start = Math.min((page - 1) * page_size + 1, total_items);
 		const end = Math.min(page * page_size, total_items);
 		return `Showing ${start}\u2013${end} of ${total_items}`;
 	});
@@ -374,8 +385,8 @@
 					<span>Prev</span>
 				</button>
 
-				{#each pageRange as item}
-					{#if item === '...'}
+				{#each page_entries as item (item)}
+					{#if typeof item === 'string'}
 						<span class="ellipsis" aria-hidden="true">&hellip;</span>
 					{:else}
 						<button
@@ -415,8 +426,10 @@
 <style>
 	.pagination {
 		display: flex;
+		/* On a narrow screen the page size and info move onto lines of their own */
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.75rem;
+		gap: 0.5rem 0.75rem;
 		font-size: var(--pg-font-size);
 		perspective: 100px;
 	}
@@ -492,6 +505,8 @@
 		display: flex;
 		align-items: center;
 		gap: 0.25rem;
+		/* Narrower than its buttons, it shrinks Prev and Next (see below), never the pages */
+		min-width: 0;
 	}
 
 	button {
@@ -526,17 +541,21 @@
 			background 300ms,
 			transform 200ms ease;
 		white-space: nowrap;
+		/* Pages keep their size; only Prev and Next give way (see :has(> svg) below) */
+		flex-shrink: 0;
 
 		/* Hover tint matches the Table's row-hover wash so it reads clearly on any
 		   surface. Excludes `.current`: the active page button does nothing on click,
 		   so it gets no hover affordance. Snaps in (transition drops `background`),
 		   eases out via the base rule. */
-		&:hover:not(:disabled):not([aria-disabled='true']):not(.current) {
-			background: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.06),
-				rgb(from var(--color-text, #fff) r g b / 0.08)
-			);
-			transition: transform 200ms ease;
+		@media (hover: hover) {
+			&:hover:not(:disabled):not([aria-disabled='true']):not(.current) {
+				background: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.06),
+					rgb(from var(--color-text, #fff) r g b / 0.08)
+				);
+				transition: transform 200ms ease;
+			}
 		}
 		/* Press: a perspective Z-push that reads as a scale-down toward the button's
 		   OWN centre. The `perspective()` lives in the button's own transform (not on
@@ -571,6 +590,39 @@
 		svg {
 			flex-shrink: 0;
 		}
+
+		/* Prev and Next shrink to their arrow when the row runs out of room: the
+		   label wraps onto a second line, which the button's height clips away,
+		   instead of being cut through. The zero-width ::before holds the first
+		   line at the button's height so the arrow stays centered, and the label
+		   keeps its spacing with a margin, as a gap would also open after the
+		   ::before. */
+		&:has(> svg) {
+			flex-shrink: 1;
+			flex-wrap: wrap;
+			align-content: flex-start;
+			column-gap: 0;
+
+			&::before {
+				content: '';
+				order: -2;
+				height: var(--pg-height);
+			}
+			& > svg {
+				order: -1;
+			}
+			& > span {
+				margin-inline-start: 0.25em;
+			}
+		}
+		/* Next puts its arrow after the label: reversed, so the arrow is still the one kept */
+		&:has(> span + svg) {
+			flex-direction: row-reverse;
+
+			& > span {
+				margin-inline: 0 0.25em;
+			}
+		}
 	}
 
 	.ellipsis {
@@ -582,6 +634,7 @@
 		line-height: 1;
 		color: var(--color-text-muted, #6b7280);
 		user-select: none;
+		flex-shrink: 0;
 	}
 
 	.simple-info {
