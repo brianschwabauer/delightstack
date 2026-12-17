@@ -817,6 +817,10 @@
 		previousOpen = open;
 	});
 
+	/* Set from the moment the panel starts closing until its close transition
+	   ends, so the options stay in it while it collapses. */
+	let closing = $state(false);
+
 	/* Mirror `open` onto the native popover element, and detect whether the
 	   browser flipped it above the trigger so the panel expands from the edge
 	   nearest the control. */
@@ -844,6 +848,13 @@
 				el.hidePopover();
 			} catch {
 				/* already hidden */
+			}
+			const transitions = el.getAnimations();
+			if (transitions.length) {
+				closing = true;
+				Promise.allSettled(transitions.map((t) => t.finished)).then(() => {
+					closing = false;
+				});
 			}
 		}
 	});
@@ -1074,77 +1085,15 @@
 			</div>
 		{/if}
 
-		{#if loading}
-			<div class="empty">Loading...</div>
-		{:else}
-			<!-- Ungrouped options -->
-			{#each groupedOptions.ungrouped as opt, i (opt.value)}
-				{@const flatIndex = i}
-				<!-- svelte-ignore a11y_click_events_have_key_events -->
-				<div
-					id="{id}-option-{flatIndex}"
-					class="option"
-					class:selected={isSelected(opt.value)}
-					class:highlighted={highlightedIndex === flatIndex}
-					class:disabled={opt.disabled}
-					role="option"
-					tabindex="-1"
-					aria-selected={isSelected(opt.value)}
-					aria-disabled={opt.disabled || undefined}
-					onpointerdown={(e) => e.preventDefault()}
-					onclick={() => selectOption(opt)}
-					onpointerenter={(e) => {
-						// Not for touch: a tap would leave the highlight on the tapped option
-						if (e.pointerType !== 'touch' && !opt.disabled) highlightedIndex = flatIndex;
-					}}
-					{@attach ripple({ enabled: !opt.disabled, zIndex: 1 })}>
-					{#if multiple}
-						<span class="check" aria-hidden="true">
-							{#if isSelected(opt.value)}
-								<svg viewBox="0 0 24 24" width="16" height="16">
-									<path
-										d="M5 13l4 4L19 7"
-										stroke="currentColor"
-										stroke-width="2"
-										stroke-linecap="round"
-										stroke-linejoin="round"
-										fill="none" />
-								</svg>
-							{/if}
-						</span>
-					{/if}
-					{#if optionSnippet}
-						{@render optionSnippet(opt)}
-					{:else}
-						<span class="option-content">
-							<span class="option-label">{opt.label}</span>
-							{#if opt.description}
-								<span class="option-desc">{opt.description}</span>
-							{/if}
-						</span>
-					{/if}
-					{#if !multiple && isSelected(opt.value)}
-						<span class="check-single" aria-hidden="true">
-							<svg viewBox="0 0 24 24" width="16" height="16">
-								<path
-									d="M5 13l4 4L19 7"
-									stroke="currentColor"
-									stroke-width="2"
-									stroke-linecap="round"
-									stroke-linejoin="round"
-									fill="none" />
-							</svg>
-						</span>
-					{/if}
-				</div>
-			{/each}
-
-			<!-- Grouped options -->
-			{#each [...groupedOptions.groups] as [groupName, groupOpts] (groupName)}
-				<div class="group-label">{groupName}</div>
-				{#each groupOpts as opt, gi (opt.value)}
-					{@const flatIndex =
-						groupedOptions.ungrouped.length + getFlatGroupIndex(groupName, gi)}
+		<!-- Options only while the panel shows: a closed Select with thousands of
+		     options would otherwise keep thousands of elements in the page. -->
+		{#if open || closing}
+			{#if loading}
+				<div class="empty">Loading...</div>
+			{:else}
+				<!-- Ungrouped options -->
+				{#each groupedOptions.ungrouped as opt, i (opt.value)}
+					{@const flatIndex = i}
 					<!-- svelte-ignore a11y_click_events_have_key_events -->
 					<div
 						id="{id}-option-{flatIndex}"
@@ -1204,33 +1153,100 @@
 						{/if}
 					</div>
 				{/each}
-			{/each}
 
-			<!-- Creatable option -->
-			{#if showCreateOption}
-				<!-- svelte-ignore a11y_click_events_have_key_events -->
-				<div
-					id="{id}-option-create"
-					class="option create"
-					class:highlighted={highlightedIndex === flatSelectableOptions.length ||
-						highlightedIndex === -1}
-					role="option"
-					tabindex="-1"
-					aria-selected={false}
-					onpointerdown={(e) => e.preventDefault()}
-					onclick={handleCreate}
-					onpointerenter={(e) => {
-						if (e.pointerType !== 'touch')
-							highlightedIndex = flatSelectableOptions.length;
-					}}
-					{@attach ripple()}>
-					Create '{searchQuery.trim()}'
-				</div>
-			{/if}
+				<!-- Grouped options -->
+				{#each [...groupedOptions.groups] as [groupName, groupOpts] (groupName)}
+					<div class="group-label">{groupName}</div>
+					{#each groupOpts as opt, gi (opt.value)}
+						{@const flatIndex =
+							groupedOptions.ungrouped.length + getFlatGroupIndex(groupName, gi)}
+						<!-- svelte-ignore a11y_click_events_have_key_events -->
+						<div
+							id="{id}-option-{flatIndex}"
+							class="option"
+							class:selected={isSelected(opt.value)}
+							class:highlighted={highlightedIndex === flatIndex}
+							class:disabled={opt.disabled}
+							role="option"
+							tabindex="-1"
+							aria-selected={isSelected(opt.value)}
+							aria-disabled={opt.disabled || undefined}
+							onpointerdown={(e) => e.preventDefault()}
+							onclick={() => selectOption(opt)}
+							onpointerenter={(e) => {
+								// Not for touch: a tap would leave the highlight on the tapped option
+								if (e.pointerType !== 'touch' && !opt.disabled)
+									highlightedIndex = flatIndex;
+							}}
+							{@attach ripple({ enabled: !opt.disabled, zIndex: 1 })}>
+							{#if multiple}
+								<span class="check" aria-hidden="true">
+									{#if isSelected(opt.value)}
+										<svg viewBox="0 0 24 24" width="16" height="16">
+											<path
+												d="M5 13l4 4L19 7"
+												stroke="currentColor"
+												stroke-width="2"
+												stroke-linecap="round"
+												stroke-linejoin="round"
+												fill="none" />
+										</svg>
+									{/if}
+								</span>
+							{/if}
+							{#if optionSnippet}
+								{@render optionSnippet(opt)}
+							{:else}
+								<span class="option-content">
+									<span class="option-label">{opt.label}</span>
+									{#if opt.description}
+										<span class="option-desc">{opt.description}</span>
+									{/if}
+								</span>
+							{/if}
+							{#if !multiple && isSelected(opt.value)}
+								<span class="check-single" aria-hidden="true">
+									<svg viewBox="0 0 24 24" width="16" height="16">
+										<path
+											d="M5 13l4 4L19 7"
+											stroke="currentColor"
+											stroke-width="2"
+											stroke-linecap="round"
+											stroke-linejoin="round"
+											fill="none" />
+									</svg>
+								</span>
+							{/if}
+						</div>
+					{/each}
+				{/each}
 
-			<!-- Empty state -->
-			{#if showEmpty}
-				<div class="empty">No options</div>
+				<!-- Creatable option -->
+				{#if showCreateOption}
+					<!-- svelte-ignore a11y_click_events_have_key_events -->
+					<div
+						id="{id}-option-create"
+						class="option create"
+						class:highlighted={highlightedIndex === flatSelectableOptions.length ||
+							highlightedIndex === -1}
+						role="option"
+						tabindex="-1"
+						aria-selected={false}
+						onpointerdown={(e) => e.preventDefault()}
+						onclick={handleCreate}
+						onpointerenter={(e) => {
+							if (e.pointerType !== 'touch')
+								highlightedIndex = flatSelectableOptions.length;
+						}}
+						{@attach ripple()}>
+						Create '{searchQuery.trim()}'
+					</div>
+				{/if}
+
+				<!-- Empty state -->
+				{#if showEmpty}
+					<div class="empty">No options</div>
+				{/if}
 			{/if}
 		{/if}
 	</div>

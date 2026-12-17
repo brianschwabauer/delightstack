@@ -411,7 +411,7 @@
 	// The active cell + the roving (tab-entry) cell are tracked by STABLE identity
 	// (`row_id` from `keyOf`, plus column key), so they survive sort/reorder and a
 	// virtual-scroll remount. Per-cell async state is keyed by `${row_id}:${col_key}`
-	// (never row object identity — selection proxies, see `shallowEqual`).
+	// (never row object identity — selection proxies, see `sameRow`).
 	interface CellRef {
 		row_id: string | number;
 		col_key: string;
@@ -987,24 +987,33 @@
 
 	// ---- Selection identity ----
 	// `selected` round-trips through the consumer's binding, which is often a
-	// `$state` array. Svelte deeply proxies state, so the objects read back out
-	// are proxies whose identity no longer `===` the raw rows in `data`. We
-	// therefore track selection by row index (matched identity-first, then by a
-	// shallow value compare so proxied rows still resolve to their data index).
-	function shallowEqual(a: unknown, b: unknown): boolean {
+	// `$state` array. Svelte deeply proxies state, so the rows read back out
+	// (and every object nested in them) are proxies that no longer `===` the raw
+	// rows in `data`. Selection is therefore tracked by row index, matched by
+	// identity first, then by `row_key` when one is set, then by structure.
+	function sameValue(a: unknown, b: unknown): boolean {
 		if (a === b) return true;
 		if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
 			return false;
 		}
-		const ak = Object.keys(a as Record<string, unknown>);
-		const bk = Object.keys(b as Record<string, unknown>);
+		if (a instanceof Date || b instanceof Date) {
+			return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+		}
+		if (Array.isArray(a) !== Array.isArray(b)) return false;
+		const ak = Object.keys(a);
+		const bk = Object.keys(b);
 		if (ak.length !== bk.length) return false;
 		for (const k of ak) {
-			if ((a as Record<string, unknown>)[k] !== (b as Record<string, unknown>)[k]) {
+			if (!sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) {
 				return false;
 			}
 		}
 		return true;
+	}
+
+	function sameRow(row: T, sel: T): boolean {
+		if (row_key !== undefined) return keyOf(row, -1) === keyOf(sel, -1);
+		return sameValue(row, sel);
 	}
 
 	const selectedIndexSet = $derived.by((): Set<number> => {
@@ -1012,7 +1021,7 @@
 		if (!selectable || selected.length === 0) return set;
 		for (const sel of selected) {
 			let idx = data.indexOf(sel as T);
-			if (idx === -1) idx = data.findIndex((d) => shallowEqual(d, sel));
+			if (idx === -1) idx = data.findIndex((d) => sameRow(d, sel as T));
 			if (idx !== -1) set.add(idx);
 		}
 		return set;

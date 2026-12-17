@@ -64,6 +64,7 @@
 	import {
 		focusTrap,
 		intersectionObserver,
+		lockBodyScroll,
 		preloadFocusTrap,
 		ripple,
 	} from '@delightstack/utilities';
@@ -314,13 +315,7 @@
 	);
 	$effect(() => {
 		if (!isModal) return;
-		// Only touch the body while this lightbox holds the lock, and hand back
-		// whatever was there (a Modal underneath may have locked it first).
-		const previous = document.body.style.overflow;
-		document.body.style.overflow = 'hidden';
-		return () => {
-			document.body.style.overflow = previous;
-		};
+		return lockBodyScroll();
 	});
 
 	// Prevent the modal from automatically being active when switching between display modes

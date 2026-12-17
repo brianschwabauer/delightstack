@@ -300,7 +300,10 @@
 			if (typeof source === 'string') {
 				params.url = source;
 			} else {
-				params.data = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
+				// A copy: pdf.js transfers `data` to its worker, which detaches the
+				// buffer, and the caller's bytes (the `src` prop, used again for
+				// downloads) would be left empty.
+				params.data = new Uint8Array(source instanceof ArrayBuffer ? source.slice(0) : source);
 			}
 
 			const task = getDocument(params);

@@ -2,6 +2,7 @@
 	import { onMount, type Snippet, tick, untrack } from 'svelte';
 	import {
 		focusTrap,
+		lockBodyScroll,
 		preloadFocusTrap,
 		type FocusTrapOptions,
 	} from '@delightstack/utilities';
@@ -255,11 +256,7 @@
 	// --- Body scroll lock ---
 	$effect(() => {
 		if (!open || !blocking) return;
-		const original = document.body.style.overflow;
-		document.body.style.overflow = 'hidden';
-		return () => {
-			document.body.style.overflow = original;
-		};
+		return lockBodyScroll();
 	});
 
 	// --- Open / close lifecycle ---

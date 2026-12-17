@@ -17,7 +17,7 @@
 	import { getContext, type Snippet } from 'svelte';
 	import { fade, type TransitionConfig } from 'svelte/transition';
 	import { backOut, quartOut } from 'svelte/easing';
-	import Popover, { type PopoverPlacement, type PopoverStrategy } from './Popover.svelte';
+	import type { PopoverPlacement, PopoverStrategy } from './Popover.svelte';
 	import Progress from '../feedback/Progress.svelte';
 	import type { ButtonGroupContext } from './ButtonGroup.svelte';
 
@@ -269,6 +269,14 @@
 	});
 
 	let dropdownActive = $state(false);
+
+	/* Popover loads only for a Button with a menu or dropdown: most Buttons
+	   never open one, and it is about a fifth of Button's size. */
+	let Popover = $state<typeof import('./Popover.svelte').default>();
+	$effect(() => {
+		if (Popover || !(menu || (dropdown && !disable_dropdown))) return;
+		import('./Popover.svelte').then((module) => (Popover = module.default));
+	});
 	let dropdownTrigger = $state(undefined as undefined | HTMLElement);
 	let menuActive = $state(false);
 	let mounted = $state(hydrated);
@@ -407,6 +415,9 @@
 			return;
 		}
 		if (isOption && value !== undefined) groupContext?.select(value);
+		// A click before Popover has loaded: open the menu here, and Popover
+		// opens with it once it mounts
+		if (menu && !Popover) menuActive = !menuActive;
 		if (!onclick) return;
 		const maybePromise = onclick(e);
 		if (!(maybePromise instanceof Promise)) return;
@@ -571,6 +582,9 @@
 			aria-label={dropdown_label}
 			title="Open for more actions"
 			disabled={resolvedDisabled}
+			onclick={() => {
+				if (!Popover) dropdownActive = !dropdownActive;
+			}}
 			{@attach ripple({
 				enabled: !disable_ripple && !resolvedDisabled && !isLoading,
 				zIndex: 1,
@@ -587,7 +601,7 @@
 		</button>
 	{/if}
 </div>
-{#if menu}
+{#if menu && Popover}
 	<Popover
 		ref_element={button_element}
 		bind:opened={menuActive}
@@ -601,7 +615,7 @@
 		{@render menu({ close: closeMenu })}
 	</Popover>
 {/if}
-{#if dropdown && !disable_dropdown}
+{#if dropdown && !disable_dropdown && Popover}
 	<Popover
 		ref_element={dropdownTrigger}
 		bind:opened={dropdownActive}

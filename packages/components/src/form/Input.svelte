@@ -28,7 +28,14 @@
 
 <script lang="ts">
 	import { ripple, tooltip } from '@delightstack/utilities';
-	import { flushSync, getContext, untrack, type Component, type Snippet } from 'svelte';
+	import {
+		flushSync,
+		getContext,
+		onMount,
+		untrack,
+		type Component,
+		type Snippet,
+	} from 'svelte';
 	import { scale } from 'svelte/transition';
 	import { flip } from 'svelte/animate';
 	import { onFormReset } from './form-reset.js';
@@ -231,11 +238,30 @@
 			| ((detail: { value: InputValue }) => void | Promise<unknown>)
 			| undefined,
 
-		/** Called when input is focused */
-		onfocus = undefined as (() => void) | undefined,
+		/** Called when the field takes focus */
+		onfocus = undefined as ((e: FocusEvent) => void) | undefined,
 
-		/** Called when input is blurred */
-		onblur = undefined as (() => void) | undefined,
+		/** Called when the field loses focus */
+		onblur = undefined as ((e: FocusEvent) => void) | undefined,
+
+		/**
+		 * Called on a key press in the field, after the Input's own handling
+		 * (autocomplete, chips): `e.defaultPrevented` says the Input used the key.
+		 */
+		onkeydown = undefined as ((e: KeyboardEvent) => void) | undefined,
+
+		/** Called when a key is released in the field */
+		onkeyup = undefined as ((e: KeyboardEvent) => void) | undefined,
+
+		/** Focus the field once it mounts, inside a modal as well as on page load */
+		autofocus = false,
+
+		/** The focusable field: the input, the textarea, or the file and picker triggers */
+		input_element = $bindable() as
+			| HTMLInputElement
+			| HTMLTextAreaElement
+			| HTMLButtonElement
+			| undefined,
 	} = $props();
 
 	/* ------------------------------------------------------------------ */
@@ -246,7 +272,7 @@
 
 	$effect(() => {
 		if (!form_ctx || !name) return;
-		const el = input_element ?? textarea_element ?? file_input_element;
+		const el = field_element ?? textarea_element ?? file_input_element;
 		if (el) form_ctx.register(name, el, parse);
 		return () => {
 			if (name) form_ctx.unregister(name);
@@ -344,8 +370,17 @@
 	/*  Internal state                                                     */
 	/* ------------------------------------------------------------------ */
 
-	let input_element = $state<HTMLInputElement | HTMLButtonElement | undefined>(undefined);
+	let field_element = $state<HTMLInputElement | HTMLButtonElement | undefined>(undefined);
 	let textarea_element = $state<HTMLTextAreaElement | undefined>(undefined);
+
+	/* The field the app binds to: whichever one this Input shows */
+	$effect(() => {
+		input_element = textarea_element ?? field_element;
+	});
+
+	onMount(() => {
+		if (autofocus) (textarea_element ?? field_element)?.focus();
+	});
 	let wrapper_element = $state<HTMLElement | undefined>(undefined);
 	let focused = $state(false);
 	let password_visible = $state(false);
@@ -853,13 +888,13 @@
 	/*  Event handlers                                                     */
 	/* ------------------------------------------------------------------ */
 
-	function handleFocus() {
+	function handleFocus(e: FocusEvent) {
 		focused = true;
 		if (has_autocomplete) openAutocomplete();
-		onfocus?.();
+		onfocus?.(e);
 	}
 
-	function handleBlur() {
+	function handleBlur(e: FocusEvent) {
 		focused = false;
 		if (form_ctx && name) form_ctx.setTouched(name);
 		runParse();
@@ -867,7 +902,7 @@
 		setTimeout(() => {
 			if (!focused) closeAutocomplete();
 		}, 200);
-		onblur?.();
+		onblur?.(e);
 	}
 
 	function handleInput(e: Event) {
@@ -929,7 +964,7 @@
 		oninput?.({ value });
 		commitChange({ value });
 
-		const el = input_element ?? textarea_element;
+		const el = field_element ?? textarea_element;
 		el?.focus();
 	}
 
@@ -1005,7 +1040,7 @@
 		password_visible = !password_visible;
 		// A pointer click took focus from the field, so hand it back. A keyboard
 		// press (detail 0) keeps focus on the toggle, where its new state is read out.
-		if (e.detail !== 0) input_element?.focus();
+		if (e.detail !== 0) field_element?.focus();
 	}
 
 	/**
@@ -1017,7 +1052,7 @@
 	 */
 	function openDatePicker() {
 		if (effectively_disabled || readonly) return;
-		const el = input_element as HTMLInputElement | undefined;
+		const el = field_element as HTMLInputElement | undefined;
 		try {
 			el?.showPicker?.();
 		} catch {
@@ -1109,7 +1144,7 @@
 			removes?.[index] ??
 			removes?.[removes.length - 1] ??
 			wrapper_element?.querySelector<HTMLElement>('.file-add-row button') ??
-			input_element;
+			field_element;
 		target?.focus();
 	}
 
@@ -1184,13 +1219,13 @@
 		chip_input_value = draft;
 		// Written to the field as well: the draft state may not have changed (a comma
 		// typed into an empty draft), and then the field would keep the comma
-		if (input_element instanceof HTMLInputElement) {
-			input_element.value = draft;
-			if (input_element === document.activeElement) {
+		if (field_element instanceof HTMLInputElement) {
+			field_element.value = draft;
+			if (field_element === document.activeElement) {
 				const at = mask
 					? draft.length
 					: Math.max(0, Math.min(caret_in_rest, draft.length));
-				input_element.setSelectionRange(at, at);
+				field_element.setSelectionRange(at, at);
 			}
 		}
 		filterForDraft(draft);
@@ -1270,7 +1305,7 @@
 			button.closest('.chips')?.querySelectorAll<HTMLButtonElement>('.chip-remove') ?? [],
 		);
 		const next = buttons[buttons.indexOf(button as HTMLButtonElement) + 1];
-		(next ?? input_element)?.focus();
+		(next ?? field_element)?.focus();
 	}
 
 	/**
@@ -1408,11 +1443,11 @@
 			flushSync();
 			if (multiple && !is_file && !is_color) {
 				chip_input_value = '';
-				if (input_element instanceof HTMLInputElement) input_element.value = '';
+				if (field_element instanceof HTMLInputElement) field_element.value = '';
 			} else if (is_file) {
 				syncFileInput(file_list);
 			} else {
-				const field = textarea_element ?? input_element;
+				const field = textarea_element ?? field_element;
 				if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)
 					field.value = String(value ?? '');
 			}
@@ -1543,7 +1578,7 @@
 				<input
 					type="text"
 					class="chip-input"
-					bind:this={input_element}
+					bind:this={field_element}
 					{id}
 					placeholder={native_placeholder}
 					disabled={hard_disabled}
@@ -1576,7 +1611,11 @@
 					onbeforeinput={handleChipBeforeInput}
 					oninput={handleChipInput}
 					oncompositionend={handleChipCompositionEnd}
-					onkeydown={handleChipKeyDown} />
+					onkeydown={(e) => {
+						handleChipKeyDown(e);
+						onkeydown?.(e);
+					}}
+					{onkeyup} />
 			</div>
 		{:else if is_textarea}
 			<!-- Textarea -->
@@ -1610,6 +1649,8 @@
 				onblur={handleBlur}
 				oninput={handleInput}
 				onchange={handleChange}
+				{onkeydown}
+				{onkeyup}
 				value={(value ?? '') as string} />
 			{#if !auto_resize}
 				<!-- Custom resize handle: sits on the wrapper's corner (the native
@@ -1643,7 +1684,7 @@
 			{#if file_list.length === 0}
 				<button
 					type="button"
-					bind:this={input_element}
+					bind:this={field_element}
 					{id}
 					class="field file-trigger"
 					disabled={effectively_disabled}
@@ -1759,7 +1800,7 @@
 					onblur={handleBlur} />
 			</span>
 			<input
-				bind:this={input_element}
+				bind:this={field_element}
 				{id}
 				{name}
 				type="text"
@@ -1781,13 +1822,15 @@
 				onfocus={handleFocus}
 				onblur={handleBlur}
 				oninput={handleInput}
-				onchange={handleChange} />
+				onchange={handleChange}
+				{onkeydown}
+				{onkeyup} />
 		{:else}
 			<!-- Standard input. enterkeyhint: Enter picks the highlighted suggestion.
 			     Without a hint, Android shows "Next" when another field follows, and
 			     that key sends no keydown. -->
 			<input
-				bind:this={input_element}
+				bind:this={field_element}
 				{id}
 				{name}
 				type={html_type}
@@ -1827,7 +1870,11 @@
 				onblur={handleBlur}
 				oninput={handleInput}
 				onchange={handleChange}
-				onkeydown={has_autocomplete ? handleKeyDown : undefined} />
+				onkeydown={(e) => {
+					if (has_autocomplete) handleKeyDown(e);
+					onkeydown?.(e);
+				}}
+				{onkeyup} />
 		{/if}
 
 		<!-- Floating label (notched-outline style) -->

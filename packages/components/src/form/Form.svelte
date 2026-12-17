@@ -94,6 +94,7 @@
 
 <script lang="ts">
 	import { setContext, type Snippet } from 'svelte';
+	import { resetFormControls } from './form-reset.js';
 
 	const propId = $props.id();
 
@@ -435,6 +436,7 @@
 		}
 		errors = {};
 		touched = {};
+		resetFormControls(form_element);
 		onreset?.();
 	}
 

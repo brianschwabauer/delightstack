@@ -11,6 +11,8 @@ import { preloadFocusTrap } from '@delightstack/utilities';
 import Pagination from './Pagination.svelte';
 
 beforeAll(() => preloadFocusTrap());
+// Button loads Popover on demand: have it ready, as an app has it by the time a user clicks
+beforeAll(() => import('../actions/Popover.svelte'));
 
 // happy-dom has no Web Animations API; the stubs only keep transitions mountable.
 beforeAll(() => {
