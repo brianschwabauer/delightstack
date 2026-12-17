@@ -1,5 +1,6 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { flushSync, type Snippet } from 'svelte';
+	import { noteFocusReturn } from '@delightstack/utilities';
 	import Button from '../actions/Button.svelte';
 
 	const propId = $props.id();
@@ -85,9 +86,22 @@
 
 	const alertRole = $derived(variant === 'error' || variant === 'warning');
 
-	function handleDismiss() {
+	let callout_el = $state<HTMLElement>();
+
+	function handleDismiss(e: MouseEvent) {
+		// The dismiss button holds focus and goes with the callout: focus moves on to
+		// the nearest control after it (then before), not to <body>. After a click (not
+		// Enter or Space, whose click has no `detail`) it shows no focus ring.
+		const focused = document.activeElement;
+		const find =
+			focused && callout_el?.contains(focused) ? noteFocusReturn(callout_el) : undefined;
+		const ring = e.detail === 0;
 		dismissed = true;
 		ondismiss?.();
+		if (!find) return;
+		// What the app shows in its place (a "Show again" button) counts as next
+		flushSync();
+		find()?.focus((ring ? {} : { focusVisible: false }) as FocusOptions);
 	}
 </script>
 
@@ -103,6 +117,7 @@
 		class:comfortable
 		class:skeleton
 		class:enter
+		bind:this={callout_el}
 		role={live ? (alertRole ? 'alert' : 'status') : undefined}>
 		<div class="inner">
 			<div class="icon" aria-hidden="true">

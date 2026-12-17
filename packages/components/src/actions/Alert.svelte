@@ -121,12 +121,13 @@
 		oncancel?.();
 	}
 
-	function handleBackdropClick() {
-		handleCancel();
-	}
-
+	/**
+	 * Escape and the backdrop close the Modal through here. The Modal also reports
+	 * a close once the dialog has gone, which Cancel or the app closing it already
+	 * answered, so only an alert that is still open counts as cancelled.
+	 */
 	function handleClose() {
-		handleCancel();
+		if (open) handleCancel();
 		return true;
 	}
 </script>
@@ -139,7 +140,6 @@
 	width="400px"
 	max_width="calc(100vw - 2rem)"
 	onclose={handleClose}
-	onbackdropclick={handleBackdropClick}
 	initial_focus={() => cancel_button}
 	{id}
 	role="alertdialog"

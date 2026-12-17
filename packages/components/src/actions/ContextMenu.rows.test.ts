@@ -11,6 +11,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Component } from 'svelte';
 import type { ContextMenuOptions } from './ContextMenu.svelte';
 
+// Each test imports ContextMenu afresh; the first import under a full, parallel run can
+// take longer than the default 5 s
+vi.setConfig({ testTimeout: 20_000 });
+
 // happy-dom has no Web Animations API, which the Popover's transitions drive
 beforeAll(() => {
 	const proto = window.Element.prototype as unknown as Record<string, unknown>;

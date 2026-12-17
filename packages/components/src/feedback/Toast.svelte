@@ -1,5 +1,5 @@
 <script lang="ts" module>
-	import { DelightError } from '@delightstack/utilities';
+	import { DelightError, ripple } from '@delightstack/utilities';
 
 	type Position =
 		| 'top-left'
@@ -193,6 +193,8 @@
 
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import type { Attachment } from 'svelte/attachments';
+	import { noteFocusReturn, type FindFocusReturn } from '@delightstack/utilities';
 	import { portal } from '../actions/Portal.svelte';
 	import { hasOpenOverlay } from '../actions/overlay-stack.js';
 	import Button from '../actions/Button.svelte';
@@ -345,6 +347,41 @@
 	// A toast behind the front one hides its controls (unless the stack is expanded),
 	// so they leave the tab order too. Spread as props so a reachable control keeps
 	// its own tabindex.
+	/** Where focus goes when the toast holding it closes, noted as focus comes into the stack */
+	let focus_return: FindFocusReturn | undefined;
+	function noteFocusOrigin(e: FocusEvent) {
+		const from = e.relatedTarget instanceof Element ? e.relatedTarget : null;
+		if (from && toaster_el?.contains(from)) return;
+		if (toaster_el)
+			focus_return = noteFocusReturn(toaster_el, { opener: from, within: toaster_el });
+	}
+
+	/** Whether the last input in the stack was a pointer (a click or swipe), not a key */
+	let last_input_pointer = false;
+
+	/**
+	 * A toast that closes (its button, Escape, a swipe, its countdown) while focus is in
+	 * it sends focus back where it came from, or to the nearest control left in the
+	 * stack, instead of letting it fall to <body> when the toast goes. Closed by a
+	 * pointer, it shows no focus ring.
+	 */
+	function returnFocusOnDismiss(t: ToastEntry): Attachment<HTMLElement> {
+		return (node) => {
+			const focused = document.activeElement;
+			if (!t.dismissed || !focused || !node.contains(focused)) return;
+			const options: FocusOptions & { focusVisible?: boolean } = {};
+			if (last_input_pointer) options.focusVisible = false;
+			queueMicrotask(() => {
+				const now = document.activeElement;
+				if (now && now !== document.body && !node.contains(now)) return;
+				const target =
+					focus_return?.() ??
+					(toaster_el ? noteFocusReturn(node, { within: toaster_el })() : undefined);
+				target?.focus(options);
+			});
+		};
+	}
+
 	function controlTabIndex(t: ToastEntry): { tabindex?: number } {
 		return expanded || frontDistance(t) === 0 ? {} : { tabindex: -1 };
 	}
@@ -507,6 +544,9 @@
 </script>
 
 {#if is_primary && rendered.length > 0}
+	<!-- The stack only notes which input came last (a pointer or a key), for where
+	     focus goes when a toast closes; it handles neither itself. -->
+	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<div
 		class={['toaster', position, `align-${align}`, class_name].filter(Boolean).join(' ')}
 		class:expanded
@@ -519,12 +559,20 @@
 		bind:this={toaster_el}
 		role="region"
 		aria-label="Notifications"
-		onmouseenter={() => {
+		onfocusin={noteFocusOrigin}
+		onpointerdown={() => (last_input_pointer = true)}
+		onkeydown={() => (last_input_pointer = false)}
+		onpointerenter={(e) => {
+			// Hover only: a touch has no hover, and a tap (on a toast's close
+			// button, say) left the stack expanded, and every countdown paused,
+			// until something outside it was touched. A held touch pauses
+			// through the swipe instead.
+			if (e.pointerType === 'touch') return;
 			clearTimeout(collapse_timer);
 			expanded = true;
 		}}
-		onmouseleave={() => {
-			if (swipe_id) return;
+		onpointerleave={(e) => {
+			if (e.pointerType === 'touch' || swipe_id) return;
 			// Grace period before collapsing. Dismissing a toast removes the one
 			// under the cursor (it stops capturing pointer events), which fires
 			// mouseleave — without this delay the stack would snap shut between
@@ -540,7 +588,7 @@
 				class:error={t.variant === 'error'}
 				class:warning={t.variant === 'warning'}
 				class:info={t.variant === 'info'}
-				class:loading={t.variant === 'loading'}
+				class:pending={t.variant === 'loading'}
 				class:dismissed={t.dismissed}
 				class:front={frontDistance(t) === 0}
 				role={getRole(t)}
@@ -548,6 +596,7 @@
 					? 'assertive'
 					: 'polite'}
 				use:measure={t}
+				{@attach returnFocusOnDismiss(t)}
 				style={toastStyle(t)}
 				style:touch-action={is_center ? 'pan-x' : 'pan-y'}
 				onpointerdown={(e) => onPointerDown(e, t)}
@@ -650,7 +699,8 @@
 						class="close"
 						aria-label="Dismiss notification"
 						{...controlTabIndex(t)}
-						onclick={() => removeToast(t.id)}>
+						onclick={() => removeToast(t.id)}
+						{@attach ripple({ centered: true, opacity: 0.15, zIndex: 0 })}>
 						<svg
 							viewBox="0 0 24 24"
 							fill="none"
@@ -823,7 +873,9 @@
 		.toast.info & {
 			color: var(--color-action-fg, var(--color-action, #3b82f6));
 		}
-		.toast.loading & {
+		/* Not `.loading`: that is the global utility in @delightstack/styles, which
+		   dimmed the toast's content and drew a large spinner over it. */
+		.toast.pending & {
 			color: var(--color-action-fg, var(--color-action, #3b82f6));
 		}
 
@@ -938,13 +990,29 @@
 		}
 
 		/* Colors snap in on hover and ease back out. */
-		&:hover {
+		@media (hover: hover) {
+			&:hover {
+				color: var(--toast-fg);
+				transition:
+					opacity 150ms ease,
+					scale 260ms var(--ease-out-strong, cubic-bezier(0.22, 1, 0.36, 1));
+				&::before {
+					background: color-mix(in oklab, var(--toast-fg) 10%, var(--_fill));
+					transition: none;
+				}
+			}
+		}
+		/* Pressed: tinted at once, and in a little. The ripple runs over the
+		   bubble (its ::before) and under the icon. */
+		.toaster.expanded .toast &:active,
+		.toast.front &:active {
 			color: var(--toast-fg);
+			scale: 0.88;
 			transition:
 				opacity 150ms ease,
-				scale 260ms var(--ease-out-strong, cubic-bezier(0.22, 1, 0.36, 1));
+				scale 80ms ease;
 			&::before {
-				background: color-mix(in oklab, var(--toast-fg) 10%, var(--_fill));
+				background: color-mix(in oklab, var(--toast-fg) 14%, var(--_fill));
 				transition: none;
 			}
 		}

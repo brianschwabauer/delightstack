@@ -56,3 +56,10 @@ describe('ButtonGroup selection without a starting value', () => {
 		expect(option('Day').hasAttribute('aria-pressed')).toBe(false);
 	});
 });
+
+describe('ButtonGroup name', () => {
+	it('names the group with its aria-label', () => {
+		const { group } = render({ label: 'Date range' });
+		expect(group.getAttribute('aria-label')).toBe('Date range');
+	});
+});

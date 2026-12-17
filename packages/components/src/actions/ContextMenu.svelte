@@ -159,6 +159,14 @@
 	}}
 	onscroll={() => {
 		if (activeContextMenu) activeContextMenu = undefined;
+	}}
+	onkeydown={(event) => {
+		// A right-click leaves focus where it was, outside the menu, so Escape never
+		// reaches the panel's own handler (which consumes it when focus is inside)
+		if (event.key !== 'Escape' || event.defaultPrevented) return;
+		if (!is_primary || !activeContextMenu) return;
+		activeContextMenu = undefined;
+		event.preventDefault();
 	}} />
 
 {#if is_primary}

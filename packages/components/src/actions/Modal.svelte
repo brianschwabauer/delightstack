@@ -104,10 +104,13 @@
 
 		/**
 		 * Where focus goes when the dialog opens: an element, a selector, or a function
-		 * returning one (focus-trap's `initialFocus`). Default `false` leaves focus where it
-		 * was until the first Tab. Focus returns to the opener on close either way.
+		 * returning one (focus-trap's `initialFocus`); `false` leaves focus where it was
+		 * until the first Tab. By default an element inside that already has focus, or
+		 * one marked `autofocus`, keeps or takes it; otherwise the dialog itself, which
+		 * reads its name without raising a phone keyboard. Focus returns to the opener on
+		 * close either way.
 		 */
-		initial_focus = false as FocusTrapOptions['initialFocus'],
+		initial_focus = undefined as FocusTrapOptions['initialFocus'],
 
 		...rest
 	} = $props();
@@ -185,9 +188,25 @@
 		close();
 	}
 
+	let modal_el = $state<HTMLElement | undefined>(undefined);
+
+	/**
+	 * Content that asked for focus keeps it: an element inside that already has focus,
+	 * or one marked `autofocus` (Svelte only autofocuses when nothing else is focused,
+	 * which isn't the case when a button opened the dialog). Otherwise the dialog itself
+	 * (as BottomSheet does), so focus leaves the page behind without raising a phone
+	 * keyboard for a first field.
+	 */
+	function defaultInitialFocus() {
+		if (!modal_el) return false;
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active !== modal_el && modal_el.contains(active))
+			return active;
+		return modal_el.querySelector<HTMLElement>('[autofocus]') ?? modal_el;
+	}
+
 	function mountModal(node: HTMLElement) {
 		if (onopen) onopen();
-		if (transition_target) transition_target = undefined;
 		return {
 			destroy: () => {
 				if (_open) return;
@@ -217,11 +236,12 @@
 		role="dialog"
 		aria-modal="true"
 		aria-labelledby={title ? titleId : undefined}
+		bind:this={modal_el}
 		{@attach focusTrap({
 			escapeDeactivates: false,
 			allowOutsideClick: true,
 			returnFocusOnDeactivate: true,
-			initialFocus: initial_focus,
+			initialFocus: initial_focus === undefined ? defaultInitialFocus : initial_focus,
 		})}
 		use:mountModal
 		{...rest}>
@@ -342,6 +362,11 @@
 		@media (min-width: 768px) {
 			grid-template-rows: max-content;
 			grid-template-columns: max-content;
+		}
+		/* Focus lands on the dialog itself as it opens; the whole dialog is not a
+		   control, so it takes no ring */
+		&:focus {
+			outline: none;
 		}
 
 		header {

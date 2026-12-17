@@ -508,6 +508,8 @@
 </script>
 
 <script lang="ts">
+	import { untrack } from 'svelte';
+
 	type Preset = 'burst' | 'cannon' | 'fireworks' | 'sides' | 'rain';
 
 	const propId = $props.id();
@@ -571,7 +573,6 @@
 	} = $props();
 
 	let stop_fn: (() => void) | null = null;
-	let was_active = false;
 	let onend_timer: ReturnType<typeof setTimeout> | undefined;
 	$effect(() => () => clearTimeout(onend_timer));
 
@@ -594,7 +595,14 @@
 	}
 
 	function fire(): void {
-		if (disable_for_reduced_motion && checkReducedMotion()) return;
+		// Nothing plays with reduced motion, so it ends at once. (Returning
+		// without onend left an app waiting on it to turn `active` back off
+		// waiting for good.)
+		if (disable_for_reduced_motion && checkReducedMotion()) {
+			clearTimeout(onend_timer);
+			if (onend) onend_timer = setTimeout(() => onend?.());
+			return;
+		}
 
 		// Clean up any previous continuous effect
 		cleanup();
@@ -637,16 +645,12 @@
 		}
 	}
 
+	// Only `active` drives this. fire() reads every option prop, and a change to
+	// one of them used to rerun the effect, whose cleanup stopped a running
+	// cannon or rain without firing it again.
 	$effect(() => {
-		if (active && !was_active) {
-			fire();
-		} else if (!active && was_active) {
-			cleanup();
-		}
-		was_active = active;
-
-		return () => {
-			cleanup();
-		};
+		if (!active) return;
+		untrack(fire);
+		return cleanup;
 	});
 </script>

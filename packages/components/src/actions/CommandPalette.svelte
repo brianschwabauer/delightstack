@@ -55,16 +55,23 @@
 	}
 
 	/**
-	 * Registry of mounted palettes so only one responds to the global shortcut:
-	 * the topmost open palette, or the most recently mounted one when none are open
+	 * Registry of mounted palettes so only one responds to a shortcut press: of
+	 * the palettes that shortcut opens, the topmost open one, or the most
+	 * recently mounted one when none are open
 	 */
-	let paletteRegistry: Array<{ isOpen: () => boolean }> = [];
+	let paletteRegistry: Array<{
+		isOpen: () => boolean;
+		matches: (event: KeyboardEvent) => boolean;
+	}> = [];
 
-	function activePalette() {
-		for (let i = paletteRegistry.length - 1; i >= 0; i--) {
-			if (paletteRegistry[i].isOpen()) return paletteRegistry[i];
+	function activePalette(event: KeyboardEvent) {
+		// Only palettes with this shortcut: counting every palette let one mounted
+		// later with another shortcut, or none, leave this one's dead
+		const candidates = paletteRegistry.filter((palette) => palette.matches(event));
+		for (let i = candidates.length - 1; i >= 0; i--) {
+			if (candidates[i].isOpen()) return candidates[i];
 		}
-		return paletteRegistry[paletteRegistry.length - 1];
+		return candidates[candidates.length - 1];
 	}
 
 	/** Represents a segment of text with optional highlight */
@@ -260,7 +267,7 @@
 </script>
 
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { fade, scale } from 'svelte/transition';
 	import { focusTrap, preloadFocusTrap, ripple } from '@delightstack/utilities';
 	import { portal } from './Portal.svelte';
@@ -444,6 +451,38 @@
 		keyboard_nav = true;
 	});
 
+	/** Where focus was when the palette opened, before its input takes it */
+	let opener: Element | null = null;
+	/** Whether this open's focus trap was made (focus-trap loads on first use) */
+	let trapped = false;
+	// Before the palette renders, so a trap made as it mounts (focus-trap already
+	// loaded) finds `trapped` reset and the opener noted
+	$effect.pre(() => {
+		if (!open) return;
+		untrack(() => {
+			opener = document.activeElement;
+			trapped = false;
+		});
+	});
+
+	/** The trap notes the focused element as it activates, which is after the input
+	 * took focus when focus-trap was still loading: focus goes back to the opener */
+	function returnFocusTarget(noted: HTMLElement | SVGElement) {
+		return opener instanceof HTMLElement && opener !== document.body ? opener : noted;
+	}
+
+	/** A palette closed before focus-trap loaded had no trap to give focus back,
+	 * which would leave it on <body>: it goes back to the opener here */
+	function returnFocusWithoutTrap() {
+		return () => {
+			if (trapped) return;
+			const active = document.activeElement;
+			if (active && active !== document.body) return;
+			if (opener instanceof HTMLElement && opener !== document.body && opener.isConnected)
+				opener.focus();
+		};
+	}
+
 	// Focus input when opened; reset the query when closed (close() covers the
 	// internal paths — this also catches the parent flipping `open` externally)
 	$effect(() => {
@@ -475,11 +514,15 @@
 	// Global shortcut listener (only the active palette in the registry responds)
 	const parsed_shortcut = $derived(shortcut ? parseShortcut(shortcut) : undefined);
 	$effect(() => {
-		const registration = { isOpen: () => open };
+		const registration = {
+			isOpen: () => open,
+			matches: (e: KeyboardEvent) =>
+				!!parsed_shortcut && matchesShortcut(e, parsed_shortcut),
+		};
 		paletteRegistry.push(registration);
 		function handleGlobalKeydown(e: KeyboardEvent) {
-			if (!parsed_shortcut || !matchesShortcut(e, parsed_shortcut)) return;
-			if (activePalette() !== registration) return;
+			if (!registration.matches(e)) return;
+			if (activePalette(e) !== registration) return;
 			e.preventDefault();
 			open = !open;
 		}
@@ -506,6 +549,10 @@
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
+		// Keys an IME composes with (Enter confirms, Escape cancels) are its own;
+		// Safari's confirming Enter comes after compositionend, so only keyCode 229
+		// shows it
+		if (e.isComposing || e.keyCode === 229) return;
 		// Escape must work even with zero results (e.g. a query nothing matches)
 		if (e.key === 'Escape') {
 			if (e.defaultPrevented || (overlay && !overlay.isTop())) return;
@@ -600,7 +647,10 @@
 			allowOutsideClick: true,
 			returnFocusOnDeactivate: true,
 			initialFocus: false,
+			oninit: () => (trapped = true),
+			setReturnFocus: returnFocusTarget,
 		})}
+		{@attach returnFocusWithoutTrap}
 		use:portal>
 		<div class="input-wrapper">
 			<!-- Search icon -->
@@ -629,6 +679,7 @@
 				aria-controls={listbox_id}
 				aria-activedescendant={active_descendant_id}
 				aria-autocomplete="list"
+				enterkeyhint="go"
 				onkeydown={handleKeydown} />
 			{#if is_executing}
 				<div class="spinner">
@@ -927,9 +978,11 @@
 		&.selected::before {
 			opacity: 0.06;
 		}
-		&:hover:not(.disabled)::before {
-			opacity: 0.06;
-			transition-duration: 0ms;
+		@media (hover: hover) {
+			&:hover:not(.disabled)::before {
+				opacity: 0.06;
+				transition-duration: 0ms;
+			}
 		}
 
 		&.first-in-group {

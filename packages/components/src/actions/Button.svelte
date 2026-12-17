@@ -256,6 +256,18 @@
 		'000': '0.6875rem',
 	};
 
+	/**
+	 * The wrapper's inline style: the app's `style`, then a `size`'s font. Joined
+	 * as one string rather than a `style:font-size` directive, which strips the
+	 * property from `style` even while it is null, so an unsized button dropped an
+	 * app's own font-size.
+	 */
+	const wrapper_style = $derived.by(() => {
+		if (resolvedSize === undefined) return style;
+		const font = SIZE_FONTS[resolvedSize] ?? `var(--font-size-${resolvedSize})`;
+		return [style, `font-size: ${font}`].filter(Boolean).join('; ');
+	});
+
 	let dropdownActive = $state(false);
 	let dropdownTrigger = $state(undefined as undefined | HTMLElement);
 	let menuActive = $state(false);
@@ -484,10 +496,7 @@
 	class:option={isOption}
 	class:error={resolvedError}
 	class:is-loading={isLoading}
-	{style}
-	style:font-size={resolvedSize === undefined
-		? null
-		: (SIZE_FONTS[resolvedSize] ?? `var(--font-size-${resolvedSize})`)}
+	style={wrapper_style}
 	{@attach tooltip(expanded ? '' : tooltip_message)}>
 	{#if badge}
 		<div class="badge" class:dot={badge === true}>
@@ -970,10 +979,12 @@
 			--color-bg: var(--color-bg-selected, var(--color-bg-active)) !important;
 			--color-text: var(--color-text-selected, var(--color-text-active)) !important;
 			/* Already selected: hovering it shouldn't fade back to the hover tint. */
-			> :is(button, a):hover:not(:disabled):not([aria-disabled='true']):not(
-					[aria-busy='true']
-				) {
-				background-color: var(--color-bg);
+			@media (hover: hover) {
+				> :is(button, a):hover:not(:disabled):not([aria-disabled='true']):not(
+						[aria-busy='true']
+					) {
+					background-color: var(--color-bg);
+				}
 			}
 		}
 		&.full-width {
@@ -1200,14 +1211,18 @@
 			   interaction — gate :hover/:active on :not([aria-busy='true']) so it
 			   behaves like a disabled control (aria-busy is set whenever isLoading,
 			   covering anchors and prop/form-driven loading that aren't :disabled). */
-			&:hover:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']) {
-				background-color: var(--color-bg-active);
-				color: var(--color-text-active);
-				border: var(--button-border-active);
-				text-decoration: none;
-				transition:
-					translate 200ms ease,
-					scale 200ms ease;
+			/* Hover only where a pointer hovers: on touch, the tap's emulated hover
+			   stuck the tint on the button after the finger lifted. */
+			@media (hover: hover) {
+				&:hover:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']) {
+					background-color: var(--color-bg-active);
+					color: var(--color-text-active);
+					border: var(--button-border-active);
+					text-decoration: none;
+					transition:
+						translate 200ms ease,
+						scale 200ms ease;
+				}
 			}
 			/* The press recedes by the depth a 100px perspective gives a 2–10px
 			   push away (more for small buttons), drawn as a flat scale:
@@ -1508,9 +1523,13 @@
 		/* Grouped attached: border-radius adjustments and border merging */
 		&.group-h,
 		&.group-v {
-			&:hover,
 			&:focus-within {
 				z-index: 1;
+			}
+			@media (hover: hover) {
+				&:hover {
+					z-index: 1;
+				}
 			}
 		}
 		/* Solid attached groups get one deliberate divider at every join. The
@@ -1705,10 +1724,6 @@
 					outline: solid 2px white;
 					outline-offset: 1px;
 				}
-				&:hover:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']) {
-					transition: none;
-				}
-				&:hover:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']),
 				&:focus-visible:not(:disabled):not(
 						[aria-disabled='true']:not([aria-busy='true'])
 					) {
@@ -1716,6 +1731,16 @@
 					background-color: rgba(0, 0, 0, 0.9);
 					@supports (backdrop-filter: blur(10px)) {
 						background-color: rgba(0, 0, 0, 0.75);
+					}
+				}
+				@media (hover: hover) {
+					&:hover:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']) {
+						transition: none;
+						color: rgba(255, 255, 255, 1);
+						background-color: rgba(0, 0, 0, 0.9);
+						@supports (backdrop-filter: blur(10px)) {
+							background-color: rgba(0, 0, 0, 0.75);
+						}
 					}
 				}
 				&::before {

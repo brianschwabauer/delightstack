@@ -82,6 +82,9 @@
 		systemPrefersDark =
 			window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
 	}
+	// With auto turned off, a toggle that starts on it (the default, with nothing
+	// stored) starts on light instead
+	untrack(() => adopt(theme));
 
 	/** Icon transitions stay off until after the first paint */
 	let ready = $state(false);
@@ -276,10 +279,12 @@
 				border-radius: calc(var(--radius-lg, 8px) * var(--squircle-ratio, 2));
 			}
 		}
-		&:hover {
-			background-color: rgb(from currentColor r g b / 0.08);
-			/* Snap the tint in on hover; the base rule eases it back out on leave. */
-			transition: translate 200ms ease;
+		@media (hover: hover) {
+			&:hover {
+				background-color: rgb(from currentColor r g b / 0.08);
+				/* Snap the tint in on hover; the base rule eases it back out on leave. */
+				transition: translate 200ms ease;
+			}
 		}
 		&:active {
 			translate: 0px 1px clamp(-10px, calc(0.2em - 12px), -2px);

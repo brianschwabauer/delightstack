@@ -3,8 +3,8 @@
 /**
  * An alert is a modal question: the keyboard has to be in it the moment it opens, on the
  * least destructive answer (the ARIA alertdialog pattern), and back on whatever opened it
- * once it is answered. `Modal` leaves focus where it was on open (`initial_focus` defaults
- * to `false`), so `Alert` names its Cancel button.
+ * once it is answered (or near where it was, when the answer took the opener away).
+ * `Modal` would focus the dialog itself, so `Alert` names its Cancel button.
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync } from 'svelte';
@@ -78,5 +78,21 @@ describe('Alert focus', () => {
 		expect(await answer).toBe(false);
 		await settle();
 		expect(document.activeElement).toBe(trigger);
+	});
+
+	// An alert that deleted the row its opener sat in dropped focus on <body>.
+	it('focuses the control after the opener when the answer took the opener away', async () => {
+		document.body.innerHTML =
+			'<button id="first">First</button><div id="row"><button id="opener">Delete row</button></div><button id="next">Next row</button>';
+		document.getElementById('opener')!.focus();
+		const answer = alert({ message: 'Delete this row?', continue_text: 'Delete' });
+		await settle();
+		await settle();
+		expect(document.activeElement).toBe(buttonNamed('Cancel'));
+		document.getElementById('row')!.remove();
+		buttonNamed('Delete')!.click();
+		expect(await answer).toBe(true);
+		await settle();
+		expect(document.activeElement?.id).toBe('next');
 	});
 });

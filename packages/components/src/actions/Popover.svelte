@@ -216,7 +216,10 @@
 			shiftY = 0;
 			flipped = false;
 			fitHeight = undefined;
-			tick().then(() => (shown = true));
+			// Closed again before the tick: stay hidden
+			tick().then(() => {
+				if (untrack(() => opened)) shown = true;
+			});
 		} else {
 			shown = false;
 		}
@@ -610,7 +613,9 @@
 					window.innerHeight - VIEWPORT_MARGIN - popRect.height - baseTop,
 				);
 				shiftY = resolved.shift;
-				shiftX = 0;
+				// Too wide for either side of the target (a phone): over the
+				// target rather than off screen
+				shiftX = fitShift(popRect.left - shiftX, popRect.width, window.innerWidth);
 				arrowY = `${resolved.arrow - ARROW_SIZE / 4}px`;
 				arrowX = '';
 				cornerRadii = cornerOverrides(
@@ -627,7 +632,9 @@
 			shiftY = 0;
 		} else {
 			shiftY = fitShift(popRect.top - shiftY, popRect.height, window.innerHeight);
-			shiftX = 0;
+			// Too wide for either side of the target (a phone): over the target
+			// rather than off screen
+			shiftX = fitShift(popRect.left - shiftX, popRect.width, window.innerWidth);
 		}
 
 		// Hit box for hover popovers
@@ -968,6 +975,9 @@
 	 */
 	function onEscapeKeyDown(e: KeyboardEvent) {
 		if (e.key !== 'Escape' || e.defaultPrevented || !untrack(() => opened)) return;
+		// The panel listens too, so the prop is checked here, not only where the
+		// trigger's listener is added
+		if (!close_on_escape_key) return;
 		opened = false;
 		forcedOpened = false;
 		e.preventDefault();
@@ -995,10 +1005,10 @@
 
 	/** Handles when the trigger element is no longer in focus and thus should be closed (if open) */
 	function onRefElementBlur(e: FocusEvent) {
-		if (!ref_element) return;
-		ref_element.removeEventListener('blur', onRefElementBlur);
-		ref_element.removeEventListener('keyup', onRefElementKeyUp);
-		ref_element.removeEventListener('keydown', onEscapeKeyDown);
+		const trigger = e.currentTarget as HTMLElement;
+		trigger.removeEventListener('blur', onRefElementBlur);
+		trigger.removeEventListener('keyup', onRefElementKeyUp);
+		trigger.removeEventListener('keydown', onEscapeKeyDown);
 		if (untrack(() => forcedOpened)) return;
 		if (!untrack(() => opened)) return;
 		opened = false;
@@ -1006,66 +1016,75 @@
 
 	/** Handles when the trigger element is focused. If so, the panel will be opened if open_on_focus is true */
 	function onRefElementFocus(e: FocusEvent) {
-		if (!ref_element) return;
-		ref_element.addEventListener('blur', onRefElementBlur);
+		const trigger = e.currentTarget as HTMLElement;
+		trigger.addEventListener('blur', onRefElementBlur);
 		if (close_on_escape_key) {
-			ref_element.addEventListener('keyup', onRefElementKeyUp);
-			ref_element.addEventListener('keydown', onEscapeKeyDown);
+			trigger.addEventListener('keyup', onRefElementKeyUp);
+			trigger.addEventListener('keydown', onEscapeKeyDown);
 		}
 		if (untrack(() => forcedOpened)) return;
 		if (untrack(() => opened)) return;
 		portalOpened = true;
 		tick().then(() => {
-			// Delay opening the popover by a frame so the the animation in effect will work
-			opened = true;
+			// Delay opening the popover by a frame so the the animation in effect will work.
+			// A trigger that lost focus in the meantime has nothing to open for.
+			if (document.activeElement === trigger) opened = true;
 		});
 	}
 
 	// Add event listeners when the ref_element is set
 	$effect(() => {
-		if (!ref_element || (!open_on_hover && !open_on_click && !open_on_focus)) return;
+		// The element they are added to, so cleanup takes them off that one even
+		// after ref_element has moved on to another trigger
+		const trigger = ref_element;
+		if (!trigger || (!open_on_hover && !open_on_click && !open_on_focus)) return;
 		stopListeners();
 		if (open_on_hover) {
-			ref_element.addEventListener('mouseenter', onRefElementMouseEnter);
+			trigger.addEventListener('mouseenter', onRefElementMouseEnter);
 		} else {
-			ref_element.removeEventListener('mouseenter', onRefElementMouseEnter);
+			trigger.removeEventListener('mouseenter', onRefElementMouseEnter);
 		}
 		if (open_on_click) {
-			ref_element.addEventListener('click', onRefElementClick);
-			ref_element.addEventListener('pointerup', onRefElementPointerUp);
+			trigger.addEventListener('click', onRefElementClick);
+			trigger.addEventListener('pointerup', onRefElementPointerUp);
 		} else {
-			ref_element.removeEventListener('click', onRefElementClick);
+			trigger.removeEventListener('click', onRefElementClick);
 		}
 		if (open_on_focus) {
-			ref_element.addEventListener('focus', onRefElementFocus);
+			trigger.addEventListener('focus', onRefElementFocus);
 			// Only a trigger that isn't focusable yet gets a tabindex, and only that
 			// one is taken away again: an author's own tabindex stays put
-			if (!ref_element.hasAttribute('tabindex')) {
-				ref_element.tabIndex = 0;
-				tabindex_owner = ref_element;
+			if (!trigger.hasAttribute('tabindex')) {
+				trigger.tabIndex = 0;
+				tabindex_owner = trigger;
 			}
 		} else {
 			if (close_on_escape_key) {
-				ref_element.addEventListener('keyup', onRefElementKeyUp);
-				ref_element.addEventListener('keydown', onEscapeKeyDown);
+				trigger.addEventListener('keyup', onRefElementKeyUp);
+				trigger.addEventListener('keydown', onEscapeKeyDown);
 			} else {
-				ref_element.removeEventListener('keyup', onRefElementKeyUp);
-				ref_element.removeEventListener('keydown', onEscapeKeyDown);
+				trigger.removeEventListener('keyup', onRefElementKeyUp);
+				trigger.removeEventListener('keydown', onEscapeKeyDown);
 			}
-			ref_element.removeEventListener('focus', onRefElementFocus);
-			if (tabindex_owner === ref_element) {
-				ref_element.removeAttribute('tabindex');
+			trigger.removeEventListener('focus', onRefElementFocus);
+			if (tabindex_owner === trigger) {
+				trigger.removeAttribute('tabindex');
 				tabindex_owner = undefined;
 			}
 		}
 		refListeners.push(
-			() => ref_element?.removeEventListener('mouseenter', onRefElementMouseEnter),
-			() => ref_element?.removeEventListener('click', onRefElementClick),
-			() => ref_element?.removeEventListener('pointerup', onRefElementPointerUp),
-			() => ref_element?.removeEventListener('focus', onRefElementFocus),
-			() => ref_element?.removeEventListener('blur', onRefElementBlur),
-			() => ref_element?.removeEventListener('keyup', onRefElementKeyUp),
-			() => ref_element?.removeEventListener('keydown', onEscapeKeyDown),
+			() => trigger.removeEventListener('mouseenter', onRefElementMouseEnter),
+			() => trigger.removeEventListener('click', onRefElementClick),
+			() => trigger.removeEventListener('pointerup', onRefElementPointerUp),
+			() => trigger.removeEventListener('focus', onRefElementFocus),
+			() => trigger.removeEventListener('blur', onRefElementBlur),
+			() => trigger.removeEventListener('keyup', onRefElementKeyUp),
+			() => trigger.removeEventListener('keydown', onEscapeKeyDown),
+			() => {
+				if (tabindex_owner !== trigger) return;
+				trigger.removeAttribute('tabindex');
+				tabindex_owner = undefined;
+			},
 		);
 		return () => stopListeners();
 	});
@@ -1111,6 +1130,25 @@
 		popoverIndex = highestIndex + 1;
 	});
 
+	/**
+	 * Where the panel is portaled, picked as it opens. CSS anchor positioning
+	 * only takes a trigger inside a fixed or absolute element when that element
+	 * comes before the panel in the document: with the trigger in such an
+	 * element appended to <body> after `.portals` (a toolbar or a dialog
+	 * portaled to <body> once a popover had opened), the panel lost its anchor
+	 * and dropped to the bottom of the page. So the panel goes to the end of
+	 * <body> when the trigger sits after `.portals`, and into `.portals`
+	 * otherwise.
+	 */
+	function portalMount(): HTMLElement | string {
+		const ref = untrack(() => ref_element);
+		const portals = document.querySelector('.portals');
+		if (!ref || !portals || portals.contains(ref)) return '.portals';
+		return portals.compareDocumentPosition(ref) & Node.DOCUMENT_POSITION_FOLLOWING
+			? document.body
+			: '.portals';
+	}
+
 	// focus-trap loads on first use; warm it while the page is idle so the
 	// first open traps focus in the same frame
 	onMount(() => {
@@ -1144,8 +1182,20 @@
 				// Hover- and focus-opened popovers are peeks, not dialogs: they must
 				// never take focus away from where the user is working (a tooltip
 				// that grabs the caret mid-typing is the classic bug).
-				enabled: !open_on_focus && !open_on_hover,
-				initialFocus: disable_initial_focus ? false : undefined,
+				// Off as soon as it closes, not when its outro ends: a trap left up
+				// for the outro pulled focus back from wherever the closing click
+				// put it. Reopened mid-outro, the trap comes back once the panel is
+				// no longer inert, so it focuses the first item, not the panel.
+				enabled: opened && !open_on_focus && !open_on_hover,
+				// A menu that marks its current choice (a ListItem's `active`) opens on
+				// it, as a native select does; otherwise the trap's default, the first
+				// control
+				initialFocus: disable_initial_focus
+					? false
+					: () =>
+							popoverElement?.querySelector<HTMLElement>(
+								'[aria-current]:not([aria-current="false"])',
+							) ?? undefined,
 				clickOutsideDeactivates: (e) => {
 					if ((e as MouseEvent).button === 2) return false; // Ignore right clicks
 					if (!close_on_outside_click) return false;
@@ -1160,6 +1210,15 @@
 				},
 				escapeDeactivates: false,
 				returnFocusOnDeactivate: true,
+				// Focus goes back to the trigger, unless closing put it on something
+				// else outside: the field a click outside landed in, or what a menu
+				// item focused
+				setReturnFocus: (noted) => {
+					const focused = document.activeElement;
+					const moved_out =
+						!!focused && focused !== document.body && !popoverElement?.contains(focused);
+					return moved_out ? false : noted;
+				},
 				allowOutsideClick: true,
 				onDeactivate: () => {
 					if (opened) opened = false;
@@ -1266,7 +1325,7 @@
 
 {#if strategy === 'fixed'}
 	{#if portalOpened}
-		<Portal id="portal_{id}">{@render popover()}</Portal>
+		<Portal id="portal_{id}" target={portalMount()}>{@render popover()}</Portal>
 	{/if}
 {:else}
 	{@render popover()}
@@ -1354,7 +1413,9 @@
 				--_list-inset: 6px;
 				--_menu-corner: min(
 					calc(var(--_radius) * var(--squircle-ratio, 2)),
-					calc((var(--_list-row) - var(--_list-inset) - 1px) / 2 + var(--_list-inset) + 1px)
+					calc(
+						(var(--_list-row) - var(--_list-inset) - 1px) / 2 + var(--_list-inset) + 1px
+					)
 				);
 				border-radius: var(--_menu-corner);
 			}

@@ -84,6 +84,9 @@
 		/** The ID of the element. @defaults to a random ID */
 		id = propId,
 
+		/** What the group is for, read by screen readers ("Text alignment") */
+		'aria-label': aria_label = undefined as string | undefined,
+
 		/** Specifies a custom class name for the container element */
 		class: class_name = '',
 
@@ -149,6 +152,7 @@
 	class:attached={attached && !is_selectable}
 	class:selectable={is_selectable}
 	role="group"
+	aria-label={aria_label}
 	style:display="inline-flex"
 	style:align-items="stretch"
 	style:flex-direction={orientation === 'vertical' ? 'column' : 'row'}

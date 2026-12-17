@@ -119,4 +119,37 @@ describe('CommandPalette shortcut', () => {
 		press('k', { metaKey: true, code: 'KeyK' }, document);
 		expect(input()).toBeNull();
 	});
+
+	for (const [label, later] of [
+		['another shortcut', 'shift+mod+p'],
+		['no shortcut', false],
+	] as const) {
+		it(`still opens when a palette with ${label} mounts after it`, () => {
+			render({ commands, placeholder: 'First' });
+			render({ commands, placeholder: 'Second', shortcut: later });
+			press('k', { ctrlKey: true, code: 'KeyK' }, document);
+			expect(input()?.placeholder).toBe('First');
+		});
+	}
+});
+
+describe('CommandPalette input', () => {
+	it('asks the keyboard for a Go key', () => {
+		render({ open: true, commands: [command('New', 'File')] });
+		expect(input()!.getAttribute('enterkeyhint')).toBe('go');
+	});
+
+	it('leaves an Enter that confirms a composition to the IME', () => {
+		let ran = 0;
+		render({
+			open: true,
+			commands: [{ id: 'New', title: 'New', onselect: () => void ran++ }],
+		});
+		press('Enter', { isComposing: true });
+		press('Enter', { keyCode: 229 });
+		expect(ran).toBe(0);
+		expect(input()).not.toBeNull();
+		press('Enter');
+		expect(ran).toBe(1);
+	});
 });
