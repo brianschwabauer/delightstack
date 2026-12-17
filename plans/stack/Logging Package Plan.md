@@ -1,5 +1,26 @@
 # @delightstack/logging — Design Spec
 
+## Status check (2026-12-16)
+
+Not built yet. Four apps set up Sentry on their own, with the official SDKs:
+
+| App | SDK |
+|---|---|
+| aquillity | `@sentry/sveltekit` and `@sentry/cloudflare` |
+| scoopline | `@sentry/sveltekit` and `@sentry/cloudflare` |
+| markable | `@sentry/sveltekit` |
+| delightwrite | `@sentry/cloudflare` |
+
+aquillity and scoopline also each have their own `$lib/server/log.ts`.
+
+To revisit: this spec's `sentrySink` posts to Sentry with plain `fetch`. The
+apps chose the SDKs for tracing and `withSentry` wrapping, which a fetch sink
+doesn't replace. Options: the sink hands events to the SDK when the app has
+one (`Sentry.captureException`), and falls back to fetch when it doesn't; or
+logging leaves Sentry to the SDK and only adds structured logs and request
+ids. The app wiring plan's `createErrorHandler({ capture })` is where either
+one plugs in.
+
 ## Why this package exists
 
 Nothing in the stack is observable today. Auth sign-ins, Stripe webhook

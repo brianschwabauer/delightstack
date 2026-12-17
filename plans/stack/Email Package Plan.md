@@ -1,5 +1,32 @@
 # @delightstack/email — Design Spec
 
+## Status check (2026-12-16)
+
+Not built yet. Eight apps send email, in four ways:
+
+| How | Apps |
+|---|---|
+| `send_email` binding | flashcards, markable, mail, showandtour.com, brianschwabauer |
+| Cloudflare Email Sending REST API | aquillity (one `cf-email.ts` shared by auth mail and queue consumers) |
+| Resend | foreverfamily, scoopline, showandtour.com |
+| SendGrid | mail |
+
+The drivers below cover all four. Decisions to revisit before building:
+
+1. **Inbound mail.** "Send-only" was the plan. Since then aquillity, markable and
+   mail have each built inbound handling: a Worker `email` handler, parsing,
+   threading replies by `Reply-To`, forwarding unfiled mail. The support desk
+   plan needs that too. Keep email send-only and put inbound in support, or add
+   an inbound module here?
+2. **REST API driver.** aquillity sends through the REST endpoint, not the
+   binding. That works from any Worker and allows `In-Reply-To`/`References`
+   headers. Add a `cloudflareApiDriver` beside `cloudflareDriver`?
+3. **Templates.** aquillity renders Svelte templates; markable writes plain
+   TypeScript renderers. Svelte components stay the plan; markable migrates.
+4. **Reserved test domains.** aquillity skips sends to RFC 2606/6761 domains
+   (`example.com`, `.test`) as delivered, so seeded accounts never bounce. Make
+   that a default in every driver.
+
 ## Why this package exists
 
 Delightstack cannot ship a working product without email. Auth already needs it

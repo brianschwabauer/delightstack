@@ -1,5 +1,22 @@
 # @delightstack/jobs — Design Spec
 
+## Status check (2026-12-16)
+
+Not built yet. What the apps do instead:
+
+| App | Today |
+|---|---|
+| aquillity | Cloudflare Queues consumers, cron triggers, `setAlarm` in 3 files |
+| scoopline | Queues and cron triggers |
+| delightwrite | cron triggers, `setAlarm` in 4 files |
+| mail, markable | `setAlarm` in 2 files each |
+| showandtour.com | `setAlarm` in 1 file |
+
+The DO-alarm engine below still fits the alarm cases. To revisit: two apps
+already use Cloudflare Queues for fan-out work. Should jobs offer a Queues
+driver behind the same `enqueue`, or should those apps keep Queues and adopt
+jobs only for scheduled and retried work?
+
 ## Why this package exists
 
 Every real product needs work that happens *outside* a request: send the digest
