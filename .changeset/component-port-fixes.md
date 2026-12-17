@@ -1,0 +1,92 @@
+---
+'@delightstack/components': minor
+'@delightstack/utilities': minor
+---
+
+Fixes found while porting the components to Solid:
+
+- `onFocusWithin` reports focus moving in and out again (its delayed check ran without the element), and a check still pending at cleanup no longer runs.
+- `tooltip` stays on screen with the new text when its message changes while it shows, and a pending show finishes with the new text.
+- `onDragDropFile` keeps every file of a drop that mixes files and folders. The items were read after an await, when the browser had already emptied them.
+- `truncateText` shows text within the limit whole (the middle mode repeated it), cuts an odd limit to exactly that many characters, and starts from the full text when it runs again with new options.
+- Form: `data` and the submit are reactive when the app passes a plain object or no data at all. The form sets `novalidate` and reports native constraints (`required`, `type="email"`) as its own errors instead of the browser's popup.
+- ButtonGroup takes an `aria-label` for its group.
+- Popover: `close_on_escape_key={false}` keeps it open on Escape. Listeners and the tabindex it added are removed from the trigger they were added to, and a popover closed (or a focus that left) before its opening tick no longer shows.
+- ThemeToggle with `disable_auto` starts on light or dark instead of auto.
+- Alert calls `oncancel` once per cancel. Cancel, the backdrop and Escape each fired it more than once, and an app closing the alert no longer counts as a cancel.
+- Modal morphs out of `transition_target` on every open, not only the first.
+- CommandPalette returns focus to its opener when it closes before focus-trap has loaded.
+- ContextMenu closes on Escape when focus is outside the menu (after a right-click).
+- Select: arrow keys skip disabled options, picking an option keeps focus on the trigger, and the field is marked touched only after the pick is committed.
+- Radio, Range, Input, Checkbox, Toggle, Rating and Select read their Form value during the first render, so the server HTML already shows it. A checked radio, a slider, a filled field's label, a checkmark and a switch no longer animate into place on load.
+- Range: a vertical slider takes the room it draws in instead of overflowing.
+- Toggle with `label_position="start"` puts the label before the switch.
+- Input: a mask shows each typed key once, keeps the caret after a key typed mid-value, and Backspace over a literal removes the digit before it. The chip field asks the keyboard for an Enter key (Android showed "Next", which moved focus without a keydown) and reads a comma from the inserted text, so Android keyboards, pastes and IME input end a chip too.
+- Fieldset: a grid's columns shrink with the fieldset (`minmax(0, 1fr)`). A collapsible legend presses and ripples, and "Show more" hands focus to the legend instead of dropping it.
+- Steps dims a chevron pager that has nothing more to scroll. The rule never matched Button's inner button.
+- Pagination: the page buttons are keyed, so focus stays on the clicked page. At phone width the page size and info wrap onto their own lines and Prev and Next shrink to their arrows.
+- Button keeps an app's `style` font-size when it has no `size`. The size directive stripped it, which dropped Pagination's page-size font.
+- Breadcrumbs: the current crumb ellipsizes instead of the trail overflowing.
+- BottomSheet: a press holds the sheet still mid-move instead of fighting the drag, and a sheet pressed while closing finishes closing.
+- Ripples and pressed states for Rating stars, chip remove buttons (Input, Select), Select's clear button, FileUpload's remove button, Code's copy button, Toast's close button, interactive Avatars, AvatarGroup's "+N" and avatar links, DiffViewer's "Show unchanged lines" bar, and the Toggle track (which also gets a hover tint).
+- Table: rows whose group value is blank join "Other" instead of heading a group with an empty label. The export button and menu, group headers, the row expander and boolean cells get hover, press and ripple.
+- TableCellEditor commits a second edit when it stays open after the first (Enter on the last row), and its boolean toggle gets hover, press and ripple.
+- QR: the `downloadable` prop is gone. It rendered nothing since the built-in button was removed; call `triggerDownload()` instead.
+- Carousel keeps a custom item that has no `src`, `goToSlide` resolves the index the same way the rest of the carousel does, and the slide zoom starts once instead of twice.
+- Corkboard notes get a hover tint, a press and a ripple.
+- Chart: the intro animation plays to the end before its class comes off. With tooltips off the marks are no longer empty tab stops. The legend toggles press, ripple and ease their hover tint out.
+- Tree: the drop marker clears when a drag leaves a row, and Enter or Space from a clicked chevron or checkbox acts on the cursor's row. Rows and the Retry button ripple, Retry gets hover and press, and the chevron's hover tint eases out.
+- SplitPane: arrow keys step past snap points and Home/End reach the minimum and maximum. The expand buttons press and ripple.
+- Accordion: arrow keys skip the headers of an accordion nested inside an item.
+- Panorama: the loading overlay no longer picks up the global `.loading` spinner, the last view change of a drag is reported, and Home during a zoom or a fling lands on the start view. Hotspot markers press and ripple.
+- PDF: scrolling no longer jumps back a page. The toolbar buttons press and ripple.
+- List renders its `id`. ListItem: the menu button is named "More options", link rows close their menu, and a disabled link row doesn't navigate.
+- Video: a source that fails to load (a 404) shows the error overlay, and the chosen speed survives a quality switch. On a short player, taps on the control scrim reach the big play button, an open menu is no longer cut off by the player, and the settings menu is never wider than the player.
+- Gallery: a click on a tile's action button no longer reaches `onclick`, `favorite` stays on its item when an earlier item is dropped, a slider starts on the `slide` it was given, and the play button's label changes to "Pause Slideshow" while it plays.
+- Typewriter: under reduced motion, an `oncomplete` handler that reads state no longer reruns the component's effect until Svelte stops it.
+- Confetti: changing a prop while a cannon or rain runs no longer stops it.
+- Confetti: under reduced motion `onend` still fires. Nothing plays, so it ends at once.
+- Input: an autocomplete field asks the keyboard for an Enter key and ignores Enter while an IME composes. The chip field turns autocapitalize and autocorrect off, spellcheck off unless set, and carries `aria-invalid`, `aria-required`, `aria-describedby` and `aria-busy`. A digits-only mask brings up the numeric keyboard. Removing a focused file keeps focus in the file list. A native form reset puts the starting value back in the field.
+- Select: Space opens the list and picks the highlighted option (a space in a type-ahead stays part of it). Focus leaving closes the list and marks the field touched, also when it passes through without opening. The search field takes focus within the tap, so a phone opens its keyboard, asks for an Enter key and ignores Enter while an IME composes. The trigger carries `aria-required`, and a native form reset goes back to the starting value.
+- Form: a second submit while an async schema validates no longer validates and submits twice.
+- CommandPalette: its shortcut works when another palette with a different shortcut, or none, mounts after it. The input asks for a "Go" key and ignores Enter while an IME composes.
+- Checkbox, Toggle, Radio, RadioGroup, Range, Rating and FileUpload go back to their starting value on a native form reset.
+- Range: a touch drag from the track works (it was cancelled by the page scroll), a swipe that scrolls the page past a slider leaves it alone, a vertical slider drags by touch, a drag commits once, two thumbs on one value can both move off it, and a track press focuses the thumb it moved without a focus ring.
+- Rating: a tap no longer leaves the hover preview showing, and a click focuses the slider instead of a hidden star button.
+- FileUpload: a plain form posts the picked files. The input was emptied after each pick.
+- Toast: a tap no longer expands the stack and pauses the countdowns, and a loading toast no longer picks up the global `.loading` styles.
+- Popover: a click into a field outside an open click popover keeps the focus there (the focus trap pulled it back during the close animation), and reopening it mid-close focuses the first item. A trigger inside a fixed element added after the portals opens its panel beside it, not at the bottom of the page. A left or right popover too wide for a phone shifts to stay on screen.
+- Tabs: a row too long for its container scrolls sideways, with no scrollbar and eased fades at the edges, instead of widening the page, and brings the active tab into view.
+- Steps: a click, Enter or Space on a step keeps focus on that step instead of dropping it to the page.
+- Breadcrumbs: in a narrow container the crumb before the current page truncates first, then folds into the menu, and the current page gives way last.
+- Pagination: with no items the info reads "Showing 0–0 of 0".
+- `truncateText` treats text the app changes later as the new full text. Svelte wrote it to the text node the cut had replaced, so it never showed.
+- Hover styles apply only on devices that hover (`@media (hover: hover)`), so a tap no longer leaves a hover tint behind: Button, CommandPalette, ThemeToggle, Toast, Checkbox, Radio, Fieldset, FileUpload, Input, Select, Range, Tabs, Steps and Pagination.
+- TableCellEditor: the phone keyboard shows a Done key, and a cell with its own suggestions turns off the browser's autofill. A select whose menu opened by typing keeps the typed option highlighted, and a custom editor gets focus when it opens.
+- Table: a shift-click after a sort selects from the row clicked before, wherever the sort moved it. Shrinking the data under a deep virtual scroll shows the rows that are left (it showed none), and a window-scrolled virtual table no longer grows past its rows. The export menu closes on Escape, with focus back on its button, and on a press outside it. The checkbox, grip and expander columns keep their width at phone size (the checkbox column shrank to 12px).
+- Tree: a lazy node whose load brings no children becomes a leaf. A chevron or checkbox click hands focus to the tree instead of leaving it on a hidden button, and after the app closes the branch holding the cursor, the arrow keys go on from the nearest open row instead of the first.
+- ListItem: wrapped text lines up at the start, and link rows show the focus ring.
+- Carousel: shrinking the items past the shown slide shows the last one. Moving on from a PDF slide no longer throws (the slide's own transform was read as a page). Space plays or pauses a video slide that has already loaded, and embeds no longer get `allowfullscreen`.
+- Gallery: the lightbox is a modal dialog (`role="dialog"`, `aria-modal`), and the inline slider a labelled region. A tile's hover shadow and tint snap in and fade out.
+- Image: the fallback icon carries the image's alt text as its label.
+- PDF: a `page` above 1 at load is the page shown. Zooming keeps the reading place, and pages that were still drawing when the zoom changed are drawn again at the new size. The page box asks for a number pad with a Go key, the search box for a Search key, and Enter while an IME composes no longer searches.
+- Video: focus stays in the player after the big Play button goes. The speed and quality menus close on Escape and on Tab, move with the arrow keys, Home and End, and hand focus back to their button after a pick. The big Play button no longer covers an error. A new `src` loads and clears the old error. A tap while the controls are hidden only shows them.
+- AvatarGroup: revealing the hidden avatars from the keyboard keeps focus in the group.
+- Calendar: one tab stop for the days. Time slots wrap below the grid when the calendar is too narrow for both.
+- Chart: the tooltip stays inside the plot. Hiding a series with an index past the data no longer counts toward the visible series.
+- Code: copy does nothing (and doesn't throw) where the Clipboard API is missing.
+- Comparison: a vertical swipe scrolls the page instead of moving the divider. Touch drags it only sideways, a tap places it, and the handle takes a drag in any direction. ArrowUp moves a horizontal divider the same way as ArrowRight, and a vertical comparison sets `aria-orientation`.
+- DiffViewer: a long token (a URL) wraps instead of widening the table.
+- Expand: open content no longer clips the focus rings and shadows at its edges.
+- SplitPane: a collapsed pane is inert, so Tab no longer reaches its links.
+- Timeline: a loose date string ("Jan 10") shows as given instead of with a year the browser made up, and a date-only ISO string shows its own day instead of the day before west of Greenwich. Focus moves to the other scroll button when the focused one goes away.
+- Typewriter types and deletes whole characters, so an emoji, a flag or an accented letter never shows half-typed. Under reduced motion `onstart` fires before `oncomplete`.
+- Hover styles apply only on devices that hover in Table, TableCellEditor, Tree, ListItem, Avatar, AvatarGroup, Calendar, Chart, Code, Comparison, DiffViewer, SplitPane, Timeline, Accordion, Corkboard, Panorama, PDF and Video.
+- Table: an auto-fit (double-click, Enter or Home on a resize handle) reports the width it lands on through `oncolumnresize`. The resize handles carry the column's width (`aria-valuenow`) and minimum (`aria-valuemin`). The export menu moves with ArrowUp, ArrowDown, Home and End, wrapping, and the arrows on its button enter it. The grid is `aria-busy` while it shows its skeleton.
+- TableCellEditor: a number cell asks for the text keyboard, since iOS's decimal pad has no minus key. Picking an option with the pointer saves it and keeps focus in the cell with the menu closed, instead of closing the edit and dropping focus on the page.
+- Tree: collapsing a lazy node while its children load keeps it closed when they arrive and stops the spinner. A second ArrowRight while it loads no longer cancels the open. A tap no longer leaves a row's hover look behind.
+- Select: a tap no longer leaves the highlight on the tapped option. The first arrow key in a panel that just opened steps from the selected option, and an arrow that opens the panel starts on the selected option.
+- Modal: focus moves into the dialog as it opens, onto an element marked `autofocus` or else the dialog itself (no focus ring, no phone keyboard). It stayed on the button behind it.
+- Focus goes somewhere sensible when an overlay, Callout or Toast closes: back to the opener while it can take focus, else where the menu or popover that held the opener sends it, else the nearest control after the opener's place, then before it. A Callout with no opener uses its own place and a Toast the next toast. It fell to `<body>`. The rule is `noteFocusReturn` in `@delightstack/utilities`, and `focusTrap` uses it.
+- `focusTrap` returns focus without a focus ring when a pointer closed the trap (closing the Gallery lightbox by a click, say). Chrome showed one whenever a key had been pressed earlier.
+- Pagination's page-size menu opens on the current size, so the arrow keys go on from there. A ListItem with `active` marks its control `aria-current="true"` (rows with `item_selected` keep `aria-selected` instead), and a click-opened Popover opens on the control marked current.

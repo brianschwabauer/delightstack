@@ -15,7 +15,7 @@
 		{ key: 'role', label: 'Role' },
 	];
 
-	let selectedUsers = $state([]);
+	let selectedUsers = $state.raw([]);
 </script>
 
 <Table data={users} {columns} selectable bind:selected={selectedUsers} />

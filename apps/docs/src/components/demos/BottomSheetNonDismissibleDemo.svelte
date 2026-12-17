@@ -15,7 +15,7 @@
 		<p
 			style="margin: 0 0 1rem; color: color-mix(in oklch, var(--color-text), transparent 35%);">
 			You must complete this action. Dragging down, tapping the backdrop, or pressing
-			Escape will not dismiss this sheet — it only snaps to the smaller size.
+			Escape will not dismiss this sheet; a drag down stops at the smaller size.
 		</p>
 		<Button onclick={() => (open = false)}>Done</Button>
 	</div>

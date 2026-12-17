@@ -144,6 +144,7 @@ Animate the modal from a specific trigger element for a connected spatial experi
 | `max_width` | `string` | `'calc(100vw - 2rem)'` | Maximum width |
 | `max_height` | `string` | `'calc(100svh - 2rem)'` | Maximum height |
 | `transition_target` | `HTMLElement \| Element` | `undefined` | Element to animate from when opening |
+| `initial_focus` | `HTMLElement \| string \| false \| (() => HTMLElement \| string \| false)` | `undefined` | Where focus goes when the modal opens (focus-trap's `initialFocus`); `false` leaves it where it was. By default an element inside that already has focus keeps it, then an `autofocus` element, then the dialog itself |
 | `style` | `string` | `''` | Inline CSS styles |
 | `class` | `string` | `''` | Additional CSS classes |
 | `children` | `Snippet` | `undefined` | Main modal content |
@@ -171,6 +172,7 @@ Animate the modal from a specific trigger element for a connected spatial experi
 - `aria-labelledby` pointing to the title element; without a `title`, pass an `aria-label`
 - The close button is named "Close"
 - Focus trap via `focusTrap` from `@delightstack/utilities` (Tab cycles within modal only)
+- Focus moves into the modal as it opens: to an element marked `autofocus`, otherwise the dialog itself, which reads its name without raising a phone keyboard. On close it goes back to the opener, or near where the opener was when it's gone
 - Escape key dismissal (when `closable` is true). With dialogs, sheets or a command palette stacked, Escape closes only the top one, and an Escape a control inside already handled (a Select closing its dropdown) is left alone
 - Body scroll is locked while the modal is open (`html { overflow: hidden }`)
 - Backdrop has a blur effect for visual depth

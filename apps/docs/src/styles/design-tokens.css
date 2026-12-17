@@ -162,3 +162,21 @@ code {
 	white-space: nowrap;
 	width: 1%;
 }
+
+/*
+ * Code block copy button on touch screens. With no mouse to reveal it on hover,
+ * expressive-code keeps its 2.5rem button showing over the code's top right
+ * corner, and leaves room for it only as a 2rem gap at the end of the first
+ * line: the second line ran under it, and at phone width so did the end of the
+ * first (the import lines on component pages), at any scroll position. The code
+ * starts below the button instead, and the first line needs no gap.
+ */
+@media (hover: none) {
+	.expressive-code .frame pre > code {
+		/* The button sits 0.4rem below the frame's border and is 2.5rem tall */
+		padding-block-start: calc(0.4rem + 2.5rem);
+	}
+	.expressive-code .frame :nth-child(1 of .ec-line) .code {
+		padding-inline-end: var(--ec-codePadInl);
+	}
+}

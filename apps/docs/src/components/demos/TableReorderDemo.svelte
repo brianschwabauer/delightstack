@@ -1,7 +1,7 @@
 <script>
 	import { Table } from '@delightstack/components/display';
 
-	let users = $state([
+	let users = $state.raw([
 		{ rank: 1, name: 'Alice Johnson', role: 'Admin' },
 		{ rank: 2, name: 'Bob Smith', role: 'Editor' },
 		{ rank: 3, name: 'Carol White', role: 'Viewer' },
@@ -16,7 +16,7 @@
 		{ key: 'role', label: 'Role', minWidth: '120px' },
 	];
 
-	let selected = $state([]);
+	let selected = $state.raw([]);
 	let last = $state('—');
 </script>
 

@@ -119,7 +119,7 @@ Enable `selectable` to show checkboxes. Supports shift-click range selection.
 <ComponentPreview code={`<script>
 ${'  '}import { Table } from '@delightstack/components';
 
-${'  '}let selectedUsers = $state([]);
+${'  '}let selectedUsers = $state.raw([]);
 </script>
 
 <Table
@@ -339,7 +339,7 @@ so the checkmarks ride along untouched.
 <ComponentPreview code={`<script>
 ${'  '}import { Table } from '@delightstack/components';
 
-${'  '}let users = $state([
+${'  '}let users = $state.raw([
 ${'  '}${'  '}{ rank: 1, name: 'Alice Johnson', role: 'Admin' },
 ${'  '}${'  '}{ rank: 2, name: 'Bob Smith', role: 'Editor' },
 ${'  '}${'  '}{ rank: 3, name: 'Carol White', role: 'Viewer' },

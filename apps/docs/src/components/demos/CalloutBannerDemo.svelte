@@ -1,14 +1,22 @@
 <script>
+	import { tick } from 'svelte';
 	import { Callout } from '@delightstack/components/feedback';
 
 	let showBanner = $state(true);
 
-	function reset() {
+	let demo_el = $state();
+
+	/** The button goes with the click that brings the banner back: focus moves into it */
+	async function reset(e) {
 		showBanner = true;
+		await tick();
+		demo_el
+			?.querySelector('.callout button')
+			?.focus(e.detail > 0 ? { focusVisible: false } : {});
 	}
 </script>
 
-<div style="display: flex; flex-direction: column; gap: 1rem;">
+<div style="display: flex; flex-direction: column; gap: 1rem;" bind:this={demo_el}>
 	{#if showBanner}
 		<Callout banner dismissible ondismiss={() => (showBanner = false)}>
 			We've updated our privacy policy. Please review the changes.

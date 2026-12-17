@@ -68,6 +68,18 @@ Show a built-in broken-image icon or a custom fallback image when loading fails.
 	<Image client:load src="/missing.jpg" alt="Missing" fallback aspect_ratio="16/9" />
 </ComponentPreview>
 
+### Retry
+
+Set `retry` to try a failed load again before showing the fallback. `true` retries 3 times with exponential backoff (1s, 4s, 9s); a number sets how many retries.
+
+```svelte
+<!-- 3 retries: after 1s, 4s and 9s -->
+<Image src="/photos/flaky.jpg" alt="Flaky" retry fallback aspect_ratio="16/9" />
+
+<!-- 1 retry after 1s -->
+<Image src="/photos/flaky.jpg" alt="Flaky" retry={1} fallback aspect_ratio="16/9" />
+```
+
 ### Responsive srcset
 
 Pass `srcset` and `sizes` for responsive image resolution switching.
@@ -105,6 +117,7 @@ Show a shimmer animation while the image loads (alternative to blur-up placehold
 | `placeholder` | `string` | `undefined` | A small placeholder image URL for blur-up effect |
 | `bg_color` | `string` | `undefined` | Solid background colour painted before any image data arrives (great for SSR; avoids flash of empty box) |
 | `priority` | `boolean` | `false` | Mark as above-the-fold — uses `loading="eager"` + `fetchpriority="high"` |
+| `retry` | `boolean \| number` | `false` | Retry on error: `true` retries 3 times with exponential backoff (1s, 4s, 9s), a number sets the max retry count |
 | `fallback` | `string \| boolean` | `false` | Error fallback: `true` = built-in icon, string = fallback image URL |
 | `srcset` | `string` | `undefined` | Responsive srcset attribute |
 | `sizes` | `string` | `undefined` | Responsive sizes attribute |

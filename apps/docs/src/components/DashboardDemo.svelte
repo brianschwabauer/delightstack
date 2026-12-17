@@ -49,6 +49,7 @@
 	// ── State ──────────────────────────────────────────────────────────
 	const TAB = { overview: 0, orders: 1, team: 2, settings: 3 };
 	let activeTab = $state(TAB.overview);
+	let revenuePeriod = $state('quarter');
 	let sidebarCollapsed = $state(false);
 	let activePage = $state('dashboard');
 	let tablePage = $state(1);
@@ -622,7 +623,12 @@
 				<Breadcrumbs items={breadcrumbs} show_home={false} size="0" />
 			</div>
 			<div class="header-right">
-				<Button icon transparent size="1" onclick={() => (drawerOpen = true)}>
+				<Button
+					icon
+					transparent
+					size="1"
+					aria-label="Notifications"
+					onclick={() => (drawerOpen = true)}>
 					<svg
 						width="20"
 						height="20"
@@ -636,7 +642,12 @@
 						<path d="M13.73 21a2 2 0 0 1-3.46 0" />
 					</svg>
 				</Button>
-				<Button icon transparent size="1" onclick={() => (commandPaletteOpen = true)}>
+				<Button
+					icon
+					transparent
+					size="1"
+					aria-label="Commands"
+					onclick={() => (commandPaletteOpen = true)}>
 					<svg
 						width="20"
 						height="20"
@@ -651,7 +662,12 @@
 					</svg>
 				</Button>
 				<ThemeToggle size="1" />
-				<Button icon transparent size="1" onclick={() => (settingsOpen = true)}>
+				<Button
+					icon
+					transparent
+					size="1"
+					aria-label="Quick settings"
+					onclick={() => (settingsOpen = true)}>
 					<svg
 						width="20"
 						height="20"
@@ -734,10 +750,14 @@
 						<div class="card chart-card chart-wide">
 							<div class="card-header">
 								<h3>Revenue & Expenses</h3>
-								<ButtonGroup size="0" outline>
-									<Button>Month</Button>
-									<Button active>Quarter</Button>
-									<Button>Year</Button>
+								<ButtonGroup
+									size="0"
+									outline
+									bind:value={revenuePeriod}
+									aria-label="Period">
+									<Button value="month">Month</Button>
+									<Button value="quarter">Quarter</Button>
+									<Button value="year">Year</Button>
 								</ButtonGroup>
 							</div>
 							<Chart
@@ -1159,8 +1179,10 @@
 		gap: 0.75rem;
 		font-size: 0.875rem;
 	}
-	.sidebar-nav :global(li:hover button) {
-		color: var(--color-text);
+	@media (hover: hover) {
+		.sidebar-nav :global(li:hover button) {
+			color: var(--color-text);
+		}
 	}
 	.sidebar-nav :global(li.active button) {
 		color: var(--color-action);
@@ -1185,8 +1207,10 @@
 		font-size: 0.875rem;
 		color: var(--color-text-muted);
 	}
-	.sidebar-footer :global(.collapse-btn:hover) {
-		color: var(--color-text);
+	@media (hover: hover) {
+		.sidebar-footer :global(.collapse-btn:hover) {
+			color: var(--color-text);
+		}
 	}
 	.sidebar-footer :global(.collapse-btn svg) {
 		transition: transform 200ms var(--ease-default);
@@ -1588,8 +1612,10 @@
 	}
 
 	@media (max-width: 768px) {
+		/* The sidebar is hidden, so the main column takes the whole width (with
+		   an empty first track, `.main` would land in it and collapse to 0). */
 		.dashboard {
-			grid-template-columns: 0px 1fr;
+			grid-template-columns: 1fr;
 		}
 		.sidebar {
 			display: none;
@@ -1599,6 +1625,42 @@
 		}
 		.page-heading {
 			flex-direction: column;
+		}
+	}
+
+	@media (max-width: 480px) {
+		/* One stat per row: two to a row left each value under its icon */
+		.stats-row {
+			grid-template-columns: 1fr;
+		}
+		/* Room for the breadcrumb trail: icon buttons at the theme toggle's 36px,
+		   tighter spacing, no divider. Every action stays. */
+		.header {
+			gap: 0.5rem;
+		}
+		.header-right {
+			--control-height-ratio: 2.25;
+			gap: 0.25rem;
+		}
+		.header-divider {
+			display: none;
+		}
+		/* The orders toolbar doesn't fit on one line: squeezed into it, Export CSV
+		   and Delete clipped their labels. Search and the status filter share the
+		   first line, and the buttons go under them, on the right. */
+		.table-toolbar {
+			flex-wrap: wrap;
+			> :global(:last-child) {
+				margin-inline-start: auto;
+			}
+		}
+		.table-filters {
+			flex: 1 1 100%;
+			flex-wrap: wrap;
+			justify-content: flex-end;
+			> :global(:nth-child(-n + 2)) {
+				flex: 1 1 9rem;
+			}
 		}
 	}
 </style>

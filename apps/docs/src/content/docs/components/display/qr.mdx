@@ -94,7 +94,6 @@ ${'  '}let qr_ref = $state(undefined);
 | `logo` | `string` | - | Center logo image URL |
 | `logo_size` | `number` | `0.25` | Logo size as a fraction of QR size (0 to 1) |
 | `rounded` | `boolean` | `false` | Round module corners |
-| `downloadable` | `boolean` | `false` | Show a download button |
 | `download_filename` | `string` | `'qr-code'` | Filename for the downloaded PNG (without extension) |
 | `skeleton` | `boolean` | `false` | Show a skeleton while `value` is not yet available; it dismisses itself as soon as the code renders |
 | `id` | `string` | auto | Element ID |
@@ -112,7 +111,6 @@ ${'  '}let qr_ref = $state(undefined);
 ## Accessibility
 
 - SVG element has `role="img"` with an `aria-label` describing the encoded content (e.g., "QR code for https://example.com")
-- Download button has `aria-label="Download QR code as PNG"`
 - Skeleton state has `aria-label="Loading QR code"`
 - A `value` too long for any QR code at the chosen error-correction level shows an error message (`role="alert"`) in place of the code
 - Respects `prefers-reduced-motion` for shimmer animations

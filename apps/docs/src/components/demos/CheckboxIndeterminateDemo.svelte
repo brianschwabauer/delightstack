@@ -17,8 +17,11 @@
 </script>
 
 <div style="display: flex; flex-direction: column; gap: 0.25rem;">
+	<!-- Checked only when every child is: a mixed set shows as indeterminate. (Checked
+	     while mixed, a click from mixed checked everything but the app's value stayed
+	     true, so Svelte kept the click's local `false` and the box drew unchecked.) -->
 	<Checkbox
-		checked={allChecked || someChecked}
+		checked={allChecked}
 		indeterminate={someChecked && !allChecked}
 		onchange={handleParentToggle}
 		label="Select all permissions" />
