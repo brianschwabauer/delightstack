@@ -1,0 +1,86 @@
+---
+title: DatePicker
+description: A field that opens a calendar to pick a date or a date range, with min/max, disabled dates and Form support.
+---
+
+import ComponentPreview from '../../../../components/ComponentPreview.astro';
+import DatePickerBasicDemo from '../../../../components/demos/DatePickerBasicDemo.svelte';
+import DatePickerRangeDemo from '../../../../components/demos/DatePickerRangeDemo.svelte';
+
+## Import
+
+```svelte
+import { DatePicker } from '@delightstack/components';
+```
+
+## Basic Usage
+
+<ComponentPreview code={`<script>
+${'  '}import { DatePicker } from '@delightstack/components';
+
+${'  '}let due = $state();
+</script>
+
+<DatePicker label="Due date" bind:value={due} clearable />`}>
+  <DatePickerBasicDemo client:load />
+</ComponentPreview>
+
+## Examples
+
+### Date Range
+
+With `range`, the value is `[start, end]`. It changes once both ends are picked; a range left half-picked keeps the one it had.
+
+<ComponentPreview code={`<DatePicker label="Check-in – check-out" range bind:value={stay} min={today} clearable />`}>
+  <DatePickerRangeDemo client:load />
+</ComponentPreview>
+
+### In a Form
+
+With a `name`, the picker submits `YYYY-MM-DD` in a hidden input, and a range submits two values under that name, start then end (`formData.getAll('stay')`). Inside a `Form`, `required` blocks an empty submit.
+
+```svelte
+<Form {onsubmit}>
+  <DatePicker label="Start" name="start" required />
+  <DatePicker label="Stay" name="stay" range />
+  <Button type="submit">Save</Button>
+</Form>
+```
+
+## Props
+
+| Prop | Type | Default | Description |
+|------|------|---------|-------------|
+| `value` | `Date \| [Date, Date] \| undefined` | `undefined` | The picked date, or `[start, end]` with `range` (`$bindable()`) |
+| `range` | `boolean` | `false` | Pick a start and an end date |
+| `label` | `string` | — | Floating label |
+| `placeholder` | `string` | — | Shown when nothing is picked |
+| `name` | `string` | — | Name for the hidden input(s) |
+| `required` | `boolean` | `false` | Marks the field; inside a `Form`, an empty value fails validation |
+| `disabled` | `boolean` | `false` | Disables the picker |
+| `error` | `string` | — | Error message below the field |
+| `description` | `string` | — | Text below the field |
+| `min` | `Date` | — | Earliest date that can be picked |
+| `max` | `Date` | — | Latest date that can be picked |
+| `disabled_dates` | `Date[] \| ((date: Date) => boolean)` | `[]` | Dates that can't be picked |
+| `week_starts_on` | `0`–`6` | `1` | First day of the week (0 = Sunday) |
+| `locale` | `string` | — | BCP 47 locale for the shown date and the calendar |
+| `clearable` | `boolean` | `false` | Show a button that clears the date |
+| `size` | `'0' \| '1' \| '2' \| '3'` | `'1'` | Size preset |
+| `dense` | `boolean` | `false` | Compact spacing |
+| `comfortable` | `boolean` | `false` | Relaxed spacing |
+| `filled` | `boolean` | `false` | Filled surface behind the field |
+| `id` | `string` | auto | The trigger's id |
+| `class` | `string` | `''` | Additional CSS classes |
+
+## Events
+
+| Event | Payload | Description |
+|-------|---------|-------------|
+| `onchange` | `{ value }` | A date or a whole range was picked, or the value was cleared |
+
+## Accessibility
+
+- The field is a button with `role="combobox"` and `aria-haspopup="dialog"`; its name is the label plus the picked date.
+- Opening moves focus to the picked day (or today). Arrow keys, Page Up/Down and Home/End move through the calendar, and Enter or Space picks.
+- Escape, or a click outside, closes the calendar and returns focus to the field. Arrow Down or Up on the field opens it.

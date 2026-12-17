@@ -126,6 +126,7 @@ have the exact types. Do not guess prop names.
 - `Radio` / `RadioGroup` — Styled radio buttons, standalone or grouped. Like Range and Rating, a given `value`/`bind:value` wins over Form data (docs: /components/form/radio.md)
 - `Range` — Slider with two-thumb range mode, tick marks, value tooltips (docs: /components/form/range.md)
 - `Rating` — Star rating input with half-star precision, custom icons, read-only mode; `label` names it (docs: /components/form/rating.md)
+- `DatePicker` — Field that opens a Calendar to pick a date or a `range`, with min/max, disabled dates, hidden `YYYY-MM-DD` inputs and Form support (docs: /components/form/date-picker.md)
 - `Select` — Dropdown with search, multi-select chips, groups, async loading (docs: /components/form/select.md)
 - `Toggle` — On/off switch (a native checkbox with `role="switch"`) with slide animation, three-state mode, `parse` validation (docs: /components/form/toggle.md)
 

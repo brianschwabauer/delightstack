@@ -1,4 +1,5 @@
 export { default as Checkbox } from './Checkbox.svelte';
+export { default as DatePicker } from './DatePicker.svelte';
 export { default as Fieldset } from './Fieldset.svelte';
 export type { FieldsetContext } from './Fieldset.svelte';
 export { default as FileUpload } from './FileUpload.svelte';
