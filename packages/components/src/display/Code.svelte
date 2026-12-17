@@ -64,24 +64,28 @@
 	/*  Copy to clipboard                                                  */
 	/* ------------------------------------------------------------------ */
 
-	let copy_state = $state<'idle' | 'copied'>('idle');
+	let copy_state = $state<'idle' | 'copied' | 'failed'>('idle');
 	let copy_timeout = 0;
 
+	/** Shows how the copy went for 2s, then goes back to the copy icon */
+	function showCopyState(state: 'copied' | 'failed') {
+		copy_state = state;
+		if (copy_timeout) clearTimeout(copy_timeout);
+		copy_timeout = setTimeout(() => {
+			copy_state = 'idle';
+		}, 2000) as unknown as number;
+	}
+
 	function handleCopy() {
-		// No Clipboard API outside a secure context (a page over plain http): as
-		// denied, where it threw a TypeError.
+		// No Clipboard API outside a secure context (a page over plain http): as denied
 		const clipboard = navigator.clipboard as Clipboard | undefined;
-		if (!clipboard) return;
+		if (!clipboard) {
+			showCopyState('failed');
+			return;
+		}
 		clipboard.writeText(code).then(
-			() => {
-				copy_state = 'copied';
-				if (copy_timeout) clearTimeout(copy_timeout);
-				copy_timeout = setTimeout(() => {
-					copy_state = 'idle';
-				}, 2000) as unknown as number;
-			},
-			// Denied: the button stays as it was
-			() => {},
+			() => showCopyState('copied'),
+			() => showCopyState('failed'),
 		);
 	}
 
@@ -172,9 +176,27 @@
 					<button
 						type="button"
 						onclick={handleCopy}
-						aria-label={copy_state === 'copied' ? 'Copied' : 'Copy code'}
+						class:failed={copy_state === 'failed'}
+						aria-label={copy_state === 'copied'
+							? 'Copied'
+							: copy_state === 'failed'
+								? "Couldn't copy"
+								: 'Copy code'}
 						{@attach ripple({ zIndex: 1 })}>
-						{#if copy_state === 'copied'}
+						{#if copy_state === 'failed'}
+							<svg
+								width="16"
+								height="16"
+								viewBox="0 0 16 16"
+								fill="none"
+								aria-hidden="true">
+								<path
+									d="M4 4L12 12M12 4L4 12"
+									stroke="currentColor"
+									stroke-width="1.5"
+									stroke-linecap="round" />
+							</svg>
+						{:else if copy_state === 'copied'}
 							<svg
 								width="16"
 								height="16"
@@ -346,6 +368,11 @@
 			&:focus-visible {
 				outline: 2px solid var(--focus-ring-color, var(--color-action, #3b82f6));
 				outline-offset: -2px;
+			}
+
+			/* The copy didn't go through (no clipboard access) */
+			&.failed {
+				color: var(--color-error, light-dark(#dc2626, #f87171));
 			}
 		}
 	}

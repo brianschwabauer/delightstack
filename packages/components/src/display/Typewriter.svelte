@@ -114,6 +114,8 @@
 		active_timeouts = [];
 	}
 
+	/** How long to wait before the next character: longer after a punctuation mark or a line
+	 * break, so the pause comes once the mark is on screen, as a typist's would. */
 	function getCharDelay(char: string, base_speed: number): number {
 		let multiplier = 0.8 + Math.random() * 0.4;
 
@@ -148,8 +150,9 @@
 			return;
 		}
 
-		const { end, character } = characterAt(target, from_index);
-		const char_delay = getCharDelay(character, speed);
+		const { end } = characterAt(target, from_index);
+		const previous = from_index > 0 ? characterAt(target, from_index - 1).character : '';
+		const char_delay = getCharDelay(previous, speed);
 
 		safeTimeout(() => {
 			displayed = target.slice(0, end);
@@ -227,23 +230,49 @@
 		}
 	}
 
-	function startAnimation() {
-		clearAllTimeouts();
-		displayed = '';
-		is_typing = false;
-
-		if (prefers_reduced_motion) {
-			// Show full text immediately for reduced motion. It still starts before it
-			// completes, so a handler pairing the two isn't left waiting for a start.
-			displayed = texts[0] || '';
-			onstart?.();
+	/** Reduced motion: each text appears whole, and stays for `pause_between` before the next. */
+	function swapTexts(text_index: number) {
+		if (paused) {
+			safeTimeout(() => swapTexts(text_index), 50);
+			return;
+		}
+		displayed = texts[text_index] ?? '';
+		onstart?.();
+		if (texts.length < 2) {
 			oncomplete?.();
 			return;
 		}
-
 		safeTimeout(() => {
-			runSequence(0);
-		}, delay);
+			const next_index = (text_index + 1) % texts.length;
+			if (next_index === 0 && !loop) {
+				oncomplete?.();
+				return;
+			}
+			if (next_index === 0) onloop?.({ index: next_index });
+			swapTexts(next_index);
+		}, pause_between);
+	}
+
+	function startAnimation() {
+		clearAllTimeouts();
+		is_typing = false;
+
+		if (prefers_reduced_motion) {
+			// The first text shows at once. It still starts before it completes, so a
+			// handler pairing the two isn't left waiting for a start.
+			displayed = texts[0] ?? '';
+			onstart?.();
+			if (texts.length < 2) {
+				oncomplete?.();
+				return;
+			}
+			safeTimeout(() => swapTexts(1), pause_between);
+			return;
+		}
+
+		// A new text backspaces to what it shares with the one on screen; the start
+		// delay is for the first text only
+		safeTimeout(() => runSequence(0), displayed ? 0 : delay);
 	}
 
 	// Detect prefers-reduced-motion
@@ -296,6 +325,11 @@
 	.typewriter {
 		display: inline;
 		position: relative;
+
+		/* A line break in the text is a line break on screen */
+		& > .text {
+			white-space: pre-wrap;
+		}
 
 		&.has-cursor > .text {
 			position: relative;

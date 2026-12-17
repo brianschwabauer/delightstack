@@ -53,3 +53,16 @@ describe('DiffViewer move markers', () => {
 		expect(markers(html)).toEqual(['⇅ Moved to line 2 ↓', '⇅ Moved from line 51 ↑']);
 	});
 });
+
+describe('DiffViewer gutters', () => {
+	it('are sized for the longest line number', () => {
+		const digits = (html: string) => html.match(/--digits:\s*(\d+)/)?.[1];
+		const short = render(DiffViewer, { props: { before: 'a\nb', after: 'a\nc' } }).body;
+		expect(digits(short)).toBe('2');
+		const lines = Array.from({ length: 1200 }, (_, i) => `line ${i}`).join('\n');
+		const long = render(DiffViewer, {
+			props: { before: lines, after: `${lines}\nend`, context_lines: Infinity },
+		}).body;
+		expect(digits(long)).toBe('4');
+	});
+});

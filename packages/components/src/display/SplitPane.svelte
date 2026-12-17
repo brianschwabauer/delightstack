@@ -117,6 +117,22 @@
 	}
 
 	/** Apply snap points and clamping to a raw percentage */
+	/**
+	 * How far a snap point reaches toward `dir` (+1 / -1): the snap threshold (larger
+	 * once snapped, so a snap holds), but never more than halfway to the next snap point
+	 * or to min/max that way, so a snap beside min or max doesn't keep a drag from
+	 * reaching them.
+	 */
+	function snapReach(point: number, dir: number, held: boolean): number {
+		let reach = held ? snap_threshold * 2.2 : snap_threshold;
+		for (const other of [...snap, min_size, max_size]) {
+			if (other !== point && Math.sign(other - point) === dir) {
+				reach = Math.min(reach, Math.abs(other - point) / 2);
+			}
+		}
+		return reach;
+	}
+
 	function applyConstraints(percent: number): number {
 		// Clamp to min/max
 		let result = Math.min(max_size, Math.max(min_size, percent));
@@ -124,13 +140,13 @@
 		// Apply snap points with hysteresis: once snapped, require a much larger
 		// movement to escape (2.2x threshold), making snaps feel strongly sticky
 		if (snap.length > 0) {
-			const threshold = snapped_to !== null ? snap_threshold * 2.2 : snap_threshold;
 			let best_snap = -1;
 			let min_dist = Infinity;
 
 			for (const point of snap) {
 				const dist = Math.abs(result - point);
-				if (dist < min_dist && dist <= threshold) {
+				const reach = snapReach(point, Math.sign(result - point), snapped_to === point);
+				if (dist < min_dist && dist <= reach) {
 					min_dist = dist;
 					best_snap = point;
 				}
@@ -183,7 +199,8 @@
 			// Uses the wider escape threshold to match hysteresis zone.
 			const snapped_pct = snapped_to / 100;
 			const pull_px = (raw_pct - snapped_pct) * dimension;
-			const escape_radius_px = ((snap_threshold * 2.2) / 100) * dimension;
+			const escape_radius_px =
+				(snapReach(snapped_to, Math.sign(pull_px), true) / 100) * dimension;
 
 			if (escape_radius_px < 1) {
 				overshoot_px = 0;

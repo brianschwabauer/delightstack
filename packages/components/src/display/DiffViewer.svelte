@@ -124,6 +124,15 @@
 
 	const row_index = $derived(new Map(model.rows.map((row, index) => [row, index])));
 
+	/** Digits in the longest line number, so the gutters are no wider than they need */
+	const digits = $derived.by(() => {
+		let last = 0;
+		for (const row of model.rows) {
+			last = Math.max(last, row.before_line ?? 0, row.after_line ?? 0);
+		}
+		return Math.max(2, String(last).length);
+	});
+
 	const columns = $derived(
 		(mode === 'side-by-side' ? 2 : 1) + (show_line_numbers ? 2 : 0),
 	);
@@ -356,7 +365,8 @@
 	role="group"
 	aria-label="Diff"
 	tabindex="0"
-	style={max_height ? `--max-height: ${max_height}` : undefined}
+	style:--max-height={max_height || undefined}
+	style:--digits={digits}
 	onkeydown={handleKeydown}>
 	{#if model.rows.length === 0}
 		<p class="empty">There is nothing to compare.</p>
@@ -452,7 +462,9 @@
 			oklch(from var(--moved) max(l, 0.74) c h)
 		);
 		--moved-bg: oklch(from var(--moved) l c h / 0.12);
-		--gutter: 3.25rem;
+		/* As wide as the longest line number (`--digits`, set by the component),
+		   plus the cell's padding and rule; `ch` resolves in the gutter's own font. */
+		--gutter: calc(var(--digits, 3) * 1ch + 1.1rem + 1px);
 
 		position: relative;
 		max-height: var(--max-height, none);
@@ -610,6 +622,13 @@
 		font-variant-numeric: tabular-nums;
 		white-space: nowrap;
 		user-select: none;
+	}
+
+	/* Wrapped lines fit their box, and so does the marker: in a narrow container
+	   "Moved from line 12" breaks rather than pushing the table sideways. */
+	.diff.wrap .marker {
+		max-inline-size: 100%;
+		white-space: normal;
 	}
 
 	@supports (corner-shape: squircle) {

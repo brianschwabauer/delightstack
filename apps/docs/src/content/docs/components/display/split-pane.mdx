@@ -142,7 +142,7 @@ ${'  '}{/snippet}
 | `min_size` | `number` | `10` | Minimum first pane size (%) |
 | `max_size` | `number` | `90` | Maximum first pane size (%) |
 | `snap` | `number[]` | `[]` | Snap points as percentages |
-| `snap_threshold` | `number` | `3` | Distance in % to trigger snap |
+| `snap_threshold` | `number` | `8` | Distance in % to trigger snap. A snap point reaches at most halfway to its neighbors, `min_size` and `max_size` |
 | `collapsible` | `boolean` | `false` | Allow collapsing panes |
 | `collapsed` | `'first' \| 'second' \| null` | `null` | Which pane is collapsed (bindable) |
 | `id` | `string` | auto | Element ID |

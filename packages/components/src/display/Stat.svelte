@@ -109,7 +109,9 @@
 				: resolved_trend === 'down'
 					? 'decreased'
 					: 'unchanged';
-		const amount = Math.abs(change).toFixed(1);
+		// The same digits the card shows: "-15%" is read "decreased by 15 percent"
+		const magnitude = Math.abs(change);
+		const amount = magnitude.toFixed(magnitude === Math.round(magnitude) ? 0 : 1);
 		const suffix = change_label ? `, ${change_label}` : '';
 		return `${direction} by ${amount} percent${suffix}`;
 	});

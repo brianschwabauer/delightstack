@@ -32,7 +32,7 @@ ${'  '}delay={500}
 
 ### Cycling Through Multiple Texts
 
-When an array of strings is provided, the component types each one, backspaces, and types the next. Common prefixes are preserved during transitions.
+When an array of strings is provided, the component types each one, backspaces, and types the next. Common prefixes are preserved during transitions, and a new `text` backspaces to what it shares with the old one.
 
 ```svelte
 <p>
@@ -132,12 +132,13 @@ The component simulates human-like typing with several features:
 
 - **Variable speed**: Each character's delay is randomized around the base `speed` (80-120% of base)
 - **Micro-pauses**: 5% chance of a 2x speed pause to simulate thinking
-- **Smart punctuation pauses**: Periods, question marks, and exclamation marks add a 3x pause; commas add 1.8x; semicolons and colons add 2x
+- **Smart punctuation pauses**: Periods, question marks, and exclamation marks add a 3x pause; commas add 1.8x; semicolons and colons add 2x. The pause comes after the mark is on screen
+- **Line breaks**: a `\n` in the text starts a new line
 - **Common prefix preservation**: When cycling between "I love coding" and "I love designing", only "coding" is deleted and "designing" is typed
 
 ## Accessibility
 
 - The full text (or all texts joined for arrays) is rendered once in visually hidden text, which screen readers read
 - The visual typing animation is wrapped in `aria-hidden="true"` so screen readers see the complete text immediately
-- When `prefers-reduced-motion` is active, the full text is displayed immediately with no character-by-character animation
+- When `prefers-reduced-motion` is active, each text appears whole, with no character-by-character animation; an array swaps to the next text after `pause_between`
 - The cursor blink animation is also disabled under reduced motion preferences

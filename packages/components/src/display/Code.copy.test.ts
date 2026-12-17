@@ -43,5 +43,23 @@ describe('Code copy', () => {
 			window.removeEventListener('error', onError);
 		}
 		expect(errors).toEqual([]);
+		expect(button.getAttribute('aria-label')).toBe("Couldn't copy");
+	});
+
+	it('says so when the copy is denied', async () => {
+		vi.useFakeTimers();
+		const writeText = vi.fn(() => Promise.reject(new Error('denied')));
+		vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+		const button = render();
+		button.click();
+		await vi.waitFor(() => {
+			flushSync();
+			expect(button.getAttribute('aria-label')).toBe("Couldn't copy");
+		});
+		expect(button.classList.contains('failed')).toBe(true);
+		vi.advanceTimersByTime(2000);
+		flushSync();
+		expect(button.getAttribute('aria-label')).toBe('Copy code');
+		vi.useRealTimers();
 	});
 });

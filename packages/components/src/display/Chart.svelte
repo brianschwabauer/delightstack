@@ -1242,6 +1242,16 @@
 					viewBox="0 0 {container_width} {height}"
 					role={show_tooltip ? 'group' : 'img'}
 					aria-label="{type} chart">
+					<!-- Nothing to slice (every value 0, or every slice hidden): the pie's
+					     outline, so the chart doesn't look like it failed to load -->
+					{#if pie_segments.length === 0}
+						<circle
+							class="pie-empty"
+							cx={container_width / 2}
+							cy={height / 2}
+							r={Math.max(0, Math.min(container_width / 2, height / 2) - 30)}
+							aria-hidden="true" />
+					{/if}
 					<g class="pie" style:transform-origin="{container_width / 2}px {height / 2}px">
 						{#each pie_segments as seg, si}
 							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -1706,5 +1716,12 @@
 		.skeleton-legend::after {
 			animation: none;
 		}
+	}
+
+	/* A pie with nothing to slice: its outline */
+	.pie-empty {
+		fill: none;
+		stroke: var(--color-border, light-dark(#e2e8f0, #334155));
+		stroke-width: 2;
 	}
 </style>

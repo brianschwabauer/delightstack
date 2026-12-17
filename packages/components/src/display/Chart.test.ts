@@ -48,6 +48,15 @@ function mountChart(props: Record<string, unknown>) {
 }
 
 describe('Chart', () => {
+	it('draws the outline of a pie with nothing to slice', () => {
+		const zeros = { labels: ['A', 'B'], datasets: [{ label: 'Votes', data: [0, 0] }] };
+		const pie = mountChart({ type: 'pie', data: zeros });
+		expect(pie.querySelector('circle.pie-empty')).not.toBeNull();
+		document.body.innerHTML = '';
+		const filled = mountChart({ type: 'donut' });
+		expect(filled.querySelector('circle.pie-empty')).toBeNull();
+	});
+
 	it('keeps the intro class on until the intro has played', () => {
 		vi.useFakeTimers();
 		const target = mountChart({ type: 'bar' });
