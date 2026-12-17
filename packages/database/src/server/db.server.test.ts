@@ -121,6 +121,35 @@ describe('DatabaseServer: entity API', () => {
 		expect(Number(updated.updated_at)).toBeGreaterThan(created.updated_at);
 	});
 
+	it('ignores __proto__, constructor and prototype keys in an update patch', () => {
+		const created = fixture.db.create('users', {
+			name: 'Alice',
+			profile: { nickname: 'al' },
+		} as never) as unknown as { id: string };
+		// The shape `request.json()` produces: `__proto__` as an own key.
+		const patch = JSON.parse(
+			'{"name":"Bob","__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"profile":{"__proto__":{"polluted":true}}}',
+		);
+		try {
+			const updated = fixture.db.update('users', created.id, patch) as unknown as Record<
+				string,
+				unknown
+			>;
+			expect(updated.name).toBe('Bob');
+			expect(updated.profile).toEqual({ nickname: 'al' });
+			fixture.db.create(
+				'users',
+				JSON.parse('{"name":"Eve","__proto__":{"polluted":true},"profile":{"__proto__":{"polluted":true}}}'),
+			);
+			expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+			expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'polluted')).toBe(
+				false,
+			);
+		} finally {
+			delete (Object.prototype as Record<string, unknown>).polluted;
+		}
+	});
+
 	it('deletes an entity', () => {
 		const created = fixture.db.create('users', {
 			name: 'Doomed',
@@ -489,6 +518,141 @@ describe('DatabaseServer: constraint violations', () => {
 		expect(() =>
 			fixture.db.create('users', { id: 'u1', name: 'B' } as never, { preserve_id: true }),
 		).toThrowError(expect.objectContaining({ status: 409, code: 'entity_exists' }));
+		fixture.state.close();
+	});
+});
+
+/* -------------------------------------------------------------------------- */
+/* Columns SQLite can't add as declared                                       */
+/* -------------------------------------------------------------------------- */
+
+describe('DatabaseServer: adding a column SQLite refuses to ALTER in', () => {
+	const v1 = Database.table('books', (s) => ({
+		id: s.primaryKey(),
+		title: s.string(),
+	}));
+	const v2 = Database.table('books', (s) => ({
+		id: s.primaryKey(),
+		title: s.string(),
+		slug: s.string().unique().optional(),
+		code: s.string().unique(),
+		author_id: s.foreignKey({ type: 'string', table: 'authors', column: 'id' }),
+	}));
+
+	it('still boots, adds every column and enforces the new unique columns', () => {
+		const state = createDurableObjectState();
+		state.db.exec('PRAGMA foreign_keys = ON;');
+		const first = new DatabaseServer(
+			{ authors: authorTable, books: v1 } as never,
+			() => undefined,
+			state.ctx as never,
+			{ DEV: true } as never,
+		) as DatabaseServer<Record<string, Database.Table>>;
+		first.create('books', { title: 'One' } as never);
+		first.create('books', { title: 'Two' } as never);
+
+		const second = new DatabaseServer(
+			{ authors: authorTable, books: v2 } as never,
+			() => undefined,
+			state.ctx as never,
+			{ DEV: true } as never,
+		) as DatabaseServer<Record<string, Database.Table>>;
+		const columns = state.db
+			.prepare(`PRAGMA table_info(books)`)
+			.all()
+			.map((row) => (row as { name: string }).name);
+		expect(columns).toEqual(expect.arrayContaining(['slug', 'code', 'author_id']));
+
+		const author = second.create('authors', { name: 'Ann' } as never) as unknown as {
+			id: string;
+		};
+		second.create('books', {
+			title: 'Three',
+			slug: 'three',
+			code: 'c3',
+			author_id: author.id,
+		} as never);
+		expect(() =>
+			second.create('books', {
+				title: 'Four',
+				slug: 'three',
+				code: 'c4',
+				author_id: author.id,
+			} as never),
+		).toThrowError(expect.objectContaining({ status: 409, code: 'unique_violation' }));
+		expect(() =>
+			second.create('books', {
+				title: 'Five',
+				slug: 'five',
+				code: 'c3',
+				author_id: author.id,
+			} as never),
+		).toThrowError(expect.objectContaining({ status: 409, code: 'unique_violation' }));
+		state.close();
+	});
+});
+
+/* -------------------------------------------------------------------------- */
+/* Keyset paging                                                              */
+/* -------------------------------------------------------------------------- */
+
+describe('DatabaseServer: list cursor paging', () => {
+	const rankedTable = Database.table('ranked', (s) => ({
+		id: s.primaryKey(),
+		label: s.string().searchable(),
+		rank: s.number().sortable().optional(),
+		group: s.number().sortable().optional(),
+	}));
+	const RANKS = [1, 1, 1, 2, 2, undefined, undefined, 3, 3, 3];
+
+	function walk(
+		db: DatabaseServer<Record<string, Database.Table>>,
+		order: { field: string; direction: 'ASC' | 'DESC' }[],
+	): string[] {
+		const seen: string[] = [];
+		let cursor: string | undefined;
+		for (let guard = 0; guard < 20; guard++) {
+			const page = db.list('ranked', { order, limit: 3, cursor } as never) as unknown as {
+				hits: { document: { label: string } }[];
+				cursor?: string;
+			};
+			seen.push(...page.hits.map((hit) => hit.document.label));
+			cursor = page.cursor;
+			if (!cursor) break;
+		}
+		return seen;
+	}
+
+	it('returns every row once when sort values repeat or are empty, in both directions', () => {
+		const fixture = createServer({ ranked: rankedTable } as unknown as Record<
+			string,
+			Database.Table
+		>);
+		RANKS.forEach((rank, index) =>
+			fixture.db.create('ranked', {
+				label: `row ${index}`,
+				rank,
+				group: index % 2,
+			} as never),
+		);
+		const full = (order: { field: string; direction: 'ASC' | 'DESC' }[]) =>
+			(
+				fixture.db.list('ranked', { order, limit: 100 } as never) as unknown as {
+					hits: { document: { label: string } }[];
+				}
+			).hits.map((hit) => hit.document.label);
+		for (const order of [
+			[{ field: 'rank', direction: 'ASC' as const }],
+			[{ field: 'rank', direction: 'DESC' as const }],
+			[
+				{ field: 'group', direction: 'ASC' as const },
+				{ field: 'rank', direction: 'DESC' as const },
+			],
+		]) {
+			const paged = walk(fixture.db, order);
+			expect(paged).toHaveLength(RANKS.length);
+			expect(paged).toEqual(full(order));
+		}
 		fixture.state.close();
 	});
 });

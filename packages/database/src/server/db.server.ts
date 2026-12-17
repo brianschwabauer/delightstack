@@ -1,6 +1,7 @@
 import {
 	SqlDatabase,
-	addableColumnDefinition,
+	addColumnStatements,
+	uniqueColumnIndexName,
 	type ExecStatement,
 	type Migration,
 	type MigrationStatus,
@@ -69,8 +70,13 @@ interface ListCursor {
 	query: string;
 	/** Rows to skip, for orderings a keyset cannot express. */
 	offset?: number;
-	/** The last row's value of each order field, for a keyset continuation. */
-	after?: Record<string, number>;
+	/**
+	 * The last row's value of each order field, for a keyset continuation;
+	 * `null` when the row has none.
+	 */
+	after?: Record<string, number | null>;
+	/** The last row's primary key: the tie-break every ordering ends with. */
+	after_id?: string | number;
 }
 
 /** JSON with object keys sorted at every level: equal values, equal strings. */
@@ -129,7 +135,11 @@ function decodeListCursor(
 	cursor: string,
 	order: ListCursor['order'],
 	query_hash: string,
-): { offset?: number; after?: Record<string, number> } {
+): {
+	offset?: number;
+	after?: Record<string, number | null>;
+	after_id?: string | number;
+} {
 	const invalid = () =>
 		new DelightError({
 			message: 'Invalid cursor. Start again from the first page.',
@@ -148,6 +158,7 @@ function decodeListCursor(
 		query: cursor_query,
 		offset,
 		after,
+		after_id,
 	} = decoded as Record<string, unknown>;
 	if (!Array.isArray(cursor_order) || typeof cursor_query !== 'string') throw invalid();
 	const same_order =
@@ -178,14 +189,23 @@ function decodeListCursor(
 	if (typeof offset === 'number' && Number.isFinite(offset) && offset >= 0) {
 		return { offset };
 	}
-	if (after && typeof after === 'object' && !Array.isArray(after) && order.length > 0) {
-		const values: Record<string, number> = {};
+	if (
+		after &&
+		typeof after === 'object' &&
+		!Array.isArray(after) &&
+		order.length > 0 &&
+		(typeof after_id === 'string' ||
+			(typeof after_id === 'number' && Number.isFinite(after_id)))
+	) {
+		const values: Record<string, number | null> = {};
 		for (const { field } of order) {
 			const value = (after as Record<string, unknown>)[field];
-			if (typeof value !== 'number' || !Number.isFinite(value)) throw invalid();
+			if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) {
+				throw invalid();
+			}
 			values[field] = value;
 		}
-		return { after: values };
+		return { after: values, after_id };
 	}
 	throw invalid();
 }
@@ -1699,12 +1719,25 @@ export class DatabaseServer<
 				if (live_columns.has(this.sanitize(column))) continue;
 				if (hold_back_schema && !library_owned.has(this.sanitize(column))) continue;
 				console.log(`Adding column ${column} to table ${table_name}`);
-				const alter_def = addableColumnDefinition(String(def));
-				this.ctx.storage.transactionSync(() => {
-					this.ctx.storage.sql.exec(
-						`ALTER TABLE ${this.quote(table_name)} ADD COLUMN ${this.quote(column)} ${alter_def};`,
+				try {
+					this.ctx.storage.transactionSync(() => {
+						for (const statement of addColumnStatements(
+							table_name,
+							this.sanitize(column),
+							String(def),
+						)) {
+							this.ctx.storage.sql.exec(statement);
+						}
+					});
+				} catch (error) {
+					// Thrown out of the constructor, this would take every request
+					// to the database down, not just the ones that need the column.
+					// It stays missing (the transaction rolled back), schemaReport()
+					// lists it, and it is retried on the next wake.
+					console.error(
+						`Column ${column} could not be added to ${table_name}: ${DelightError.from(error).message}`,
 					);
-				});
+				}
 			}
 			if (
 				!hold_back_schema &&
@@ -2290,8 +2323,15 @@ export class DatabaseServer<
 				const covered = sql
 					.exec(`PRAGMA index_info(${quoteIdentifier(String(index.name))});`)
 					.toArray();
-				if (covered.length === 1 && String(index.origin) === 'u') {
-					unique_live.add(String(covered[0].name));
+				if (covered.length !== 1) continue;
+				const covered_column = String(covered[0].name);
+				// A column added to an existing table gets its UNIQUE as a named
+				// index (see `addColumnStatements`).
+				if (
+					String(index.origin) === 'u' ||
+					String(index.name) === uniqueColumnIndexName(table_name, covered_column)
+				) {
+					unique_live.add(covered_column);
 				}
 			}
 			for (const [column, definition] of Object.entries(declared)) {
@@ -5984,20 +6024,45 @@ export class DatabaseServer<
 			raw_query.where as Record<string, unknown> | undefined,
 			table.config.index_schema as Record<string, unknown>,
 		);
-		// A keyset position continues after the previous page's last row: one
-		// strictly-after clause per order field, ANDed onto the request's own
-		// `where`, so it can only ever narrow it.
-		if (position?.after) {
-			const keyset = order.map(({ field, direction }) => ({
-				[field]:
-					direction === 'ASC'
-						? { gt: position.after![field] }
-						: { lt: position.after![field] },
-			}));
+		// A keyset position continues after the previous page's last row, ANDed
+		// onto the request's own `where` so it can only ever narrow it. "After"
+		// follows the engine's ordering exactly (search/core/compare.ts): the
+		// order fields compared in turn, a null sorting after every value in
+		// either direction, then the primary key ascending. A row is after the
+		// last one when it equals it on the first i fields and is past it on
+		// field i+1, or equals it on all of them and has a greater key.
+		if (position?.after && position.after_id !== undefined) {
+			const after = position.after;
+			const primary_key = table.config.primary_key || 'id';
+			// Every leaf is false on a null field, and `not` complements over
+			// every row: true on a null field, and on nothing else.
+			const isNull = (field: string) => ({
+				not: { or: [{ [field]: { lte: 0 } }, { [field]: { gt: 0 } }] },
+			});
+			const equal = (field: string) =>
+				after[field] === null ? isNull(field) : { [field]: { eq: after[field] } };
+			const steps: Record<string, unknown>[] = [];
+			order.forEach(({ field, direction }, index) => {
+				const value = after[field];
+				// Nothing sorts after a null.
+				if (value === null) return;
+				steps.push({
+					and: [
+						...order.slice(0, index).map((previous) => equal(previous.field)),
+						// Past the value, or null.
+						{ not: { [field]: direction === 'ASC' ? { lte: value } : { gte: value } } },
+					],
+				});
+			});
+			steps.push({
+				and: [
+					...order.map(({ field }) => equal(field)),
+					{ [primary_key]: { gt: position.after_id } },
+				],
+			});
+			const keyset = { or: steps };
 			where = (
-				where && Object.keys(where).length > 0
-					? { and: [where, ...keyset] }
-					: { and: keyset }
+				where && Object.keys(where).length > 0 ? { and: [where, keyset] } : keyset
 			) as typeof where;
 		}
 		const query = {
@@ -6011,7 +6076,10 @@ export class DatabaseServer<
 			sparse,
 			limit: Math.max(
 				1,
-				Math.min(raw_query.limit || (sparse ? 100 : 10), sparse ? 5000 : 100),
+				Math.min(
+					Math.trunc(Number(raw_query.limit)) || (sparse ? 100 : 10),
+					sparse ? 5000 : 100,
+				),
 			),
 		} satisfies Database.SearchQuery<Table>;
 		delete (query as { q?: string }).q;
@@ -6029,10 +6097,13 @@ export class DatabaseServer<
 		 * page ended — a keyset (`after`) when every order field is a plain
 		 * number the last row has, an offset otherwise.
 		 */
+		const primary_key = table.config.primary_key || 'id';
 		const generateCursor = (last_item: any, offset?: number) => {
 			if (!last_item) return;
+			const last_id = last_item[primary_key];
 			const use_offset =
 				query.offset !== undefined ||
+				(typeof last_id !== 'string' && typeof last_id !== 'number') ||
 				!query.order?.length ||
 				query.order.some(
 					({ field }) =>
@@ -6040,9 +6111,8 @@ export class DatabaseServer<
 						(table.config.index_schema as Record<string, unknown>)[field] !== 'number' ||
 						// Check to make sure the fields aren't using the 'dot' notation for nested fields
 						!!field.match(/[^a-z0-9_]/gi) ||
-						// Check to make sure the last item has a value for the order field
-						last_item[field] === undefined ||
-						last_item[field] === null,
+						// A value the keyset can't compare (null is fine: it sorts last)
+						(last_item[field] != null && !Number.isFinite(Number(last_item[field]))),
 				);
 			const payload: ListCursor = use_offset
 				? { order: query.order, query: query_hash, offset: offset ?? 0 }
@@ -6050,8 +6120,12 @@ export class DatabaseServer<
 						order: query.order,
 						query: query_hash,
 						after: Object.fromEntries(
-							query.order.map(({ field }) => [field, Number(last_item[field]) || 0]),
+							query.order.map(({ field }) => [
+								field,
+								last_item[field] == null ? null : Number(last_item[field]),
+							]),
 						),
+						after_id: last_id,
 					};
 			return btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_');
 		};
@@ -6166,7 +6240,7 @@ export class DatabaseServer<
 			last_updated_at: 0,
 			doc_count: 0,
 		};
-		const requested_limit = entity_query?.limit || 0;
+		const requested_limit = Math.trunc(Number(entity_query?.limit)) || 0;
 		const limit = Math.min(5000, requested_limit > 0 ? requested_limit : 5000);
 		const schema_changed =
 			entity_query?.config_version !== undefined &&
@@ -6743,6 +6817,10 @@ export class DatabaseServer<
 						}
 						const keys = new Set([...Object.keys(current), ...Object.keys(next)]);
 						for (const key of keys) {
+							// `request.json()` turns `"__proto__"` into an own key;
+							// assigning it through `current[key]` would write into
+							// Object.prototype for every object in the isolate.
+							if (UNSAFE_MERGE_KEYS.has(key)) continue;
 							current[key] = deepMerge(current[key], next[key]);
 						}
 						return current;
@@ -7549,6 +7627,9 @@ function binaryView(value: unknown): Uint8Array | undefined {
 	}
 	return undefined;
 }
+
+/** Keys a patch merge never walks into: each one reaches a prototype. */
+const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Whether a value is binary data rather than a plain record.

@@ -782,6 +782,11 @@ export class SqlDatabase<Env = unknown> extends DurableObject<Env> {
 				// the columns (a declared schema re-creates its own on boot).
 				const kept = new Set(columns(table).map((c) => c.name));
 				for (const index of indexes) {
+					// The stand-in for a UNIQUE the new definition now declares inline.
+					const unique_column = Object.keys(definition).find(
+						(column) => index.name === uniqueColumnIndexName(table, column),
+					);
+					if (unique_column && /\bUNIQUE\b/i.test(definition[unique_column])) continue;
 					const covered = index.sql.match(/\(([^)]*)\)/)?.[1] ?? '';
 					const names = [...covered.matchAll(/"?([A-Za-z_][A-Za-z0-9_$]*)"?/g)]
 						.map((m) => m[1])
@@ -828,6 +833,46 @@ function isUniqueColumn(sql: SqlStorage, table: string, column: string): boolean
 		if (covered.length === 1 && covered[0] === column) return true;
 	}
 	return false;
+}
+
+/** The name of the unique index that stands in for a column's `UNIQUE`. */
+export function uniqueColumnIndexName(table: string, column: string): string {
+	return `${table}__${column}__unique`;
+}
+
+/**
+ * The statements that add a declared column to a table that already exists.
+ *
+ * `ALTER TABLE ADD COLUMN` refuses two things the schema can declare:
+ * - `UNIQUE`. The column is added without it and a unique index (named by
+ *   {@link uniqueColumnIndexName}) enforces it instead. A UNIQUE column is
+ *   never NOT NULL, so the existing rows all hold NULL and can't collide.
+ * - A foreign key with a non-NULL default, which a NOT NULL one would get.
+ *   DO SQLite enforces foreign keys, so the column is added nullable: the
+ *   existing rows have no valid reference to backfill with. `schemaReport()`
+ *   shows the nullability drift until a migration backfills and tightens it.
+ */
+export function addColumnStatements(
+	table: string,
+	column: string,
+	definition: string,
+): string[] {
+	const unique = /\bUNIQUE\b/i.test(definition);
+	let addable = definition.replace(/\s*\bUNIQUE\b/gi, '');
+	if (/\bREFERENCES\b/i.test(addable)) {
+		addable = addable.replace(/\s*\bNOT\s+NULL\b/gi, '');
+	} else {
+		addable = addableColumnDefinition(addable);
+	}
+	const statements = [
+		`ALTER TABLE ${quoteIdentifier(table)} ADD COLUMN ${quoteIdentifier(column)} ${addable};`,
+	];
+	if (unique) {
+		statements.push(
+			`CREATE UNIQUE INDEX IF NOT EXISTS ${quoteIdentifier(uniqueColumnIndexName(table, column))} ON ${quoteIdentifier(table)} (${quoteIdentifier(column)});`,
+		);
+	}
+	return statements;
 }
 
 /**

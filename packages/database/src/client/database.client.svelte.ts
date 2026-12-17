@@ -318,6 +318,8 @@ function mergePatch(
 	const merged: Record<string, unknown> = { ...row };
 	for (const [key, value] of Object.entries(patch)) {
 		if (value === undefined) continue;
+		// An own `__proto__` key (from JSON) would reassign the prototype.
+		if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
 		const current = merged[key];
 		merged[key] =
 			isPlainObject(current) && isPlainObject(value) ? mergePatch(current, value) : value;

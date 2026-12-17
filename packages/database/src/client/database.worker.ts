@@ -516,6 +516,8 @@ function mergePatch(current: unknown, next: unknown): unknown {
 	}
 	const merged: Record<string, unknown> = { ...(current as Record<string, unknown>) };
 	for (const [key, value] of Object.entries(next)) {
+		// An own `__proto__` key (from JSON) would reassign the prototype.
+		if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
 		merged[key] = mergePatch(merged[key], value);
 	}
 	return merged;
