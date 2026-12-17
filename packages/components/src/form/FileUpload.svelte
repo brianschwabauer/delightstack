@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { getContext, tick, untrack, type Snippet } from 'svelte';
+	import { flushSync, getContext, tick, untrack, type Snippet } from 'svelte';
 	import type { FieldsetContext } from './Fieldset.svelte';
+	import { onFormReset } from './form-reset.js';
 	import { ripple } from '@delightstack/utilities';
 	import Button from '../actions/Button.svelte';
 
@@ -157,6 +158,36 @@
 		});
 	});
 
+	/**
+	 * Puts the files on the native input, so a plain form submits them. (The
+	 * input was emptied after each pick so the same file could be picked again,
+	 * and a form posted none.)
+	 */
+	function syncInput(list: readonly File[]) {
+		if (!input_element || typeof DataTransfer === 'undefined') return;
+		const transfer = new DataTransfer();
+		for (const file of list) transfer.items.add(file);
+		input_element.files = transfer.files;
+	}
+	$effect(() => {
+		const next = [...files];
+		untrack(() => syncInput(next));
+	});
+
+	/** The files it started with, which a native form reset goes back to. */
+	const default_files = untrack(() => files);
+
+	/* A native reset of a plain <form> empties the input while the list kept
+	   showing the files: back to the starting files, on the input as well. */
+	$effect(() =>
+		onFormReset(input_element, () => {
+			files = default_files;
+			rejection = undefined;
+			flushSync();
+			syncInput(files);
+		}),
+	);
+
 	function isImage(file: File): boolean {
 		return file.type.startsWith('image/');
 	}
@@ -280,8 +311,9 @@
 		const input = e.target as HTMLInputElement;
 		if (!input.files?.length) return;
 		validateAndAddFiles(Array.from(input.files));
-		// Reset input so same file can be re-selected
-		input.value = '';
+		// The picker replaced the input's files with the new pick: put back the
+		// whole list (a pick that was all rejected leaves the list as it was)
+		syncInput(files);
 	}
 
 	function onKeyDown(e: KeyboardEvent) {
@@ -490,7 +522,8 @@
 							type="button"
 							class="remove-button"
 							aria-label="Remove {file.name}"
-							onclick={(e) => removeFromButton(index, e)}>
+							onclick={(e) => removeFromButton(index, e)}
+							{@attach ripple({ enabled: !is_disabled })}>
 							<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
 								<path
 									d="M18 6L6 18M6 6l12 12"
@@ -691,6 +724,9 @@
 		.file-upload.skeleton .avatar-upload::after {
 			animation: none;
 		}
+		.remove-button:active {
+			scale: none;
+		}
 	}
 
 	/* Label */
@@ -733,14 +769,16 @@
 			transition: translate 100ms ease;
 		}
 
-		&:hover {
-			border-color: var(--color-action, hsl(220 70% 55%));
-			background: color-mix(
-				in oklch,
-				var(--color-action, hsl(220 70% 55%)) 5%,
-				transparent
-			);
-			transition: translate 200ms ease;
+		@media (hover: hover) {
+			&:hover {
+				border-color: var(--color-action, hsl(220 70% 55%));
+				background: color-mix(
+					in oklch,
+					var(--color-action, hsl(220 70% 55%)) 5%,
+					transparent
+				);
+				transition: translate 200ms ease;
+			}
 		}
 
 		&:focus-visible {
@@ -824,9 +862,11 @@
 		outline: none;
 		-webkit-tap-highlight-color: transparent;
 
-		&:hover {
-			border-color: var(--color-action, hsl(220 70% 55%));
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				border-color: var(--color-action, hsl(220 70% 55%));
+				transition: none;
+			}
 		}
 
 		&:focus-visible {
@@ -880,12 +920,19 @@
 		opacity: 0;
 	}
 
-	.avatar-upload:hover .avatar-overlay,
 	.avatar-upload:focus-visible .avatar-overlay {
 		background: rgb(0 0 0 / 0.4);
 		opacity: 1;
 		/* Snap the scrim in on hover; the base rule eases it back out on leave. */
 		transition: none;
+	}
+	/* Only where there is hover: on a touch screen the scrim stayed over the new photo */
+	@media (hover: hover) {
+		.avatar-upload:hover .avatar-overlay {
+			background: rgb(0 0 0 / 0.4);
+			opacity: 1;
+			transition: none;
+		}
 	}
 
 	/* File list */
@@ -967,14 +1014,32 @@
 		}
 		transition:
 			color 150ms,
-			background 150ms;
+			background 150ms,
+			scale 150ms ease;
 		flex-shrink: 0;
+		/* Holds the ripple, under the icon */
+		position: relative;
+		isolation: isolate;
+		-webkit-tap-highlight-color: transparent;
 	}
 
-	.remove-button:hover {
+	@media (hover: hover) {
+		.remove-button:hover {
+			color: var(--color-error-fg, var(--color-error, hsl(0 70% 55%)));
+			background: color-mix(
+				in oklch,
+				var(--color-error, hsl(0 70% 55%)) 10%,
+				transparent
+			);
+			transition: scale 150ms ease;
+		}
+	}
+	/* Pressed: tinted at once, and in a little */
+	.remove-button:active {
 		color: var(--color-error-fg, var(--color-error, hsl(0 70% 55%)));
-		background: color-mix(in oklch, var(--color-error, hsl(0 70% 55%)) 10%, transparent);
-		transition: none;
+		background: color-mix(in oklch, var(--color-error, hsl(0 70% 55%)) 14%, transparent);
+		scale: 0.9;
+		transition: scale 80ms ease;
 	}
 	.remove-button:focus-visible {
 		outline: 2px solid var(--focus-ring-color, var(--color-action));

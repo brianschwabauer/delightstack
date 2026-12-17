@@ -28,8 +28,9 @@
 
 <script lang="ts">
 	import { ripple, tooltip } from '@delightstack/utilities';
-	import { getContext, setContext, untrack, type Snippet } from 'svelte';
+	import { flushSync, getContext, setContext, untrack, type Snippet } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import { onFormReset } from './form-reset.js';
 	import type { FieldsetContext } from './Fieldset.svelte';
 
 	const propId = $props.id();
@@ -216,12 +217,29 @@
 
 		// Context-driven: drive the selected value from the form data when the
 		// group lives inside a Form and has a name — no bind:value needed.
-		$effect(() => {
+		const pullFormValue = () => {
 			if (!context_driven || !form_ctx || !name) return;
 			const ctx_value = form_ctx.getValue(name);
 			const next = ctx_value == null ? '' : String(ctx_value);
 			if (next !== value) value = next;
-		});
+		};
+		// Read now as well, so the first render (and the server's HTML) already
+		// shows the form's choice: read in the effect alone, the checked radio's
+		// dot and ring transitioned in on load
+		untrack(pullFormValue);
+		$effect(pullFormValue);
+
+		/* A native reset of a plain <form>: back to the value the group started
+		   with, as native radios go back to their default. The radios put their
+		   inputs back in step. */
+		const default_value = untrack(() => value);
+		$effect(() =>
+			onFormReset(group_element, () => {
+				if (context_driven) return;
+				value = default_value;
+				flushSync();
+			}),
+		);
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -236,6 +254,21 @@
 			: disabled || (form_ctx?.disabled ?? false) || (fieldset_ctx?.disabled ?? false),
 	);
 	let indicator_element = $state<HTMLElement | undefined>(undefined);
+	let input_element = $state<HTMLInputElement | undefined>(undefined);
+
+	/* A native reset of a plain <form> puts the hidden input back to its default
+	   attribute, which Svelte never writes, while the radio kept showing the old
+	   state. A radio on its own goes back to the state it started in (a group
+	   resets its own value); then the input follows what shows. */
+	const default_checked = untrack(() => checked);
+	$effect(() => {
+		if (isGroup) return;
+		return onFormReset(input_element, () => {
+			if (!group) checked = default_checked;
+			flushSync();
+			if (input_element) input_element.checked = isSelected;
+		});
+	});
 
 	/* Join the group's roving tabindex. Getters keep the entry live; untrack
 	   because registering reads and writes the group's member list. */
@@ -381,6 +414,7 @@
 		onclick={select}>
 		<!-- Hidden native input for form submission -->
 		<input
+			bind:this={input_element}
 			type="radio"
 			id="{id}-input"
 			name={effectiveName}
@@ -507,9 +541,11 @@
 		}
 
 		/* Hover: circular background tint on indicator (triggers from label hover too) */
-		&:not(.disabled):hover > .indicator-wrapper {
-			background: var(--hover-tint);
-			transition: none;
+		@media (hover: hover) {
+			&:not(.disabled):hover > .indicator-wrapper {
+				background: var(--hover-tint);
+				transition: none;
+			}
 		}
 
 		/* Active: press scale on indicator (triggers from label click too) */

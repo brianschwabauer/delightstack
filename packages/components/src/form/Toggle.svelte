@@ -1,7 +1,8 @@
 <script lang="ts" generics="Indeterminate extends boolean = false">
-	import { tooltip } from '@delightstack/utilities';
-	import { getContext, untrack, type Snippet } from 'svelte';
+	import { ripple, tooltip } from '@delightstack/utilities';
+	import { flushSync, getContext, untrack, type Snippet } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import { onFormReset } from './form-reset.js';
 	import type { FieldsetContext } from './Fieldset.svelte';
 
 	/** `boolean` normally; widened to `boolean | null` in indeterminate mode */
@@ -123,7 +124,7 @@
 	 */
 	const context_driven = untrack(() => !!(form_ctx && name && checked === undefined));
 
-	$effect(() => {
+	function pullFormValue() {
 		if (!context_driven || !form_ctx || !name) return;
 		const ctx_value = form_ctx.getValue(name);
 		let next: Checked;
@@ -135,7 +136,11 @@
 			next = Boolean(ctx_value) as Checked;
 		}
 		if (next !== checked) checked = next;
-	});
+	}
+	// Read now as well, so the first render (and the server's HTML) already
+	// shows the form's value: read in the effect alone, the thumb slid across on load
+	untrack(pullFormValue);
+	$effect(pullFormValue);
 
 	/** Error from running `parse` standalone. Inside a Form the form runs
 	 *  `parse` instead (it was registered above), so this never sets there. */
@@ -167,6 +172,27 @@
 				? null
 				: false
 			: checked) as Checked,
+	);
+
+	/** The state the toggle started in, which a native form reset goes back to. */
+	const default_state = untrack(() => checked);
+
+	/* A native reset of a plain <form> puts the checkbox back to its default
+	   attribute, which Svelte never writes, while the toggle kept showing the
+	   old state. Go back to the starting state, as a native checkbox does, and
+	   put the checkbox back in step with it. */
+	$effect(() =>
+		onFormReset(input_element, () => {
+			if (!context_driven) {
+				checked = default_state;
+				parse_error = undefined;
+			}
+			flushSync();
+			if (input_element) {
+				input_element.checked = current === true;
+				input_element.indeterminate = current === null;
+			}
+		}),
 	);
 
 	const state_label = $derived(
@@ -387,7 +413,8 @@
 		aria-hidden="true"
 		onpointerdown={onTrackPointerDown}
 		onpointermove={onTrackPointerMove}
-		onlostpointercapture={endDrag}>
+		onlostpointercapture={endDrag}
+		{@attach ripple({ enabled: !is_disabled, opacity: 0.15 })}>
 		<span
 			class="thumb"
 			style:transform={dragging ? `translateX(${drag_x}px)` : undefined}>
@@ -453,9 +480,8 @@
 		-webkit-tap-highlight-color: transparent;
 		position: relative;
 
-		&.label-start {
-			flex-direction: row-reverse;
-		}
+		/* label_position="start" puts the label first in the markup, so the row
+		   isn't reversed (reversing it too sent the label back to the end) */
 
 		/* Sizes */
 		&.size-0 {
@@ -521,6 +547,8 @@
 			transform 200ms ease;
 		flex-shrink: 0;
 		outline: none;
+		/* Keeps the ripple (z-index -1) above the track's fill and under the thumb */
+		isolation: isolate;
 		/* Horizontal drags are ours; vertical pans stay with the browser (a
 		   vertical scroll mid-gesture fires pointercancel and ends the drag). */
 		touch-action: pan-y;
@@ -545,6 +573,21 @@
 
 	.checked .track {
 		background-color: var(--color-action, hsl(220 70% 55%));
+	}
+
+	/* Hover: the track's tint snaps in and eases back out (the base rule's
+	   transition); the press dip keeps its ease */
+	@media (hover: hover) {
+		.toggle:not(.disabled):hover .track {
+			background-color: color-mix(in oklch, var(--_track-off), currentColor 14%);
+			transition: transform 200ms ease;
+		}
+		.toggle.checked:not(.disabled):hover .track {
+			background-color: var(
+				--color-action-active,
+				color-mix(in oklch, var(--color-action, hsl(220 70% 55%)), black 12%)
+			);
+		}
 	}
 
 	/* Thumb */

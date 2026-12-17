@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { ripple, tooltip } from '@delightstack/utilities';
-	import { getContext, untrack } from 'svelte';
+	import { flushSync, getContext, untrack } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import { onFormReset } from './form-reset.js';
 	import type { FieldsetContext } from './Fieldset.svelte';
 
 	const propId = $props.id();
@@ -80,6 +81,7 @@
 
 	let animation = $state<'none' | 'check' | 'uncheck'>('none');
 	let indicator_element = $state<HTMLElement | undefined>(undefined);
+	let input_element = $state<HTMLInputElement | undefined>(undefined);
 
 	/* ------------------------------------------------------------------ */
 	/*  Form context integration                                           */
@@ -108,7 +110,7 @@
 	 */
 	const context_driven = untrack(() => !!(form_ctx && name && checked === undefined));
 
-	$effect(() => {
+	function pullFormValue() {
 		if (!context_driven || !form_ctx || !name) return;
 		const ctx_value = form_ctx.getValue(name);
 		let next: boolean | undefined;
@@ -120,7 +122,29 @@
 			next = Boolean(ctx_value);
 		}
 		if (next !== checked) checked = next;
-	});
+	}
+	// Read now as well, so the first render (and the server's HTML) already
+	// shows the form's value: read in the effect alone, the checkmark drew in on load
+	untrack(pullFormValue);
+	$effect(pullFormValue);
+
+	/** The state the checkbox started in, which a native form reset goes back to. */
+	const default_state = untrack(() => checked);
+
+	/* A native reset of a plain <form> puts the hidden input back to its default
+	   attribute, which Svelte never writes, while the checkbox kept showing the
+	   old state. Go back to the starting state, as a native checkbox does, and put
+	   the input back in step with it. */
+	$effect(() =>
+		onFormReset(input_element, () => {
+			if (!context_driven) checked = default_state;
+			flushSync();
+			if (input_element) {
+				input_element.checked = is_checked;
+				input_element.indeterminate = show_indeterminate;
+			}
+		}),
+	);
 
 	/** The effective checked state (an omitted checked prop means unchecked) */
 	const is_checked = $derived(checked ?? false);
@@ -197,6 +221,7 @@
 	onclick={toggle}>
 	<!-- Hidden native input for form submission -->
 	<input
+		bind:this={input_element}
 		type="checkbox"
 		{id}
 		{name}
@@ -311,9 +336,11 @@
 		}
 
 		/* Hover: circular background tint on indicator (triggers from label hover too) */
-		&:not(.disabled):hover > .indicator-wrapper {
-			background: var(--hover-tint);
-			transition: none;
+		@media (hover: hover) {
+			&:not(.disabled):hover > .indicator-wrapper {
+				background: var(--hover-tint);
+				transition: none;
+			}
 		}
 
 		/* Active: press scale on indicator (triggers from label click too) */

@@ -15,11 +15,12 @@
 
 <script lang="ts">
 	import { tooltip, ripple } from '@delightstack/utilities';
-	import { getContext, untrack, type Snippet } from 'svelte';
+	import { flushSync, getContext, untrack, type Snippet } from 'svelte';
 	import type { FormContext } from './Form.svelte';
 	import type { FieldsetContext } from './Fieldset.svelte';
 	import { AsyncChange } from './async-change.svelte.js';
 	import { filterOptions } from './select-filter.js';
+	import { onFormReset } from './form-reset.js';
 	import SaveStatus from './SaveStatus.svelte';
 	import { scale } from 'svelte/transition';
 	import { flip } from 'svelte/animate';
@@ -183,11 +184,15 @@
 	 */
 	const context_driven = untrack(() => !!(form_ctx && name && value === undefined));
 
-	$effect(() => {
+	function pullFormValue() {
 		if (!context_driven || !form_ctx || !name) return;
 		const ctx_value = form_ctx.getValue(name);
 		if (ctx_value !== value) value = ctx_value;
-	});
+	}
+	// Read now as well, so the first render (and the server's HTML) already
+	// shows the form's value: read in the effect alone, a filled field's label glided up on load
+	untrack(pullFormValue);
+	$effect(pullFormValue);
 
 	/** Error from running `parse` standalone. Inside a Form the form runs
 	 *  `parse` instead (it was registered above), so this never sets there. */
@@ -282,7 +287,7 @@
 		return { groups, ungrouped };
 	});
 
-	/** Flat list of selectable (non-disabled) option indices for keyboard navigation */
+	/** Flat list of the options in drawn order, for keyboard navigation (which skips the disabled ones) */
 	const flatSelectableOptions = $derived.by(() => {
 		const result: SelectOption[] = [];
 		// Add ungrouped first, then grouped (in order)
@@ -330,10 +335,12 @@
 			value = current;
 		} else {
 			value = opt.value;
-			closeDropdown();
 		}
+		// Committed before the panel closes: closing marks the field touched, and a
+		// Form validating on blur checks the value the field holds by then
 		commitToForm();
 		commitChange({ value });
+		if (!multiple) closeAfterPick();
 	}
 
 	/** Remove a value from multi-select */
@@ -397,14 +404,50 @@
 		open = true;
 		highlightedIndex = -1;
 		searchQuery = '';
+		// Focus the search inside the tap or key press that opened the panel: iOS
+		// opens its keyboard only for focus moved during a user gesture, so a
+		// focus a frame later left the search without one
+		if (searchable) {
+			flushSync();
+			searchInputElement?.focus();
+		}
 	}
 
 	/** Close the dropdown */
 	function closeDropdown() {
 		if (!open) return;
 		open = false;
+		markTouched();
+	}
+
+	/** The user is done with the field for now: tell the Form, and run `parse`. */
+	function markTouched() {
 		if (form_ctx && name) form_ctx.setTouched(name);
 		runParse();
+	}
+
+	/**
+	 * Focus left the Select. Gone to another field (Tab, Shift+Tab, a phone
+	 * keyboard's Next): the panel closes, or it floated over the page with
+	 * nothing driving it. Left while closed: the field is touched, as an Input
+	 * is on blur, so a Form validating on blur checks it too. Focus going
+	 * nowhere while open is a press on a part of the panel that takes no focus;
+	 * the outside-press handler closes it.
+	 */
+	function handleFocusOut(e: FocusEvent) {
+		const next = e.relatedTarget as Node | null;
+		if (selectElement?.contains(next)) return;
+		focused = false;
+		if (!open) markTouched();
+		else if (next) closeDropdown();
+	}
+
+	/** Close after a pick. A pick made from the search input would leave focus in
+	 *  the hidden panel, which drops it to the page: it goes back to the trigger. */
+	function closeAfterPick() {
+		const had_focus = !!dropdownElement?.contains(document.activeElement);
+		closeDropdown();
+		if (had_focus) triggerElement?.focus();
 	}
 
 	/** Toggle the dropdown */
@@ -460,7 +503,7 @@
 				: trimmed;
 		selectByValue(createdValue);
 		searchQuery = '';
-		if (!multiple) closeDropdown();
+		if (!multiple) closeAfterPick();
 	}
 
 	/** Scroll the highlighted option into view */
@@ -488,6 +531,38 @@
 		return -1;
 	}
 
+	/** The selected option's place in the list (the first one, in a multiple), or -1 */
+	function selectedOptionIndex(): number {
+		return flatSelectableOptions.findIndex(
+			(opt) => !opt.disabled && isSelected(opt.value),
+		);
+	}
+
+	/**
+	 * Move the highlight one step. With nothing highlighted yet (the panel just
+	 * opened) the step starts from the selected option, not from the ends.
+	 */
+	function stepHighlight(direction: 1 | -1) {
+		let from = highlightedIndex;
+		if (from === -1) {
+			const selected = selectedOptionIndex();
+			from =
+				selected >= 0 ? selected : direction === 1 ? -1 : flatSelectableOptions.length;
+		}
+		highlightedIndex = getNextIndex(from, direction);
+		scrollHighlightedIntoView();
+	}
+
+	/** An arrow key opened the panel: highlight the selected option, else the first or last */
+	function highlightOnOpen(direction: 1 | -1) {
+		const selected = selectedOptionIndex();
+		highlightedIndex =
+			selected >= 0
+				? selected
+				: getNextIndex(direction === 1 ? -1 : flatSelectableOptions.length, direction);
+		scrollHighlightedIntoView();
+	}
+
 	/**
 	 * Whether the closed trigger should cycle the value directly on arrow keys
 	 * (native `<select>` feel). Only single, non-searchable selects — multi and
@@ -505,13 +580,16 @@
 		const opts = flatSelectableOptions;
 		if (opts.length === 0) return;
 		const currentIdx = opts.findIndex((o) => o.value === value);
-		let nextIdx: number;
-		if (currentIdx === -1) {
-			nextIdx = direction === 1 ? 0 : opts.length - 1;
-		} else {
-			nextIdx = currentIdx + direction;
-			if (nextIdx < 0 || nextIdx >= opts.length) return;
-		}
+		let nextIdx =
+			currentIdx === -1
+				? direction === 1
+					? 0
+					: opts.length - 1
+				: currentIdx + direction;
+		// Disabled options are stepped over
+		while (nextIdx >= 0 && nextIdx < opts.length && opts[nextIdx].disabled)
+			nextIdx += direction;
+		if (nextIdx < 0 || nextIdx >= opts.length) return;
 		value = opts[nextIdx].value;
 		commitToForm();
 		commitChange({ value });
@@ -528,11 +606,10 @@
 						cycleValue(1);
 					} else {
 						openDropdown();
-						highlightedIndex = getNextIndex(-1, 1);
+						highlightOnOpen(1);
 					}
 				} else {
-					highlightedIndex = getNextIndex(highlightedIndex, 1);
-					scrollHighlightedIntoView();
+					stepHighlight(1);
 				}
 				break;
 			}
@@ -543,15 +620,21 @@
 						cycleValue(-1);
 					} else {
 						openDropdown();
-						highlightedIndex = getNextIndex(flatSelectableOptions.length, -1);
+						highlightOnOpen(-1);
 					}
 				} else {
-					highlightedIndex = getNextIndex(highlightedIndex, -1);
-					scrollHighlightedIntoView();
+					stepHighlight(-1);
 				}
 				break;
 			}
+			case ' ':
 			case 'Enter': {
+				// Space opens and picks as Enter does, as on a native select (it
+				// scrolled the page). While a type-ahead runs it is a typed space.
+				if (e.key === ' ' && typeAheadBuffer && !open) {
+					typeAhead(e);
+					break;
+				}
 				e.preventDefault();
 				if (!open) {
 					openDropdown();
@@ -595,52 +678,50 @@
 				break;
 			}
 			default: {
-				// Type-ahead in non-searchable mode
-				if (
-					!searchable &&
-					!open &&
-					e.key.length === 1 &&
-					!e.ctrlKey &&
-					!e.metaKey &&
-					!e.altKey
-				) {
-					clearTimeout(typeAheadTimer);
-					typeAheadBuffer += e.key.toLowerCase();
-					typeAheadTimer = setTimeout(() => {
-						typeAheadBuffer = '';
-					}, 500);
-
-					const match = options.find(
-						(opt) => !opt.disabled && opt.label.toLowerCase().startsWith(typeAheadBuffer),
-					);
-					if (match) {
-						if (multiple) {
-							// In multi-select type-ahead doesn't auto-select
-						} else {
-							value = match.value;
-							commitToForm();
-							commitChange({ value });
-						}
-					}
-				}
+				typeAhead(e);
 				break;
 			}
 		}
 	}
 
+	/** Type-ahead on the closed trigger of a non-searchable select */
+	function typeAhead(e: KeyboardEvent) {
+		if (searchable || open || e.key.length !== 1 || e.ctrlKey || e.metaKey || e.altKey)
+			return;
+		// A space in a type-ahead ("United S") must not scroll the page either
+		if (e.key === ' ') e.preventDefault();
+		clearTimeout(typeAheadTimer);
+		typeAheadBuffer += e.key.toLowerCase();
+		typeAheadTimer = setTimeout(() => {
+			typeAheadBuffer = '';
+		}, 500);
+
+		const match = options.find(
+			(opt) => !opt.disabled && opt.label.toLowerCase().startsWith(typeAheadBuffer),
+		);
+		// In multi-select type-ahead doesn't auto-select
+		if (match && !multiple) {
+			value = match.value;
+			commitToForm();
+			commitChange({ value });
+		}
+	}
+
 	/** Handle keyboard navigation within the search input */
 	function onSearchKeyDown(e: KeyboardEvent) {
+		// Keys an IME composes with (Enter confirms, arrows pick, Escape cancels) are
+		// its own; Safari's confirming Enter comes after compositionend, so only
+		// keyCode 229 shows it
+		if (e.isComposing || e.keyCode === 229) return;
 		switch (e.key) {
 			case 'ArrowDown': {
 				e.preventDefault();
-				highlightedIndex = getNextIndex(highlightedIndex, 1);
-				scrollHighlightedIntoView();
+				stepHighlight(1);
 				break;
 			}
 			case 'ArrowUp': {
 				e.preventDefault();
-				highlightedIndex = getNextIndex(highlightedIndex, -1);
-				scrollHighlightedIntoView();
+				stepHighlight(-1);
 				break;
 			}
 			case 'Enter': {
@@ -728,11 +809,6 @@
 	$effect(() => {
 		if (open && !previousOpen) {
 			onopen?.();
-			if (searchable) {
-				requestAnimationFrame(() => {
-					searchInputElement?.focus();
-				});
-			}
 		} else if (!open && previousOpen) {
 			searchQuery = '';
 			highlightedIndex = -1;
@@ -771,6 +847,20 @@
 			}
 		}
 	});
+
+	/** The value the field started with, which a native form reset goes back to. */
+	const default_value = untrack(() => value);
+
+	/* A native reset of a plain <form> leaves hidden inputs alone, so the Select
+	   kept its value: it goes back to the value it started with, as a native
+	   select goes back to its default option. The hidden inputs follow. */
+	$effect(() =>
+		onFormReset(selectElement, () => {
+			if (context_driven) return;
+			value = default_value;
+			parse_error = undefined;
+		}),
+	);
 
 	/* Close when a pointer goes down outside the component while open. */
 	$effect(() => {
@@ -825,9 +915,7 @@
 	bind:this={selectElement}
 	style:--select-font={sizeMap[size] ?? sizeMap['1']}
 	onfocusin={() => (focused = true)}
-	onfocusout={(e) => {
-		if (!selectElement?.contains(e.relatedTarget as Node)) focused = false;
-	}}
+	onfocusout={handleFocusOut}
 	{@attach tooltip_message ? tooltip(tooltip_message) : () => {}}>
 	<!-- Trigger button -->
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -846,6 +934,7 @@
 		aria-labelledby={label ? `${id}-label` : undefined}
 		aria-activedescendant={activeDescendant}
 		aria-invalid={!!resolved_error || undefined}
+		aria-required={required || undefined}
 		aria-describedby={resolved_error ? errorId : undefined}
 		aria-disabled={is_disabled || undefined}
 		tabindex={is_disabled ? -1 : 0}
@@ -872,7 +961,8 @@
 								removeValue(opt.value, e);
 								refocusTriggerFrom(e.currentTarget);
 							}}
-							onkeydown={stopTriggerKeys}>
+							onkeydown={stopTriggerKeys}
+							{@attach ripple({ enabled: !is_disabled, centered: true, opacity: 0.25 })}>
 							<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
 								<path
 									d="M18 6L6 18M6 6l12 12"
@@ -919,7 +1009,8 @@
 				class="clear"
 				aria-label="Clear selection"
 				onclick={clearValue}
-				onkeydown={stopTriggerKeys}>
+				onkeydown={stopTriggerKeys}
+				{@attach ripple({ centered: true })}>
 				<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
 					<path
 						d="M18 6L6 18M6 6l12 12"
@@ -964,6 +1055,9 @@
 		aria-multiselectable={multiple || undefined}
 		style:position-anchor={anchorName}>
 		{#if searchable}
+			<!-- enterkeyhint: Enter picks the highlighted option. Without a hint,
+			     Android shows "Next" when another field follows, and that key moves
+			     focus without sending any keydown. -->
 			<div class="search">
 				<input
 					bind:this={searchInputElement}
@@ -975,7 +1069,8 @@
 					aria-label="Search options"
 					aria-controls="{id}-listbox"
 					aria-activedescendant={activeDescendant}
-					autocomplete="off" />
+					autocomplete="off"
+					enterkeyhint="enter" />
 			</div>
 		{/if}
 
@@ -998,8 +1093,9 @@
 					aria-disabled={opt.disabled || undefined}
 					onpointerdown={(e) => e.preventDefault()}
 					onclick={() => selectOption(opt)}
-					onpointerenter={() => {
-						if (!opt.disabled) highlightedIndex = flatIndex;
+					onpointerenter={(e) => {
+						// Not for touch: a tap would leave the highlight on the tapped option
+						if (e.pointerType !== 'touch' && !opt.disabled) highlightedIndex = flatIndex;
 					}}
 					{@attach ripple({ enabled: !opt.disabled, zIndex: 1 })}>
 					{#if multiple}
@@ -1062,8 +1158,10 @@
 						aria-disabled={opt.disabled || undefined}
 						onpointerdown={(e) => e.preventDefault()}
 						onclick={() => selectOption(opt)}
-						onpointerenter={() => {
-							if (!opt.disabled) highlightedIndex = flatIndex;
+						onpointerenter={(e) => {
+							// Not for touch: a tap would leave the highlight on the tapped option
+							if (e.pointerType !== 'touch' && !opt.disabled)
+								highlightedIndex = flatIndex;
 						}}
 						{@attach ripple({ enabled: !opt.disabled, zIndex: 1 })}>
 						{#if multiple}
@@ -1121,8 +1219,9 @@
 					aria-selected={false}
 					onpointerdown={(e) => e.preventDefault()}
 					onclick={handleCreate}
-					onpointerenter={() => {
-						highlightedIndex = flatSelectableOptions.length;
+					onpointerenter={(e) => {
+						if (e.pointerType !== 'touch')
+							highlightedIndex = flatSelectableOptions.length;
 					}}
 					{@attach ripple()}>
 					Create '{searchQuery.trim()}'
@@ -1277,6 +1376,10 @@
 		.skeleton-sweep::after {
 			animation: none;
 		}
+		.chip-remove:active,
+		.clear:active {
+			scale: none;
+		}
 	}
 
 	/* ================================================================== */
@@ -1354,13 +1457,16 @@
 		border-top-color: transparent;
 	}
 
-	.trigger:hover::before {
-		border-color: var(--_border-hover);
-		/* Snap the border color in on hover; the base rule eases it back out on leave. */
-		transition: none;
-	}
-	.select.has-label .trigger:hover::before {
-		border-top-color: transparent;
+	/* Only where there is hover: a touch screen keeps :hover on what was tapped last. */
+	@media (hover: hover) {
+		.trigger:hover::before {
+			border-color: var(--_border-hover);
+			/* Snap the border color in on hover; the base rule eases it back out on leave. */
+			transition: none;
+		}
+		.select.has-label .trigger:hover::before {
+			border-top-color: transparent;
+		}
 	}
 
 	.trigger.open::before,
@@ -1519,21 +1625,23 @@
 		}
 	}
 
-	.trigger:hover label {
-		border-top-color: var(--_border-hover);
-		/* Snap the notch color in on hover; the base rule eases it back out on leave. */
-		transition: color var(--_duration) var(--_ease);
-	}
-	.trigger:hover label.floated {
-		border-top-color: transparent;
-	}
-	.trigger:hover label.floated::before,
-	.trigger:hover label.floated::after {
-		border-top-color: var(--_border-hover);
-		/* Snap the notch color in on hover; the base rule eases it back out.
-		   Keep min-width animating — the label floats while hovered (opening is
-		   a click), so dropping it here would snap the shoulder mid-float. */
-		transition: min-width 200ms var(--_ease-label);
+	@media (hover: hover) {
+		.trigger:hover label {
+			border-top-color: var(--_border-hover);
+			/* Snap the notch color in on hover; the base rule eases it back out on leave. */
+			transition: color var(--_duration) var(--_ease);
+		}
+		.trigger:hover label.floated {
+			border-top-color: transparent;
+		}
+		.trigger:hover label.floated::before,
+		.trigger:hover label.floated::after {
+			border-top-color: var(--_border-hover);
+			/* Snap the notch color in on hover; the base rule eases it back out.
+			   Keep min-width animating — the label floats while hovered (opening is
+			   a click), so dropping it here would snap the shoulder mid-float. */
+			transition: min-width 200ms var(--_ease-label);
+		}
 	}
 
 	/* The label's own border-top stays 1px on focus/open — an open/focused label
@@ -1654,9 +1762,12 @@
 		color: inherit;
 		cursor: pointer;
 		opacity: 0.75;
+		/* Keeps the ripple (z-index -1) above the chip's fill and under the icon */
+		isolation: isolate;
 		transition:
 			opacity var(--_duration) var(--_ease),
-			background var(--_duration) var(--_ease);
+			background var(--_duration) var(--_ease),
+			scale var(--_duration) var(--_ease);
 	}
 	/* Invisible hit area extending ~10px past the icon on every side so the
 	   button is easy to tap. The visible hover feedback stays the size of the
@@ -1666,11 +1777,18 @@
 		position: absolute;
 		inset: -10px;
 	}
-	.chip-remove:hover {
-		opacity: 1;
-		background: color-mix(in oklch, currentColor 22%, transparent);
-		/* Snap the tint in on hover; keep the opacity reveal eased both ways. */
-		transition: opacity var(--_duration) var(--_ease);
+	@media (hover: hover) {
+		.chip-remove:hover {
+			opacity: 1;
+			background: color-mix(in oklch, currentColor 22%, transparent);
+			/* Snap the tint in on hover; keep the opacity reveal and the press eased. */
+			transition:
+				opacity var(--_duration) var(--_ease),
+				scale var(--_duration) var(--_ease);
+		}
+	}
+	.chip-remove:active:not(:disabled) {
+		scale: 0.88;
 	}
 	/* The chip is filled with the action colour, so the ring is drawn in the
 	   chip's own text colour to stay visible against it. */
@@ -1695,15 +1813,26 @@
 		color: var(--_text-muted);
 		cursor: pointer;
 		opacity: 0.7;
+		/* Holds the ripple, under the icon */
+		position: relative;
+		isolation: isolate;
 		transition:
 			opacity var(--_duration) var(--_ease),
-			background var(--_duration) var(--_ease);
+			background var(--_duration) var(--_ease),
+			scale var(--_duration) var(--_ease);
 	}
-	.clear:hover {
-		opacity: 1;
-		background: var(--_panel-hover);
-		/* Snap the tint in on hover; keep the opacity reveal eased both ways. */
-		transition: opacity var(--_duration) var(--_ease);
+	@media (hover: hover) {
+		.clear:hover {
+			opacity: 1;
+			background: var(--_panel-hover);
+			/* Snap the tint in on hover; keep the opacity reveal and the press eased. */
+			transition:
+				opacity var(--_duration) var(--_ease),
+				scale var(--_duration) var(--_ease);
+		}
+	}
+	.clear:active {
+		scale: 0.88;
 	}
 	.clear:focus-visible {
 		opacity: 1;
@@ -1876,7 +2005,6 @@
 			scale 200ms ease;
 		user-select: none;
 	}
-	.option:hover,
 	.option.highlighted {
 		background: var(--_option-hover);
 		/* Snap the highlight in on hover/keyboard nav; the base rule eases it out. */
@@ -1884,6 +2012,15 @@
 			border-radius 150ms ease,
 			translate 200ms ease,
 			scale 200ms ease;
+	}
+	@media (hover: hover) {
+		.option:hover {
+			background: var(--_option-hover);
+			transition:
+				border-radius 150ms ease,
+				translate 200ms ease,
+				scale 200ms ease;
+		}
 	}
 	/* No hairline between options: a listbox is one set of choices and the
 	   highlight already marks the row in play. Group labels keep their rule. */
@@ -1926,9 +2063,13 @@
 	   than switching to the gray hover fill, which would read as a downgrade).
 	   These win over the resting .selected tint by specificity; the
 	   snap-in/ease-out timing is still governed by the :hover rule above. */
-	.option.selected:hover,
 	.option.selected.highlighted {
 		background: var(--_option-selected-hover);
+	}
+	@media (hover: hover) {
+		.option.selected:hover {
+			background: var(--_option-selected-hover);
+		}
 	}
 	/* Adjacent lit rows merge into one block (mirrors ListItem): when a
 	   selected/highlighted row touches another, square off the corners where

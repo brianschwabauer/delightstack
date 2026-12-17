@@ -169,8 +169,19 @@
 	/*  Data access                                                        */
 	/* ------------------------------------------------------------------ */
 
+	/**
+	 * The data prop as state. Bound `$state` comes through as itself; a plain
+	 * object (passed without `$state`) is proxied, since field writes into it
+	 * would update nothing: no field reading it, no dirty state.
+	 */
+	// svelte-ignore state_referenced_locally
+	let data_state = $state(data);
+	$effect.pre(() => {
+		data_state = data;
+	});
+
 	/** The record the form reads & writes: the entity's draft, or the data prop */
-	const form_data = $derived(entity ? entity.value : data);
+	const form_data = $derived(entity ? entity.value : data_state);
 
 	/**
 	 * Reads a (possibly dot-notation) field name from the form data. A literal
@@ -220,6 +231,8 @@
 	/** Registry of field elements by name */
 	let field_elements = new Map<string, HTMLElement>();
 
+	let form_element = $state<HTMLFormElement>();
+
 	/** Registry of field-level validators by name (e.g. table form props' parse) */
 	let field_validators = new Map<string, (value: unknown) => unknown>();
 
@@ -234,7 +247,9 @@
 
 	/** Whether the form data has changed (entity dirty state, or snapshot diff) */
 	let is_dirty = $derived(
-		entity ? (entity.has_changes ?? false) : JSON.stringify(data) !== initial_snapshot,
+		entity
+			? (entity.has_changes ?? false)
+			: JSON.stringify(data_state) !== initial_snapshot,
 	);
 
 	/** Whether the form currently has no validation errors */
@@ -255,7 +270,23 @@
 	): Promise<Record<string, string>> {
 		const field_errors: Record<string, string> = {};
 
-		// Field-level validators run first; the form-level schema overwrites any
+		// `novalidate` turns off the browser's popup, not its constraints: a
+		// `required` or `type="email"` field still reports, as the form's own
+		// message. Field validators and the schema below overwrite these.
+		for (const element of Array.from(form_element?.elements ?? [])) {
+			if (
+				(element instanceof HTMLInputElement ||
+					element instanceof HTMLSelectElement ||
+					element instanceof HTMLTextAreaElement) &&
+				element.name &&
+				element.willValidate &&
+				!element.validity.valid
+			) {
+				field_errors[element.name] ??= element.validationMessage;
+			}
+		}
+
+		// Field-level validators run next; the form-level schema overwrites any
 		// error for the same field below, so the two never conflict — fields the
 		// schema doesn't cover keep their field-level error.
 		for (const [name, validator] of field_validators) {
@@ -411,11 +442,27 @@
 	/*  Form submission                                                    */
 	/* ------------------------------------------------------------------ */
 
+	/**
+	 * Set from the moment a submit starts until it ends, validation included.
+	 * `is_submitting` only turns on once `onsubmit` runs, so a second submit
+	 * while an async schema still validated (a double click, Enter twice)
+	 * validated and submitted again.
+	 */
+	let submit_in_flight = false;
+
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
 
-		if (effectively_submitting) return;
+		if (submit_in_flight || effectively_submitting) return;
+		submit_in_flight = true;
+		try {
+			await submit();
+		} finally {
+			submit_in_flight = false;
+		}
+	}
 
+	async function submit() {
 		// Validate all fields
 		const field_errors = await validate(form_data);
 		errors = field_errors;
@@ -470,7 +517,7 @@
 
 		let result: void | Promise<void>;
 		try {
-			result = onsubmit({ data, is_valid: valid });
+			result = onsubmit({ data: data_state, is_valid: valid });
 		} catch (error) {
 			onerror?.({ errors: {}, error });
 			return;
@@ -502,7 +549,12 @@
 	}
 </script>
 
+<!-- novalidate: errors show as the form's own messages (validate reads the
+     native constraints), not as the browser's popup, which would also cancel
+     the submit before they could show -->
 <form
+	bind:this={form_element}
+	novalidate
 	{id}
 	class={['form', class_name].filter(Boolean).join(' ')}
 	class:dense

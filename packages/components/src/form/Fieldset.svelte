@@ -7,6 +7,7 @@
 
 <script lang="ts">
 	import { getContext, setContext, type Snippet } from 'svelte';
+	import { ripple } from '@delightstack/utilities';
 	import Expand from '../display/Expand.svelte';
 	import Button from '../actions/Button.svelte';
 
@@ -86,8 +87,19 @@
 		}
 	}
 
-	function expandIfCollapsed() {
-		if (collapsible && collapsed) collapsed = false;
+	let legend_element = $state<HTMLLegendElement>();
+
+	/**
+	 * "Show more" goes away as the content opens. When it had focus, focus moves
+	 * to the legend, the fieldset's toggle, instead of falling to the page.
+	 */
+	function expandIfCollapsed(e: MouseEvent) {
+		if (!collapsible || !collapsed) return;
+		const had_focus = (e.currentTarget as Element | null)?.contains(
+			document.activeElement,
+		);
+		collapsed = false;
+		if (had_focus) legend_element?.focus();
 	}
 </script>
 
@@ -106,12 +118,14 @@
 	{#if label}
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 		<legend
+			bind:this={legend_element}
 			class:collapsible
 			role={collapsible ? 'button' : undefined}
 			tabindex={collapsible ? 0 : undefined}
 			aria-expanded={collapsible ? !collapsed : undefined}
 			onclick={collapsible ? toggleCollapsed : undefined}
-			onkeydown={collapsible ? onKeyDown : undefined}>
+			onkeydown={collapsible ? onKeyDown : undefined}
+			{@attach ripple({ enabled: collapsible })}>
 			<span class="legend-text">
 				{label}
 				{#if required}
@@ -332,19 +346,31 @@
 		transition: color 200ms ease;
 
 		&.collapsible {
+			/* Anchors the ripple (absolute, inset 0); isolate keeps its z-index -1
+			   above the fieldset's background */
+			position: relative;
+			isolation: isolate;
 			cursor: pointer;
 			user-select: none;
 			-webkit-tap-highlight-color: transparent;
 			border-radius: var(--radius-md, 4px);
+			transition:
+				color 200ms ease,
+				scale 200ms ease;
 			@supports (corner-shape: squircle) {
 				corner-shape: squircle;
 				border-radius: calc(var(--radius-md, 4px) * var(--squircle-ratio, 2));
 			}
 
-			&:hover {
-				color: var(--color-action-fg, var(--color-action, hsl(220 70% 55%)));
-				/* Snap the color in on hover; the base rule eases it back out on leave. */
-				transition: none;
+			@media (hover: hover) {
+				&:hover {
+					color: var(--color-action-fg, var(--color-action, hsl(220 70% 55%)));
+					/* Snap the color in on hover; the base rule eases it back out on leave. */
+					transition: scale 200ms ease;
+				}
+			}
+			&:active {
+				scale: 0.97;
 			}
 			&:focus-visible {
 				outline: 2px solid var(--focus-ring-color, var(--color-action));
@@ -396,7 +422,9 @@
 
 	.content.grid {
 		display: grid;
-		grid-template-columns: repeat(var(--columns, 2), 1fr);
+		/* minmax(0, …): a bare 1fr won't shrink below its content's min-content
+		   width, so a wide child pushed the grid past the fieldset */
+		grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr));
 	}
 
 	/* Expand button — fills the collapsed body so a click anywhere on it (the
@@ -417,8 +445,10 @@
 	.fieldset.comfortable :global(.button.expand-button button) {
 		min-height: 3.5em;
 	}
-	.fieldset :global(.button.expand-button:hover) {
-		--color-text: var(--color-action, hsl(220 70% 55%));
+	@media (hover: hover) {
+		.fieldset :global(.button.expand-button:hover) {
+			--color-text: var(--color-action, hsl(220 70% 55%));
+		}
 	}
 	.expand-chevron {
 		flex-shrink: 0;

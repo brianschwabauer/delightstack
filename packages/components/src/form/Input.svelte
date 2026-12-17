@@ -27,10 +27,11 @@
 </script>
 
 <script lang="ts">
-	import { tooltip } from '@delightstack/utilities';
-	import { getContext, untrack, type Component, type Snippet } from 'svelte';
+	import { ripple, tooltip } from '@delightstack/utilities';
+	import { flushSync, getContext, untrack, type Component, type Snippet } from 'svelte';
 	import { scale } from 'svelte/transition';
 	import { flip } from 'svelte/animate';
+	import { onFormReset } from './form-reset.js';
 	import { backOut, quintOut } from 'svelte/easing';
 	import type { FormContext } from './Form.svelte';
 	import type { FieldsetContext } from './Fieldset.svelte';
@@ -261,11 +262,16 @@
 	 */
 	const context_driven = untrack(() => !!(form_ctx && name && value === undefined));
 
-	$effect(() => {
+	function pullFormValue() {
 		if (!context_driven || !form_ctx || !name) return;
 		const ctx_value = form_ctx.getValue(name);
 		if (ctx_value !== value) value = ctx_value as InputValue;
-	});
+	}
+	// Read now as well, so the first render (and the server's HTML) already
+	// holds the form's value: read in the effect alone, a filled field's label
+	// glided up from its resting spot once the page showed
+	untrack(pullFormValue);
+	$effect(pullFormValue);
 
 	/* ------------------------------------------------------------------ */
 	/*  Standalone parse validation (outside a Form)                       */
@@ -378,6 +384,11 @@
 		type === 'date' || type === 'time' || type === 'datetime-local',
 	);
 	const has_autocomplete = $derived(!!(options || onfilter));
+
+	/** A mask that takes only digits (`#`) brings up the number pad unless the app picks a keyboard. */
+	const field_inputmode = $derived(
+		inputmode ?? (mask && !/[A*]/.test(mask) ? ('numeric' as const) : undefined),
+	);
 
 	/** A unique CSS anchor name for native anchor positioning of the panel. */
 	const ac_anchor_name = $derived(
@@ -599,16 +610,64 @@
 		return result;
 	}
 
-	function stripMask(masked: string): string {
-		if (!mask) return masked;
+	/** Whether the mask takes a typed character at position `i` (not a literal). */
+	function isMaskSlot(i: number) {
+		const m = mask?.[i];
+		return m === '#' || m === 'A' || m === '*';
+	}
+
+	/**
+	 * The characters a user typed into masked text: a character is dropped where it is
+	 * the literal the mask has at its position, then any separator left over. Works
+	 * wherever in the field the edit was made.
+	 */
+	function typedChars(masked: string): string {
 		let result = '';
-		for (let i = 0; i < masked.length && i < mask.length; i++) {
-			const m = mask[i];
-			if (m === '#' || m === 'A' || m === '*') {
-				result += masked[i];
+		for (let i = 0; i < masked.length; i++) {
+			if (mask?.[i] !== undefined && !isMaskSlot(i) && masked[i] === mask[i]) continue;
+			result += masked[i];
+		}
+		return result.replace(/[^a-zA-Z0-9]/g, '');
+	}
+
+	/**
+	 * Formats an edited masked field again and keeps the caret after the typed character
+	 * it followed (writing the value alone sends it to the end, so a fix in the middle of
+	 * a phone number sent the next keys to the end). A Backspace or Delete that removed
+	 * only a literal of the mask removes the typed character beyond it instead; otherwise
+	 * the literal comes straight back and the key does nothing.
+	 */
+	function remask(
+		field: HTMLInputElement | HTMLTextAreaElement,
+		previous: string,
+		input_type: string | undefined,
+	): string {
+		const text = field.value;
+		const caret = field.selectionStart ?? text.length;
+		let typed = typedChars(text);
+		let before = typedChars(text.slice(0, caret)).length;
+		if (typed === typedChars(previous)) {
+			if (input_type === 'deleteContentBackward' && before > 0) {
+				typed = typed.slice(0, before - 1) + typed.slice(before);
+				before--;
+			} else if (input_type === 'deleteContentForward') {
+				typed = typed.slice(0, before) + typed.slice(before + 1);
 			}
 		}
-		return result;
+		const masked = applyMask(typed);
+		field.value = masked;
+		// applyMask writes one character per mask position, so the caret goes after
+		// the position holding the `before`-th typed character
+		let position = 0;
+		for (let i = 0, seen = 0; i < masked.length && seen < before; i++) {
+			if (isMaskSlot(i)) seen++;
+			position = i + 1;
+		}
+		// Nothing typed before it: past the mask's leading literals, as "(" in "(###)"
+		if (before === 0)
+			while (position < masked.length && !isMaskSlot(position)) position++;
+		if (field === document.activeElement) field.setSelectionRange(position, position);
+		return masked;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -817,10 +876,7 @@
 		let new_value: string | number | null = target.value;
 
 		if (mask) {
-			const masked = new_value as string;
-			const raw = stripMask(masked) + masked.slice((value as string)?.length ?? 0);
-			new_value = applyMask(raw.replace(/[^a-zA-Z0-9]/g, ''));
-			target.value = new_value as string;
+			new_value = remask(target, String(value ?? ''), (e as InputEvent).inputType);
 		}
 
 		if (is_number) {
@@ -1035,27 +1091,115 @@
 		}
 	}
 
+	/**
+	 * A file's remove button. Its row goes away (and the rows after it are
+	 * rebuilt), so when it had focus, focus moves to the remove button now in
+	 * its place, the last one, "Add files", or the "Choose file" field, instead
+	 * of falling to the page.
+	 */
+	function removeFileFrom(index: number, e: MouseEvent) {
+		const button = e.currentTarget as HTMLElement;
+		const had_focus = button.contains(document.activeElement);
+		removeFile(index);
+		if (!had_focus) return;
+		flushSync();
+		if (button.isConnected) return;
+		const removes = wrapper_element?.querySelectorAll<HTMLElement>('.file-item button');
+		const target =
+			removes?.[index] ??
+			removes?.[removes.length - 1] ??
+			wrapper_element?.querySelector<HTMLElement>('.file-add-row button') ??
+			input_element;
+		target?.focus();
+	}
+
 	/* ---- Chips / Multiple ---- */
 	function handleChipInput(e: Event) {
 		const target = e.target as HTMLInputElement;
 		let text = target.value;
-		if (mask) {
-			text = applyMask(text.replace(/[^a-zA-Z0-9]/g, ''));
-			target.value = text;
+		/* A comma that got into the draft anyway (its beforeinput couldn't be cancelled,
+		   or it came without one, as a paste) still ends a chip. Text an IME is still
+		   composing waits for compositionend. */
+		if (!(e as InputEvent).isComposing && text.includes(',')) {
+			splitDraft(text, target.selectionStart ?? text.length);
+			return;
 		}
+		if (mask) text = remask(target, chip_input_value, (e as InputEvent).inputType);
 		chip_input_value = text;
+		filterForDraft(text);
+	}
 
-		/* The draft text drives the autocomplete panel, same as a plain field. */
-		if (has_autocomplete) {
-			openAutocomplete();
-			if (onfilter) {
-				clearTimeout(ac_debounce_timer);
-				ac_debounce_timer = setTimeout(() => filterAutocomplete(text), 300);
-			}
+	/** The draft text drives the autocomplete panel, same as a plain field. */
+	function filterForDraft(text: string) {
+		if (!has_autocomplete) return;
+		openAutocomplete();
+		if (onfilter) {
+			clearTimeout(ac_debounce_timer);
+			ac_debounce_timer = setTimeout(() => filterAutocomplete(text), 300);
 		}
 	}
 
+	/**
+	 * A comma typed or pasted ends a chip. It is read from the text being inserted, not
+	 * from keydown: Android keyboards report most keys to keydown as "Unidentified"
+	 * (keyCode 229), so a `,` there was never seen. Handled before the insertion, so a
+	 * draft at `maxlength` still takes the comma. Text an IME is still composing is left
+	 * alone until compositionend.
+	 */
+	function handleChipBeforeInput(e: InputEvent) {
+		const data = e.data;
+		if (e.isComposing || !data?.includes(',')) return;
+		const el = e.currentTarget as HTMLInputElement;
+		const text = el.value;
+		const start = el.selectionStart ?? text.length;
+		const end = el.selectionEnd ?? text.length;
+		e.preventDefault();
+		splitDraft(text.slice(0, start) + data + text.slice(end), start + data.length);
+	}
+
+	function handleChipCompositionEnd(e: CompositionEvent) {
+		const el = e.currentTarget as HTMLInputElement;
+		if (el.value.includes(','))
+			splitDraft(el.value, el.selectionStart ?? el.value.length);
+	}
+
+	/** A chip's text as the field would hold it: masked, and cut to `maxlength`. */
+	function fitChipText(text: string) {
+		const fitted = mask ? applyMask(typedChars(text)) : text;
+		return maxlength ? fitted.slice(0, maxlength) : fitted;
+	}
+
+	/**
+	 * Every comma-ended piece of `text` becomes a chip; the text after the last comma
+	 * stays as the draft, with the caret where it was in it (`caret` is its index in
+	 * `text`).
+	 */
+	function splitDraft(text: string, caret: number) {
+		const pieces = text.split(',');
+		const rest = pieces.pop() ?? '';
+		addChips(pieces.map((piece) => fitChipText(piece.trim())));
+		const trimmed = rest.trimStart();
+		const draft = fitChipText(trimmed);
+		const caret_in_rest = caret - (text.length - trimmed.length);
+		chip_input_value = draft;
+		// Written to the field as well: the draft state may not have changed (a comma
+		// typed into an empty draft), and then the field would keep the comma
+		if (input_element instanceof HTMLInputElement) {
+			input_element.value = draft;
+			if (input_element === document.activeElement) {
+				const at = mask
+					? draft.length
+					: Math.max(0, Math.min(caret_in_rest, draft.length));
+				input_element.setSelectionRange(at, at);
+			}
+		}
+		filterForDraft(draft);
+	}
+
 	function handleChipKeyDown(e: KeyboardEvent) {
+		/* Enter that only confirms an IME composition belongs to the IME. Safari sends
+		   that keydown after compositionend, so only its keyCode (229) gives it away. */
+		if (e.isComposing || e.keyCode === 229) return;
 		/* With the autocomplete panel showing, navigation keys go to the panel and
 		   Enter picks the highlighted suggestion; text matching no suggestion
 		   falls back to a raw chip. */
@@ -1075,7 +1219,7 @@
 				return;
 			}
 		}
-		if (e.key === 'Enter' || e.key === ',') {
+		if (e.key === 'Enter') {
 			e.preventDefault();
 			addChip();
 		} else if (e.key === 'Backspace' && chip_input_value === '' && chip_list.length > 0) {
@@ -1083,17 +1227,26 @@
 		}
 	}
 
+	/** Adds each piece as a chip, skipping empty ones and chips already there, as one change. */
+	function addChips(pieces: string[]) {
+		if (effectively_disabled || readonly) return;
+		const next = [...chip_list];
+		for (const piece of pieces) {
+			const chip = piece.trim();
+			if (chip && !next.includes(chip)) next.push(chip);
+		}
+		if (next.length === chip_list.length) return;
+		value = next;
+		if (form_ctx && name) form_ctx.setValue(name, value);
+		reparseIfErrored();
+		oninput?.({ value });
+		commitChange({ value });
+	}
+
 	function addChip() {
 		if (effectively_disabled || readonly) return;
-		const trimmed = chip_input_value.trim();
-		if (!trimmed) return;
-		if (!chip_list.includes(trimmed)) {
-			value = [...chip_list, trimmed];
-			if (form_ctx && name) form_ctx.setValue(name, value);
-			reparseIfErrored();
-			oninput?.({ value });
-			commitChange({ value });
-		}
+		if (!chip_input_value.trim()) return;
+		addChips([chip_input_value]);
 		chip_input_value = '';
 	}
 
@@ -1146,6 +1299,10 @@
 	/* ---- Autocomplete keyboard ---- */
 	function handleKeyDown(e: KeyboardEvent) {
 		if (!ac_shown) return;
+		/* Keys an IME is using to compose (Enter to confirm, arrows through candidates,
+		   Escape to cancel) are its own. Safari's confirming Enter comes after
+		   compositionend, so only keyCode 229 gives it away. */
+		if (e.isComposing || e.keyCode === 229) return;
 
 		switch (e.key) {
 			case 'ArrowDown': {
@@ -1232,6 +1389,38 @@
 		});
 		return () => created.forEach((u) => URL.revokeObjectURL(u));
 	});
+
+	/** The value the field started with, which a native form reset goes back to. */
+	const default_value = untrack(() => value);
+
+	/* A native reset of a plain <form> puts each native field back to its default
+	   attribute, which Svelte never writes: the field showed (and submitted) ''
+	   while the value stayed. Go back to the starting value instead, the way a
+	   native field goes back to its default, then put the native fields back in
+	   step with what shows. */
+	$effect(() =>
+		onFormReset(wrapper_element, () => {
+			if (!context_driven) {
+				value = default_value;
+				parse_error = undefined;
+			}
+			ac_open = false;
+			flushSync();
+			if (multiple && !is_file && !is_color) {
+				chip_input_value = '';
+				if (input_element instanceof HTMLInputElement) input_element.value = '';
+			} else if (is_file) {
+				syncFileInput(file_list);
+			} else {
+				const field = textarea_element ?? input_element;
+				if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)
+					field.value = String(value ?? '');
+			}
+			const picker =
+				wrapper_element?.querySelector<HTMLInputElement>('input[type="color"]');
+			if (picker) picker.value = typeof value === 'string' && value ? value : '#000000';
+		}),
+	);
 
 	/** Whether the clear button should show */
 	const show_clear = $derived.by(() => {
@@ -1330,7 +1519,12 @@
 							aria-label="Remove {chip}"
 							disabled={effectively_disabled || readonly}
 							onpointerdown={(e) => e.preventDefault()}
-							onclick={(e) => removeChipFrom(i, e)}>
+							onclick={(e) => removeChipFrom(i, e)}
+							{@attach ripple({
+								enabled: !effectively_disabled && !readonly,
+								centered: true,
+								opacity: 0.25,
+							})}>
 							<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
 								<path
 									d="M18 6L6 18M6 6l12 12"
@@ -1342,6 +1536,10 @@
 						</button>
 					</span>
 				{/each}
+				<!-- enterkeyhint: Enter adds a chip. Without a hint, Android shows "Next"
+				     when another field follows, and that key moves focus without sending
+				     any keydown. A tag is not a sentence: no capital at the start of each
+				     chip and no autocorrect rewriting it as it ends, unless the app asks. -->
 				<input
 					type="text"
 					class="chip-input"
@@ -1360,9 +1558,24 @@
 					aria-controls={has_autocomplete ? `${id}-listbox` : undefined}
 					aria-activedescendant={ac_active_id}
 					aria-label={label || placeholder || 'Add tag'}
+					aria-invalid={has_error || undefined}
+					aria-required={required || undefined}
+					aria-busy={save.busy || undefined}
+					aria-describedby={has_error
+						? `${id}-error`
+						: description
+							? `${id}-description`
+							: undefined}
+					enterkeyhint="enter"
+					inputmode={field_inputmode}
+					autocapitalize={autocapitalize ?? 'off'}
+					autocorrect="off"
+					spellcheck={spellcheck ?? false}
 					onfocus={handleFocus}
 					onblur={handleBlur}
+					onbeforeinput={handleChipBeforeInput}
 					oninput={handleChipInput}
+					oncompositionend={handleChipCompositionEnd}
 					onkeydown={handleChipKeyDown} />
 			</div>
 		{:else if is_textarea}
@@ -1382,7 +1595,7 @@
 				{maxlength}
 				{minlength}
 				{autocomplete}
-				{inputmode}
+				inputmode={field_inputmode}
 				{autocapitalize}
 				{spellcheck}
 				aria-invalid={has_error || undefined}
@@ -1482,7 +1695,7 @@
 								class="input-pill-btn"
 								aria-label="Remove {preview.name}"
 								disabled={effectively_disabled}
-								onclick={() => removeFile(i)}>
+								onclick={(e) => removeFileFrom(i, e)}>
 								<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
 									<path
 										d="M18 6L6 18M6 6l12 12"
@@ -1570,7 +1783,9 @@
 				oninput={handleInput}
 				onchange={handleChange} />
 		{:else}
-			<!-- Standard input -->
+			<!-- Standard input. enterkeyhint: Enter picks the highlighted suggestion.
+			     Without a hint, Android shows "Next" when another field follows, and
+			     that key sends no keydown. -->
 			<input
 				bind:this={input_element}
 				{id}
@@ -1590,7 +1805,8 @@
 				{max}
 				step={is_number ? step : undefined}
 				autocomplete={has_autocomplete ? 'off' : autocomplete}
-				{inputmode}
+				enterkeyhint={has_autocomplete ? 'enter' : undefined}
+				inputmode={field_inputmode}
 				{autocapitalize}
 				{spellcheck}
 				role={has_autocomplete ? 'combobox' : undefined}
@@ -2097,13 +2313,16 @@
 		border-top-color: transparent;
 	}
 
-	.wrapper:hover::before {
-		border-color: var(--_border-hover);
-		/* Snap the border color in on hover; the base rule eases it back out on leave. */
-		transition: none;
-	}
-	.input.has-label .wrapper:hover::before {
-		border-top-color: transparent;
+	/* Only where there is hover: a touch screen keeps :hover on what was tapped last. */
+	@media (hover: hover) {
+		.wrapper:hover::before {
+			border-color: var(--_border-hover);
+			/* Snap the border color in on hover; the base rule eases it back out on leave. */
+			transition: none;
+		}
+		.input.has-label .wrapper:hover::before {
+			border-top-color: transparent;
+		}
 	}
 
 	.wrapper.focused::before {
@@ -2243,7 +2462,6 @@
 			translate: 3px 3px;
 		}
 
-		&:hover,
 		&.dragging {
 			--_grip: var(--_text);
 
@@ -2258,6 +2476,22 @@
 				transition:
 					opacity 150ms ease,
 					translate 150ms var(--_ease);
+			}
+		}
+		@media (hover: hover) {
+			&:hover {
+				--_grip: var(--_text);
+
+				&::before {
+					transition: none;
+				}
+				&::after {
+					opacity: 1;
+					translate: 0 0;
+					transition:
+						opacity 150ms ease,
+						translate 150ms var(--_ease);
+				}
 			}
 		}
 
@@ -2476,19 +2710,21 @@
 	}
 
 	/* --- Hover ---------------------------------------------------------- */
-	.wrapper:hover label {
-		border-top-color: var(--_border-hover);
-		/* Snap the notch color in on hover; the base rule eases it back out on leave. */
-		transition: color var(--_duration) var(--_ease);
-	}
-	.wrapper:hover label.floated {
-		border-top-color: transparent;
-	}
-	.wrapper:hover label.floated::before,
-	.wrapper:hover label.floated::after {
-		border-top-color: var(--_border-hover);
-		/* Snap the notch shoulders in on hover; the base rule eases them back out. */
-		transition: min-width 200ms var(--_ease-label);
+	@media (hover: hover) {
+		.wrapper:hover label {
+			border-top-color: var(--_border-hover);
+			/* Snap the notch color in on hover; the base rule eases it back out on leave. */
+			transition: color var(--_duration) var(--_ease);
+		}
+		.wrapper:hover label.floated {
+			border-top-color: transparent;
+		}
+		.wrapper:hover label.floated::before,
+		.wrapper:hover label.floated::after {
+			border-top-color: var(--_border-hover);
+			/* Snap the notch shoulders in on hover; the base rule eases them back out. */
+			transition: min-width 200ms var(--_ease-label);
+		}
 	}
 
 	/* --- Focused -------------------------------------------------------- */
@@ -2626,9 +2862,13 @@
 		opacity: 0;
 		transition: opacity var(--_duration) var(--_ease);
 	}
-	.wrapper:hover :global(.button.input-clear-btn),
 	.wrapper.focused :global(.button.input-clear-btn) {
 		opacity: 1;
+	}
+	@media (hover: hover) {
+		.wrapper:hover :global(.button.input-clear-btn) {
+			opacity: 1;
+		}
 	}
 
 	/* ================================================================== */
@@ -2890,6 +3130,8 @@
 		cursor: pointer;
 		opacity: 0.75;
 		flex-shrink: 0;
+		/* Keeps the ripple (z-index -1) above the chip's fill and under the icon */
+		isolation: isolate;
 		transition:
 			opacity var(--_duration) var(--_ease),
 			background var(--_duration) var(--_ease);
@@ -2904,11 +3146,13 @@
 		inset: -10px;
 	}
 
-	.chip-remove:hover {
-		opacity: 1;
-		background: color-mix(in oklch, currentColor 22%, transparent);
-		/* Snap the tint in on hover; keep the opacity reveal eased both ways. */
-		transition: opacity var(--_duration) var(--_ease);
+	@media (hover: hover) {
+		.chip-remove:hover {
+			opacity: 1;
+			background: color-mix(in oklch, currentColor 22%, transparent);
+			/* Snap the tint in on hover; keep the opacity reveal eased both ways. */
+			transition: opacity var(--_duration) var(--_ease);
+		}
 	}
 
 	/* The chip is filled with the action colour, so the ring is drawn in the

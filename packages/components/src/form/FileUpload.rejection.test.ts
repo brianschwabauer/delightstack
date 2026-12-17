@@ -26,7 +26,12 @@ function pickWrongType(props: Record<string, unknown>) {
 
 	const input = target.querySelector<HTMLInputElement>('input[type="file"]')!;
 	const file = new File(['hello'], 'notes.txt', { type: 'text/plain' });
-	Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+	// Writable, as in a browser: the component puts its list back on the input
+	Object.defineProperty(input, 'files', {
+		configurable: true,
+		writable: true,
+		value: [file],
+	});
 	input.dispatchEvent(new Event('change', { bubbles: true }));
 	flushSync();
 	return target;

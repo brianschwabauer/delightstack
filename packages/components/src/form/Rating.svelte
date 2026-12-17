@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { tooltip } from '@delightstack/utilities';
+	import { ripple, tooltip } from '@delightstack/utilities';
 	import { getContext, untrack } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import { onFormReset } from './form-reset.js';
 	import type { FieldsetContext } from './Fieldset.svelte';
 
 	const propId = $props.id();
@@ -112,12 +113,28 @@
 
 	// Context-driven: drive the rating value from the form data when inside a
 	// Form with a name — no bind:value needed.
-	$effect(() => {
+	function pullFormValue() {
 		if (!context_driven || !form_ctx || !name) return;
 		const ctx_value = form_ctx.getValue(name);
 		const next = ctx_value == null ? 0 : Number(ctx_value);
 		if (!Number.isNaN(next) && next !== value) value = next;
-	});
+	}
+	// Read now as well, so the first render (and the server's HTML) already
+	// shows the form's value: read in the effect alone, the stars filled in on load
+	untrack(pullFormValue);
+	$effect(pullFormValue);
+
+	/** The rating it started with, which a native form reset goes back to. */
+	const default_value = untrack(() => value);
+
+	/* A native reset of a plain <form> leaves the hidden input alone, so the
+	   rating kept its value: it goes back to the one it started with, and the
+	   hidden input follows. */
+	$effect(() =>
+		onFormReset(root_element, () => {
+			if (!context_driven) value = default_value;
+		}),
+	);
 
 	/** Writes the value into the form data, marks touched, and emits onchange */
 	function emitChange() {
@@ -148,6 +165,10 @@
 
 	function selectValue(newValue: number) {
 		if (!isInteractive) return;
+		// The slider is what takes focus, as the stars are hidden from assistive
+		// technology (a click left focus on a hidden star button). A pointer press
+		// shows no focus ring.
+		root_element?.focus({ preventScroll: true, focusVisible: false } as FocusOptions);
 		if (clearable && newValue === current) {
 			value = 0;
 		} else {
@@ -158,8 +179,10 @@
 		emitChange();
 	}
 
-	function hoverStar(newValue: number) {
-		if (!isInteractive) return;
+	function hoverStar(newValue: number, e: PointerEvent) {
+		// A touch has no hover: the preview of a tapped star stayed on after the
+		// tap (mouseenter fires for a tap, and no mouseleave follows)
+		if (!isInteractive || e.pointerType === 'touch') return;
 		hoverValue = newValue;
 		isHovering = true;
 		onhover?.({ value: newValue });
@@ -224,7 +247,7 @@
 		aria-describedby={resolved_error ? `${id}-error` : undefined}
 		tabindex={isInteractive ? 0 : -1}
 		onkeydown={onKeyDown}
-		onmouseleave={hoverEnd}
+		onpointerleave={hoverEnd}
 		{@attach tooltip(tooltip_message)}
 		style:font-size={`var(--control-font-${size})`}
 		{id}>
@@ -240,7 +263,8 @@
 					class="star-wrapper"
 					class:bouncing={isBouncing}
 					style:width="{px}px"
-					style:height="{px}px">
+					style:height="{px}px"
+					{@attach ripple({ enabled: isInteractive, centered: true, opacity: 0.15 })}>
 					{#if precision === 0.5 && isInteractive}
 						<!-- One drawing per star: an inactive star with the active star layered
 						     on top, clipped to the left half for a half value. Two separately
@@ -266,7 +290,7 @@
 							disabled={effectively_disabled}
 							aria-hidden="true"
 							onclick={() => selectValue(vals.half)}
-							onmouseenter={() => hoverStar(vals.half)}>
+							onpointerenter={(e) => hoverStar(vals.half, e)}>
 						</button>
 						<!-- Right half (1.0) -->
 						<button
@@ -276,7 +300,7 @@
 							disabled={effectively_disabled}
 							aria-hidden="true"
 							onclick={() => selectValue(vals.full)}
-							onmouseenter={() => hoverStar(vals.full)}>
+							onpointerenter={(e) => hoverStar(vals.full, e)}>
 						</button>
 					{:else}
 						<!-- Full star button -->
@@ -287,7 +311,7 @@
 							disabled={effectively_disabled || readonly}
 							aria-hidden="true"
 							onclick={() => selectValue(vals.full)}
-							onmouseenter={() => hoverStar(vals.full)}>
+							onpointerenter={(e) => hoverStar(vals.full, e)}>
 							<svg viewBox="0 0 24 24" width={px} height={px} aria-hidden="true">
 								<path
 									d={starPath}
@@ -376,6 +400,10 @@
 		display: inline-flex;
 		flex-shrink: 0;
 		perspective: 100px;
+		/* The ripple's round clip, under the star; isolate keeps its z-index -1
+		   above the page */
+		border-radius: 50%;
+		isolation: isolate;
 
 		&.bouncing {
 			animation: bounce 300ms cubic-bezier(0.4, 0, 0.2, 1);

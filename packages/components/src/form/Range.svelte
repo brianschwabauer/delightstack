@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { tooltip } from '@delightstack/utilities';
-	import { getContext, untrack } from 'svelte';
+	import { flushSync, getContext, untrack } from 'svelte';
 	import type { FormContext } from './Form.svelte';
+	import { onFormReset } from './form-reset.js';
 	import type { FieldsetContext } from './Fieldset.svelte';
 	import { roundToStep, snapToStep, stepCount } from './range-step.js';
 
@@ -104,6 +105,7 @@
 	const form_ctx = getContext<FormContext | undefined>('form');
 	const fieldset_ctx = getContext<FieldsetContext | undefined>('fieldset');
 	let lower_input = $state<HTMLInputElement | undefined>(undefined);
+	let upper_input = $state<HTMLInputElement | undefined>(undefined);
 
 	/**
 	 * Context-driven mode: inside a Form, with a name, and no value passed,
@@ -133,7 +135,7 @@
 
 	// Pull the value from the form data. Declared before the push effect so it
 	// runs first on mount — the form's value wins over the prop default.
-	$effect(() => {
+	function pullFormValue() {
 		if (!context_driven || !form_ctx || !name) return;
 		const ctx_value = form_ctx.getValue(name);
 		if (range) {
@@ -147,7 +149,12 @@
 			const next = Number(ctx_value);
 			if (!Number.isNaN(next) && next !== value) value = next;
 		}
-	});
+	}
+	// Read now as well, so the first render (and the server's HTML) already shows
+	// the form's value: read in the effect alone, the slider drew at its default
+	// first and then glided to it
+	untrack(pullFormValue);
+	$effect(pullFormValue);
 
 	// Push the current value into the form data. Called synchronously from the
 	// value-change handlers (not a $effect) so the form data is fresh before the
@@ -172,6 +179,14 @@
 	const upper_thumb_offset = $derived(0.5 - upper_pct / 100);
 
 	const is_dragging = $derived(lower_dragging || upper_dragging);
+
+	/**
+	 * Both thumbs on one value in the upper half: the lower input goes on top,
+	 * so a press there grabs the thumb that can move down alone. (The upper
+	 * input lies over the lower, so at the maximum a drag could only move both
+	 * together, and they never came apart.)
+	 */
+	const lower_raised = $derived(range && lower_value >= upper_value && lower_pct > 50);
 
 	// Visual pixel offsets for track segments to follow the handle during magnetic drag
 	const lower_visual_offset = $derived(active_thumb === 'lower' ? overshoot_px : 0);
@@ -217,15 +232,27 @@
 		if (is_dragging) updateOvershoot();
 	}
 
-	function onLowerChange() {
+	/** The user finished a change: mark the field touched and report the value. */
+	function commitValue() {
 		if (form_ctx && name) form_ctx.setTouched(name);
 		onchange?.({ value: emitValue() });
 	}
 
-	function onUpperChange() {
-		if (form_ctx && name) form_ctx.setTouched(name);
-		onchange?.({ value: emitValue() });
-	}
+	/** The value the slider started with, which a native form reset goes back to. */
+	const default_value = untrack(() => value);
+
+	/* A native reset of a plain <form> moves the inputs to their default (the
+	   midpoint, as Svelte never writes the attribute) while the slider kept
+	   showing the old value. Go back to the starting value, and put the inputs
+	   on what the slider shows. */
+	$effect(() =>
+		onFormReset(lower_input, () => {
+			if (!context_driven) value = default_value;
+			flushSync();
+			if (lower_input) lower_input.value = String(lower_value);
+			if (upper_input) upper_input.value = String(upper_value);
+		}),
+	);
 
 	function rawPctFromPointer(e: PointerEvent): number {
 		if (!drag_wrapper) return 0;
@@ -255,50 +282,151 @@
 
 	// --- Track click-and-drag (custom pointer capture on wrapper) ---
 
+	/**
+	 * A touch on the track, waiting for its first move (a drag) or its release
+	 * (a tap) before it moves a thumb: a touch that turns into a page scroll
+	 * gets a pointercancel and changes nothing. (Moving the thumb on touchstart
+	 * set the slider whenever a scroll started on it.)
+	 */
+	let pending_touch: 'lower' | 'upper' | null = null;
+	/** Where that touch went down */
+	let touch_start = { x: 0, y: 0 };
+	/** Whether the drag under way started on the track (a native thumb drag commits on change) */
+	let track_drag = false;
+	/**
+	 * The thumb input a track-style press began on (a touch on a vertical
+	 * slider). That input runs its own press too, and Chrome ends it with a
+	 * change event, whose handler commits: committing at pointerup as well
+	 * reported the drag twice.
+	 */
+	let native_press: HTMLInputElement | null = null;
+
+	/** The press ended: commit once, leaving it to the native change when there is one */
+	function commitPress() {
+		const input = native_press;
+		native_press = null;
+		if (!input) return commitValue();
+		// The change comes in the same task as the pointerup; a browser that
+		// sends none still gets its one commit
+		let changed = false;
+		const mark = () => (changed = true);
+		input.addEventListener('change', mark, { once: true });
+		setTimeout(() => {
+			input.removeEventListener('change', mark);
+			if (!changed) commitValue();
+		});
+	}
+
 	function onTrackPointerDown(e: PointerEvent) {
 		if (effectively_disabled) return;
-		if (e.target instanceof HTMLInputElement) return;
+		// A press on a thumb is the native input's drag, except a touch on a
+		// vertical one: Chrome only slides a native thumb by touch along the
+		// input's own axis, and the rotation is on this wrapper, so it never
+		// moved. Those touches drag as the track does.
+		const thumb_input = e.target instanceof HTMLInputElement ? e.target : null;
+		if (thumb_input && !(vertical && e.pointerType === 'touch')) return;
 		e.preventDefault();
+		native_press = thumb_input;
 
 		drag_wrapper = e.currentTarget as HTMLElement;
 		const v = valueFromPointer(e);
 
 		let thumb: 'lower' | 'upper' = 'lower';
-		if (range && Array.isArray(value)) {
+		if (thumb_input) {
+			thumb = thumb_input === upper_input ? 'upper' : 'lower';
+		} else if (range && Array.isArray(value)) {
 			const lower_dist = Math.abs(v - lower_value);
 			const upper_dist = Math.abs(v - upper_value);
-			thumb = lower_dist <= upper_dist ? 'lower' : 'upper';
+			// Thumbs on one value: the side of the press picks the one that can move there alone
+			thumb =
+				lower_dist < upper_dist || (lower_dist === upper_dist && v <= lower_value)
+					? 'lower'
+					: 'upper';
 		}
 
-		active_thumb = thumb;
 		drag_wrapper.setPointerCapture(e.pointerId);
-		if (thumb === 'lower') lower_dragging = true;
-		else upper_dragging = true;
-
+		// As a native slider does: the pressed slider takes focus, so the arrow
+		// keys move it next (preventDefault above stops the press from focusing
+		// anything), and like a pointer press it shows no focus ring (Chrome
+		// counts a script focus as a keyboard one)
+		(thumb === 'upper' ? upper_input : lower_input)?.focus({
+			preventScroll: true,
+			focusVisible: false,
+		} as FocusOptions);
+		if (e.pointerType === 'touch') {
+			pending_touch = thumb;
+			touch_start = { x: e.clientX, y: e.clientY };
+			return;
+		}
+		startTrackDrag(thumb);
 		setValueForThumb(v);
 		oninput?.({ value: emitValue() });
 	}
 
-	function onTrackPointerMove(e: PointerEvent) {
-		if (!active_thumb) return;
-		// Only update value for track-initiated drags (wrapper has capture, so
-		// target is the wrapper). For native thumb drags the event bubbles from
-		// the input and the native oninput handler manages the value instead.
-		if (!(e.target instanceof HTMLInputElement)) {
-			setValueForThumb(valueFromPointer(e));
-			oninput?.({ value: emitValue() });
-		}
+	function startTrackDrag(thumb: 'lower' | 'upper') {
+		track_drag = true;
+		active_thumb = thumb;
+		if (thumb === 'lower') lower_dragging = true;
+		else upper_dragging = true;
 	}
 
-	function onTrackPointerUp() {
-		if (!active_thumb) return;
+	function onTrackPointerMove(e: PointerEvent) {
+		if (pending_touch) {
+			// Chrome sends one move before it cancels a touch to scroll: a move
+			// across the slider waits for that cancel, one along it starts the drag
+			const dx = Math.abs(e.clientX - touch_start.x);
+			const dy = Math.abs(e.clientY - touch_start.y);
+			if (vertical ? dx > dy : dy > dx) return;
+			startTrackDrag(pending_touch);
+			pending_touch = null;
+		}
+		// Only track drags move the value here; a native thumb drag's moves
+		// bubble from the input, and its own input handler follows them
+		if (!active_thumb || !track_drag) return;
+		setValueForThumb(valueFromPointer(e));
+		oninput?.({ value: emitValue() });
+	}
+
+	function onTrackPointerUp(e: PointerEvent) {
+		if (pending_touch) {
+			// A tap: the thumb goes where it landed
+			active_thumb = pending_touch;
+			pending_touch = null;
+			setValueForThumb(valueFromPointer(e));
+			oninput?.({ value: emitValue() });
+			active_thumb = null;
+			drag_wrapper = null;
+			commitPress();
+			return;
+		}
+		// A native thumb drag bubbles its pointerup here too: it ends on
+		// lostpointercapture, and its change event commits (committing here as
+		// well reported it twice)
+		if (!active_thumb || !track_drag) return;
+		endTrackDrag();
+		commitPress();
+	}
+
+	/** The browser took the pointer (a scroll, a system gesture): end the drag where it is */
+	function onTrackPointerCancel() {
+		const moved = !!active_thumb && track_drag;
+		pending_touch = null;
+		if (!moved) {
+			native_press = null;
+			if (!active_thumb) drag_wrapper = null;
+			return;
+		}
+		endTrackDrag();
+		commitPress();
+	}
+
+	function endTrackDrag() {
 		if (active_thumb === 'lower') lower_dragging = false;
-		else upper_dragging = false;
+		else if (active_thumb === 'upper') upper_dragging = false;
+		track_drag = false;
 		active_thumb = null;
 		overshoot_px = 0;
 		drag_wrapper = null;
-		if (form_ctx && name) form_ctx.setTouched(name);
-		onchange?.({ value: emitValue() });
 	}
 
 	// --- Native thumb drag detection via pointer capture events ---
@@ -397,7 +525,8 @@
 		class="range-wrapper"
 		onpointerdown={onTrackPointerDown}
 		onpointermove={onTrackPointerMove}
-		onpointerup={onTrackPointerUp}>
+		onpointerup={onTrackPointerUp}
+		onpointercancel={onTrackPointerCancel}>
 		{#if show_value}
 			<span
 				class="value-tooltip"
@@ -463,6 +592,7 @@
 			disabled={effectively_disabled}
 			value={lower_value}
 			class="lower"
+			class:raised={lower_raised}
 			aria-valuenow={lower_value}
 			aria-valuemin={min}
 			aria-valuemax={range ? upper_value : max}
@@ -471,7 +601,7 @@
 			aria-invalid={!!resolved_error || undefined}
 			aria-describedby={resolved_error ? `${id}-error` : undefined}
 			oninput={onLowerInput}
-			onchange={onLowerChange}
+			onchange={commitValue}
 			onpointerenter={() => (lower_hovering = true)}
 			onpointerleave={() => (lower_hovering = false)}
 			ongotpointercapture={(e) => onThumbCaptureStart('lower', e)}
@@ -479,6 +609,7 @@
 
 		{#if range}
 			<input
+				bind:this={upper_input}
 				type="range"
 				{min}
 				{max}
@@ -498,7 +629,7 @@
 						? `${label} upper`
 						: 'Range upper value'}
 				oninput={onUpperInput}
-				onchange={onUpperChange}
+				onchange={commitValue}
 				onpointerenter={() => (upper_hovering = true)}
 				onpointerleave={() => (upper_hovering = false)}
 				ongotpointercapture={(e) => onThumbCaptureStart('upper', e)}
@@ -637,6 +768,11 @@
 		display: flex;
 		align-items: center;
 		cursor: pointer;
+		/* A touch that moves along the slider drags it; one that moves across
+		   scrolls the page. Without it, the page took every touch drag that
+		   started on the track (the browser cancels the pointer to scroll), and
+		   a vertical slider could not be dragged at all. */
+		touch-action: pan-y;
 	}
 
 	/* Track segments */
@@ -676,12 +812,15 @@
 		transition: height 200ms ease;
 	}
 
-	/* Track grows on hover */
-	.range-container:not(.disabled):hover .track-segment.active {
-		height: calc(var(--active-height) + 2px);
-	}
-	.range-container:not(.disabled):hover .track-segment.inactive {
-		height: calc(var(--inactive-height) + 2px);
+	/* Track grows on hover (only where there is hover: a touch screen keeps
+	   :hover on what was tapped last) */
+	@media (hover: hover) {
+		.range-container:not(.disabled):hover .track-segment.active {
+			height: calc(var(--active-height) + 2px);
+		}
+		.range-container:not(.disabled):hover .track-segment.inactive {
+			height: calc(var(--inactive-height) + 2px);
+		}
 	}
 
 	/* Native range inputs. Kept transparent and interactive for drag, keyboard
@@ -702,6 +841,11 @@
 		outline: none;
 		box-shadow: none;
 		z-index: 2;
+	}
+
+	/* The lower input, on top of the upper where both thumbs sit on one value */
+	input.raised {
+		z-index: 3;
 	}
 
 	input::-webkit-slider-runnable-track {
@@ -893,7 +1037,6 @@
 	/* ========== Vertical mode ========== */
 	.range-container.vertical {
 		width: fit-content;
-		height: var(--range-height, 200px);
 		align-items: center;
 		overflow: visible;
 
@@ -903,6 +1046,14 @@
 			width: var(--range-height, 200px);
 			transform-origin: 0 0;
 			transform: rotate(-90deg) translateX(-100%);
+			/* The rotation doesn't change the box the layout sees, so shape that box to
+			   what shows: a handle-wide, range-tall column. Then the label and value
+			   center on the slider, and what follows starts below it instead of under
+			   a slider that runs out of its container. */
+			margin-right: calc(var(--handle-height) - var(--range-height, 200px));
+			margin-bottom: calc(var(--range-height, 200px) - var(--handle-height));
+			/* Along the slider is up and down on screen now */
+			touch-action: pan-x;
 		}
 
 		/* Vertical tooltip: reposition to the right of the handle, counter-rotate text */
