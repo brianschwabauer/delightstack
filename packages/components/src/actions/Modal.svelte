@@ -57,11 +57,14 @@
 		/** The CSS string height of the modal (when on desktop) */
 		height = '',
 
-		/** The CSS string maximum width of the modal */
+		/** The CSS string maximum width of the modal (when on desktop) */
 		max_width = 'calc(100vw - 2rem)',
 
-		/** The CSS string maximum height of the modal */
+		/** The CSS string maximum height of the modal (when on desktop) */
 		max_height = 'calc(100svh - 2rem)',
+
+		/** The CSS color of the veil behind the modal. Defaults to `--modal-backdrop`, then the text color at 20% */
+		backdrop_color = '',
 
 		/** The element that the modal will be animated from  when opening */
 		transition_target = undefined as HTMLElement | Element | undefined,
@@ -248,10 +251,10 @@
 		<div
 			class="body"
 			class:has-footer={!!(footer || footer_start || footer_end)}
-			style:width
-			style:height
-			style:max-width={max_width}
-			style:max-height={max_height}
+			style:--_width={width || undefined}
+			style:--_height={height || undefined}
+			style:--_max-width={max_width || undefined}
+			style:--_max-height={max_height || undefined}
 			{@attach scrollbar()}>
 			{#if (closable && !disable_close_icon) || title || header || header_start || header_end}
 				<header
@@ -295,6 +298,7 @@
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<div
 		class="modal-bg"
+		style:--modal-backdrop={backdrop_color || undefined}
 		style:cursor={closable ? 'pointer' : ''}
 		style:pointer-events={closable ? '' : 'none'}
 		role="button"
@@ -381,12 +385,16 @@
 			padding: 0.5rem 0.5rem 0.5rem 0;
 			overflow-x: auto;
 			@media (max-width: 767px) {
+				box-sizing: border-box;
 				width: 100%;
 				:global(> *) {
 					flex-shrink: 0;
 				}
 				h2 {
 					font-size: 1.15rem;
+				}
+				&.bar {
+					padding-bottom: calc(0.5rem + env(safe-area-inset-bottom));
 				}
 			}
 			@media (min-width: 768px) {
@@ -460,14 +468,24 @@
 		   reserved gutter (Chromium keeps it even with the native bar hidden)
 		   left the full-bleed footer ~15px short of each edge and the actions
 		   farther from the side than from the bottom. */
+		/* A phone gets the whole screen: the size props only shape the desktop
+		   panel, so a wide or tall modal never letterboxes or overflows here. */
 		@media (max-width: 767px) {
-			min-width: 100vw;
+			/* border-box whatever the page's reset, so the padding stays on screen */
+			box-sizing: border-box;
+			width: 100%;
 			/* A phone's usual 16px gutter: at 0.5rem fields and text sat 8px
 			   from the glass, tighter than any page behind the modal. */
 			padding-inline: 1rem;
-			padding-bottom: 4rem;
+			padding-top: max(1rem, env(safe-area-inset-top));
+			/* Clears the title bar pinned to the bottom edge */
+			padding-bottom: calc(4rem + env(safe-area-inset-bottom));
 		}
 		@media (min-width: 768px) {
+			width: var(--_width, auto);
+			height: var(--_height, 100%);
+			max-width: var(--_max-width, none);
+			max-height: var(--_max-height, none);
 			/* Bottom matches the sides, so the last field sits as far from the
 			   bottom edge as from the left and right (the top is the header's) */
 			padding: 2rem 2.5rem 2.5rem;
@@ -558,13 +576,15 @@
 		z-index: var(--layer);
 		&::after {
 			content: '';
-			background-color: var(--color-text);
+			background-color: var(
+				--modal-backdrop,
+				oklch(from var(--color-text) l c h / 0.2)
+			);
 			position: absolute;
 			top: 0;
 			left: 0;
 			right: 0;
 			bottom: 0;
-			opacity: 0.2;
 		}
 	}
 </style>

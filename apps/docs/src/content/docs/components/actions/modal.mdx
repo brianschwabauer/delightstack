@@ -87,7 +87,7 @@ ${'  '}<p>Document content...</p>
 
 ### Custom Width and Height
 
-Override the default sizing with explicit CSS values.
+Override the default sizing with explicit CSS values. They apply from 768px up; on a phone the modal fills the screen.
 
 <ComponentPreview code={`<Modal bind:open title="Wide Modal" width="800px" height="500px">
 ${'  '}<p>This modal has a custom size of 800x500px.</p>
@@ -141,8 +141,9 @@ Animate the modal from a specific trigger element for a connected spatial experi
 | `modal_id` | `string` | `''` | The dialog element's `id` |
 | `width` | `string` | `''` | Explicit CSS width (desktop) |
 | `height` | `string` | `''` | Explicit CSS height (desktop) |
-| `max_width` | `string` | `'calc(100vw - 2rem)'` | Maximum width |
-| `max_height` | `string` | `'calc(100svh - 2rem)'` | Maximum height |
+| `max_width` | `string` | `'calc(100vw - 2rem)'` | Maximum width (desktop) |
+| `max_height` | `string` | `'calc(100svh - 2rem)'` | Maximum height (desktop) |
+| `backdrop_color` | `string` | `''` | Color of the veil behind the modal. Falls back to `--modal-backdrop`, then the text color at 20% |
 | `transition_target` | `HTMLElement \| Element` | `undefined` | Element to animate from when opening |
 | `initial_focus` | `HTMLElement \| string \| false \| (() => HTMLElement \| string \| false)` | `undefined` | Where focus goes when the modal opens (focus-trap's `initialFocus`); `false` leaves it where it was. By default an element inside that already has focus keeps it, then an `autofocus` element, then the dialog itself |
 | `style` | `string` | `''` | Inline CSS styles |

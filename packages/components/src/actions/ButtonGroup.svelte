@@ -66,6 +66,9 @@
 
 		/** Whether child buttons should have merged borders (no gap between them) */
 		attached = true,
+
+		/** Fill the width of the parent, the buttons sharing it equally */
+		stretch = false,
 		/**
 		 * The selected value. Binding it turns the group into a segmented control
 		 * for 2–5 mutually exclusive options: each child Button with a matching
@@ -151,6 +154,7 @@
 	class:horizontal={orientation === 'horizontal'}
 	class:attached={attached && !is_selectable}
 	class:selectable={is_selectable}
+	class:stretch
 	role="group"
 	aria-label={aria_label}
 	style:display="inline-flex"
@@ -178,6 +182,28 @@
 				(var(--action-radius, var(--radius-lg, 10px)) + var(--_inset)) *
 					var(--squircle-ratio, 2)
 			);
+		}
+	}
+
+	/* Full width, the buttons sharing it equally. Each Button is a wrapper
+	   around its <button> or <a>, and both have to grow. After .selectable,
+	   which hugs its options otherwise. */
+	.stretch {
+		width: 100%;
+		/* Its container's width, not its buttons' natural one, in a grid or flex parent */
+		min-width: 0;
+		align-self: stretch;
+		&.horizontal > :global(*) {
+			flex: 1 1 0;
+			min-width: 0;
+		}
+		&.vertical > :global(*) {
+			width: 100%;
+		}
+		/* Centered in a share of the width: less side padding fits a narrow screen */
+		& > :global(* > :is(button, a)) {
+			flex-grow: 1;
+			padding-inline: 0.75em;
 		}
 	}
 </style>
