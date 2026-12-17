@@ -9,7 +9,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Harness from './FormBoundReset.test.svelte';
 
-let component: { read: () => { email: string; agree: boolean; data: unknown } } | undefined;
+let component:
+	| { read: () => { email: string; agree: boolean; data: unknown } }
+	| undefined;
 afterEach(() => {
 	if (component) unmount(component);
 	component = undefined;
@@ -30,7 +32,9 @@ function render(props: { reset_on_submit?: boolean } = {}) {
 	};
 	flushSync();
 	const [email, city] = Array.from(
-		target.querySelectorAll<HTMLInputElement>('input:not([type="checkbox"]):not([type="hidden"])'),
+		target.querySelectorAll<HTMLInputElement>(
+			'input:not([type="checkbox"]):not([type="hidden"])',
+		),
 	);
 	const type = (input: HTMLInputElement, text: string) => {
 		input.value = text;
@@ -38,7 +42,9 @@ function render(props: { reset_on_submit?: boolean } = {}) {
 		flushSync();
 	};
 	const check = () => {
-		target.querySelector<HTMLElement>('[role="checkbox"], input[type="checkbox"]')!.click();
+		target
+			.querySelector<HTMLElement>('[role="checkbox"], input[type="checkbox"]')!
+			.click();
 		flushSync();
 	};
 	return { api, target, email, city, type, check };

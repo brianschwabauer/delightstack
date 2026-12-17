@@ -675,7 +675,11 @@ describe('matchRoute', () => {
 				config,
 			});
 			expect(onOrgMemberChanged.mock.calls.map(([ctx]) => ctx)).toEqual([
-				expect.objectContaining({ org_id: 'org_1', user_id: 'user_2', permission: 0b0001 }),
+				expect.objectContaining({
+					org_id: 'org_1',
+					user_id: 'user_2',
+					permission: 0b0001,
+				}),
 				expect.objectContaining({ org_id: 'org_1', user_id: 'user_2', permission: 0 }),
 			]);
 		});

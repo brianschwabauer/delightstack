@@ -12,7 +12,10 @@ const code = (text: string, language = 'ts') => ({
 	attrs: { language },
 	content: [{ type: 'text', text }],
 });
-const paragraph = (text: string) => ({ type: 'paragraph', content: [{ type: 'text', text }] });
+const paragraph = (text: string) => ({
+	type: 'paragraph',
+	content: [{ type: 'text', text }],
+});
 
 function create(content: unknown[]) {
 	const doc = PMNode.fromJSON(schema, { type: 'doc', content });
@@ -23,13 +26,18 @@ function create(content: unknown[]) {
 function flatten(set: DecorationSet, doc: PMNode) {
 	return set
 		.find(0, doc.content.size)
-		.map((d) => `${d.from}-${d.to}:${(d as unknown as { type: { attrs: { class: string } } }).type.attrs.class}`)
+		.map(
+			(d) =>
+				`${d.from}-${d.to}:${(d as unknown as { type: { attrs: { class: string } } }).type.attrs.class}`,
+		)
 		.sort();
 }
 
 function expectInSync(state: EditorState) {
 	const live = codeHighlightKey.getState(state)!;
-	expect(flatten(live, state.doc)).toEqual(flatten(buildDecorations(state.doc), state.doc));
+	expect(flatten(live, state.doc)).toEqual(
+		flatten(buildDecorations(state.doc), state.doc),
+	);
 }
 
 /** Positions of every code block, start of content */
@@ -73,7 +81,9 @@ describe('code highlight', () => {
 		expectInSync(state);
 
 		// Insert a code block, then paste a copy of an existing block's node
-		state = state.apply(state.tr.insert(0, schema.nodeFromJSON(code('var z = 3;', 'js'))));
+		state = state.apply(
+			state.tr.insert(0, schema.nodeFromJSON(code('var z = 3;', 'js'))),
+		);
 		expectInSync(state);
 		const copy = state.doc.child(0);
 		state = state.apply(state.tr.insert(state.doc.content.size, copy));
@@ -104,7 +114,11 @@ describe('code highlight', () => {
 		expect(moved.length).toBe(untouched.length);
 		expect(moved.map((d) => d.spec)).toEqual(untouched.map((d) => d.spec));
 		expect(
-			moved.every((d, i) => (d as unknown as { type: unknown }).type === (untouched[i] as unknown as { type: unknown }).type),
+			moved.every(
+				(d, i) =>
+					(d as unknown as { type: unknown }).type ===
+					(untouched[i] as unknown as { type: unknown }).type,
+			),
 		).toBe(true);
 	});
 });

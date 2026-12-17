@@ -684,7 +684,12 @@ describe('native search driver — list() hardening', () => {
 			const decoded = decodeCursor(cursor);
 			// A position and a hash of the query, nothing more: the filter is the
 			// request's to send.
-			expect(Object.keys(decoded).sort()).toEqual(['after', 'after_id', 'order', 'query']);
+			expect(Object.keys(decoded).sort()).toEqual([
+				'after',
+				'after_id',
+				'order',
+				'query',
+			]);
 		}
 		// Every restricted row exactly once (i % 3 === 0 → 7 of 20).
 		expect(new Set(seen).size).toBe(seen.length);

@@ -121,7 +121,8 @@
 		const complete = range
 			? Array.isArray(date) && date[0] instanceof Date && date[1] instanceof Date
 			: date instanceof Date;
-		if (!complete) throw new Error(range ? 'Choose a start and end date' : 'Choose a date');
+		if (!complete)
+			throw new Error(range ? 'Choose a start and end date' : 'Choose a date');
 		return date;
 	}
 

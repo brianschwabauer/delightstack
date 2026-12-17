@@ -94,7 +94,7 @@ describe('Form with an action', () => {
 		expect(onsubmit).not.toHaveBeenCalled();
 	});
 
-	it("shows the errors a form action returns, and each new set replaces them", async () => {
+	it('shows the errors a form action returns, and each new set replaces them', async () => {
 		const { target, state } = render({
 			...recordSubmits(),
 			errors: { title: 'That title is taken' },

@@ -21,7 +21,8 @@ function clickFirstAndRead(props: { data: Record<string, unknown>[]; row_key?: s
 	document.body.append(target);
 	component = mount(TableBoundSelect, { target, props });
 	flushSync();
-	const boxes = () => Array.from(target.querySelectorAll<HTMLElement>('tbody [role="checkbox"]'));
+	const boxes = () =>
+		Array.from(target.querySelectorAll<HTMLElement>('tbody [role="checkbox"]'));
 	boxes()[0].click();
 	flushSync();
 	return boxes().map((box) => box.getAttribute('aria-checked'));

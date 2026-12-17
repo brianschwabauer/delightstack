@@ -129,7 +129,11 @@ describe('stream ownership', () => {
 describe('who receives a stream', () => {
 	it("sends a user's stream to that user's connections only", async () => {
 		const { ai, provider, broadcasts, direct } = setup();
-		await ai.streamToClient({ messages: MESSAGES, model: 'openai/gpt-4o', user_id: 'owner' });
+		await ai.streamToClient({
+			messages: MESSAGES,
+			model: 'openai/gpt-4o',
+			user_id: 'owner',
+		});
 		provider.send('secret');
 		provider.finish();
 		await vi.waitFor(() => expect(direct.at(-1)?.message).toMatchObject({ done: true }));

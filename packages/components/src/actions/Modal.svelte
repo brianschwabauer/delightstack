@@ -576,10 +576,7 @@
 		z-index: var(--layer);
 		&::after {
 			content: '';
-			background-color: var(
-				--modal-backdrop,
-				oklch(from var(--color-text) l c h / 0.2)
-			);
+			background-color: var(--modal-backdrop, oklch(from var(--color-text) l c h / 0.2));
 			position: absolute;
 			top: 0;
 			left: 0;

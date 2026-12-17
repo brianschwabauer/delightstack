@@ -620,7 +620,9 @@ describe('one-time purchases (checkout.session.completed, mode payment)', () => 
 	it('waits for a delayed payment to clear before granting', async () => {
 		const onOneTimePurchase = vi.fn();
 		const config = makeConfig({
-			plans: [{ id: 'lifetime', name: 'Lifetime', lookup_key: 'lifetime_once', amount: 10000 }],
+			plans: [
+				{ id: 'lifetime', name: 'Lifetime', lookup_key: 'lifetime_once', amount: 10000 },
+			],
 			hooks: { onOneTimePurchase },
 		});
 		const session = {
@@ -633,7 +635,10 @@ describe('one-time purchases (checkout.session.completed, mode payment)', () => 
 		};
 		// A bank debit completes checkout before the money arrives.
 		signEvent(
-			makeStripeEvent('checkout.session.completed', { ...session, payment_status: 'unpaid' }),
+			makeStripeEvent('checkout.session.completed', {
+				...session,
+				payment_status: 'unpaid',
+			}),
 		);
 		await handleWebhook(makeRequestEvent(), config, {});
 		expect(onOneTimePurchase).not.toHaveBeenCalled();

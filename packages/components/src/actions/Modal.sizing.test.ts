@@ -54,10 +54,15 @@ describe('Modal sizing', () => {
 	});
 
 	it('sets the backdrop color only when given', () => {
-		instance = mount(Modal, { target: document.body, props: { open: true, title: 'Plain' } });
+		instance = mount(Modal, {
+			target: document.body,
+			props: { open: true, title: 'Plain' },
+		});
 		flushSync();
 		expect(
-			document.querySelector<HTMLElement>('.modal-bg')!.style.getPropertyValue('--modal-backdrop'),
+			document
+				.querySelector<HTMLElement>('.modal-bg')!
+				.style.getPropertyValue('--modal-backdrop'),
 		).toBe('');
 		unmount(instance);
 		document.body.innerHTML = '';
@@ -68,7 +73,9 @@ describe('Modal sizing', () => {
 		});
 		flushSync();
 		expect(
-			document.querySelector<HTMLElement>('.modal-bg')!.style.getPropertyValue('--modal-backdrop'),
+			document
+				.querySelector<HTMLElement>('.modal-bg')!
+				.style.getPropertyValue('--modal-backdrop'),
 		).toBe('rgb(0 0 0 / 0.55)');
 	});
 });

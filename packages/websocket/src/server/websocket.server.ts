@@ -431,12 +431,17 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 	 * their tabs and devices in this room. Returns how many received it.
 	 */
 	sendToUser(user_id: string, message: WebsocketMessage): number {
-		return this.deliver(message, (_ws, session) => metaField(session, 'user_id') === user_id);
+		return this.deliver(
+			message,
+			(_ws, session) => metaField(session, 'user_id') === user_id,
+		);
 	}
 
 	/** Send a message to one connection, by its `ws_session_id`. Returns whether it was sent. */
 	sendToSession(ws_session_id: string, message: WebsocketMessage): boolean {
-		return this.deliver(message, (_ws, session) => session.ws_session_id === ws_session_id) > 0;
+		return (
+			this.deliver(message, (_ws, session) => session.ws_session_id === ws_session_id) > 0
+		);
 	}
 
 	/**
@@ -447,7 +452,9 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 	 */
 	closeUser(user_id: string): number {
 		return this.endSessions(
-			this.liveSessions().filter(([, session]) => metaField(session, 'user_id') === user_id),
+			this.liveSessions().filter(
+				([, session]) => metaField(session, 'user_id') === user_id,
+			),
 			4003,
 			'Access revoked',
 		);
@@ -708,7 +715,10 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 // ---------------------------------------------------------------------------
 
 /** Whether a session's authorization has run out. */
-function isExpired(session: WebsocketSessionMeta<Record<string, unknown>>, now: number): boolean {
+function isExpired(
+	session: WebsocketSessionMeta<Record<string, unknown>>,
+	now: number,
+): boolean {
 	return typeof session.expires_at === 'number' && now >= session.expires_at;
 }
 

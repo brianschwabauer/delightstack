@@ -9,7 +9,9 @@
 			vendor: 'test',
 			validate: (value) => {
 				const title = (value as { title?: string }).title;
-				return title ? { value } : { issues: [{ message: 'Add a title', path: ['title'] }] };
+				return title
+					? { value }
+					: { issues: [{ message: 'Add a title', path: ['title'] }] };
 			},
 		},
 	};

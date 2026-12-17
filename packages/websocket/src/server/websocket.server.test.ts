@@ -851,7 +851,9 @@ describe('targeted sends and closing connections', () => {
 		expect(sockets[0].close).toHaveBeenCalledWith(4003, 'Access revoked');
 		expect(sockets[1].close).toHaveBeenCalledWith(4003, 'Access revoked');
 		expect(sockets[2].close).not.toHaveBeenCalled();
-		const notices = sentMessages(sockets[2]).filter((m) => m.event === 'session:disconnected');
+		const notices = sentMessages(sockets[2]).filter(
+			(m) => m.event === 'session:disconnected',
+		);
 		expect(notices.map((m) => m.ws_session_id).sort()).toEqual(['t1', 't2']);
 		// Gone from the room: nothing more reaches them.
 		server.broadcast({ event: 'later' });

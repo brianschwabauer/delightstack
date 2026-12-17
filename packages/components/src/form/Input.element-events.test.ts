@@ -31,7 +31,9 @@ function render(props: Record<string, unknown>) {
 }
 
 const key = (field: Element, type: 'keydown' | 'keyup', name: string) =>
-	field.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true, cancelable: true }));
+	field.dispatchEvent(
+		new KeyboardEvent(type, { key: name, bubbles: true, cancelable: true }),
+	);
 
 describe('Input element and events', () => {
 	it('binds the field element, for a textarea too', () => {
@@ -71,7 +73,10 @@ describe('Input element and events', () => {
 	it('hands key events over from a chip field and a textarea', () => {
 		for (const props of [{ multiple: true }, { type: 'textarea' }]) {
 			const keys: string[] = [];
-			const host = render({ ...props, onkeydown: (e: KeyboardEvent) => keys.push(e.key) });
+			const host = render({
+				...props,
+				onkeydown: (e: KeyboardEvent) => keys.push(e.key),
+			});
 			key(host.querySelector('input, textarea')!, 'keydown', 'q');
 			expect(keys).toEqual(['q']);
 			teardown?.();

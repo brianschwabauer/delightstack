@@ -712,7 +712,10 @@ describe('sync state', () => {
 
 		expect(resets).toEqual([{ node_id: NODE_ID, unacked_ops: 1, reason: 'refused' }]);
 		expect(client.sync_state).toBe('error');
-		expect(client.last_error).toMatchObject({ code: 'update_too_large', node_id: NODE_ID });
+		expect(client.last_error).toMatchObject({
+			code: 'update_too_large',
+			node_id: NODE_ID,
+		});
 		// Nothing is discarded on the user's behalf, and nothing more is accepted.
 		expect(handle.pending_count).toBe(1);
 		expect(textOf(handle.doc).startsWith('X')).toBe(true);

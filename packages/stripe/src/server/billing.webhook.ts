@@ -332,7 +332,8 @@ export async function handleWebhook(
 				);
 			} else if (
 				session.mode === 'payment' &&
-				(session.payment_status === 'paid' || session.payment_status === 'no_payment_required')
+				(session.payment_status === 'paid' ||
+					session.payment_status === 'no_payment_required')
 			) {
 				// A delayed method (bank debit, ...) completes checkout before the money
 				// arrives: payment_status is 'unpaid' then, and the grant waits for

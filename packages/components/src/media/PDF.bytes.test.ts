@@ -15,7 +15,8 @@ vi.mock('pdfjs-dist', () => ({
 	getDocument: (params: { data?: Uint8Array }) => {
 		handed.push(params.data);
 		// What the real transfer does to the buffer it was given.
-		if (params.data) structuredClone(params.data.buffer, { transfer: [params.data.buffer] });
+		if (params.data)
+			structuredClone(params.data.buffer, { transfer: [params.data.buffer] });
 		return { promise: new Promise(() => {}), destroy: async () => {} };
 	},
 }));

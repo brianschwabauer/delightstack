@@ -184,7 +184,9 @@ function defaultAuthorize(
 		room: locals.org_id,
 		// The permissions below are only as current as this token: once it
 		// expires, the connection has to be authorized again.
-		...(typeof locals.session.exp === 'number' ? { expires_at: locals.session.exp * 1000 } : {}),
+		...(typeof locals.session.exp === 'number'
+			? { expires_at: locals.session.exp * 1000 }
+			: {}),
 		meta: {
 			user_id: locals.user.id,
 			user_name: locals.user.name,

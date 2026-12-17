@@ -41,7 +41,10 @@ afterEach(() => {
 	document.body.innerHTML = '';
 });
 
-const MANY = Array.from({ length: 5000 }, (_, i) => ({ value: `v${i}`, label: `Option ${i}` }));
+const MANY = Array.from({ length: 5000 }, (_, i) => ({
+	value: `v${i}`,
+	label: `Option ${i}`,
+}));
 
 function render(props: Record<string, unknown>) {
 	const target = document.createElement('div');
@@ -55,7 +58,9 @@ function render(props: Record<string, unknown>) {
 }
 
 function press(element: HTMLElement, key: string) {
-	element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+	element.dispatchEvent(
+		new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+	);
 	flushSync();
 }
 
@@ -78,7 +83,10 @@ describe('Select while closed', () => {
 	});
 
 	it('keeps the options while the close transition runs', async () => {
-		const { target, trigger, options } = render({ label: 'Pick', options: MANY.slice(0, 3) });
+		const { target, trigger, options } = render({
+			label: 'Pick',
+			options: MANY.slice(0, 3),
+		});
 		const panel = target.querySelector<HTMLElement>('[role="listbox"]')!;
 		let finish!: () => void;
 		const finished = new Promise<void>((resolve) => (finish = resolve));

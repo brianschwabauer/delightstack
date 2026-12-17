@@ -139,7 +139,9 @@ describe('DatabaseServer: entity API', () => {
 			expect(updated.profile).toEqual({ nickname: 'al' });
 			fixture.db.create(
 				'users',
-				JSON.parse('{"name":"Eve","__proto__":{"polluted":true},"profile":{"__proto__":{"polluted":true}}}'),
+				JSON.parse(
+					'{"name":"Eve","__proto__":{"polluted":true},"profile":{"__proto__":{"polluted":true}}}',
+				),
 			);
 			expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 			expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'polluted')).toBe(

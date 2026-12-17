@@ -125,8 +125,8 @@ describe('DatePicker', () => {
 
 		// Reopened, the calendar shows the kept range, not the lone start
 		await open();
-		const selected = Array.from(panel.querySelectorAll('[aria-selected="true"]')).map((el) =>
-			el.getAttribute('data-date'),
+		const selected = Array.from(panel.querySelectorAll('[aria-selected="true"]')).map(
+			(el) => el.getAttribute('data-date'),
 		);
 		expect(selected).toEqual(['2026-03-10', '2026-03-14']);
 	});

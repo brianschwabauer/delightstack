@@ -647,9 +647,9 @@ describe('indexes', () => {
 		expect(plan(`SELECT * FROM user_auth WHERE email = 'a@example.com'`)).toMatch(
 			/USING INDEX user_auth_by_email/,
 		);
-		expect(
-			plan(`SELECT * FROM org_user WHERE org_id = 'o' AND user_id = 'u'`),
-		).toMatch(/USING (COVERING )?INDEX org_user_by_/);
+		expect(plan(`SELECT * FROM org_user WHERE org_id = 'o' AND user_id = 'u'`)).toMatch(
+			/USING (COVERING )?INDEX org_user_by_/,
+		);
 		expect(
 			plan(`SELECT * FROM oauth_token WHERE vendor = 'google' AND vendor_id = '1'`),
 		).toMatch(/USING INDEX oauth_token_by_vendor/);

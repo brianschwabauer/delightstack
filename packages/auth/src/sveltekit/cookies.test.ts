@@ -165,7 +165,11 @@ describe('signState / verifyState (JWT format)', () => {
 
 	it('never verifies a value signed for a different cookie', async () => {
 		// A user picks their preferences keys; an org's billing_* keys they must not.
-		const preferences = await signState({ billing_plan_ids: ['pro'] }, SECRET, 'app-pref');
+		const preferences = await signState(
+			{ billing_plan_ids: ['pro'] },
+			SECRET,
+			'app-pref',
+		);
 		expect(await verifyState(preferences, SECRET, 'app-org-org_1')).toBeNull();
 		expect(await verifyState(preferences, SECRET, 'app-pref')).toEqual({
 			billing_plan_ids: ['pro'],
