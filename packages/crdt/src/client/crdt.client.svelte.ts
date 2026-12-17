@@ -100,7 +100,22 @@ export interface CrdtResetInfo {
 	node_id: string;
 	/** Local commits that can never reach the server. Data loss, if it is > 0. */
 	unacked_ops: number;
+	/**
+	 * `behind`: this device's state predates the server's retained history.
+	 * `refused`: the server refused one of this device's commits for good (too
+	 * large, say). Every later local commit depends on that one, so none of
+	 * them can be applied either.
+	 */
+	reason: CrdtResetReason;
 }
+
+export type CrdtResetReason = 'behind' | 'refused';
+
+/** What a write to a document in the reset state is told, by reason. */
+const RESET_MESSAGES: Record<CrdtResetReason, string> = {
+	behind: 'This device is too far behind to sync this document.',
+	refused: 'The server refused a change to this document, so it can no longer sync.',
+};
 
 export interface CrdtClientConfig {
 	/** Moves bytes. This package never opens a socket — see `transport.ts`. */
@@ -187,6 +202,7 @@ class Handle implements CrdtHandle {
 	#pending_count = $state(0);
 	#frontier = $state<Frontier>(EMPTY_FRONTIER);
 	#reset_required = false;
+	#reset_reason: CrdtResetReason = 'behind';
 	/**
 	 * True once the server has answered this connection's `subscribe`.
 	 *
@@ -296,7 +312,7 @@ class Handle implements CrdtHandle {
 		}
 		if (this.#reset_required) {
 			throw new DelightError({
-				message: 'This device is too far behind to sync this document.',
+				message: RESET_MESSAGES[this.#reset_reason],
 				status: 409,
 				code: 'reset_required',
 				detail: `Purge and reopen ${this.node_id}; local changes cannot be merged.`,
@@ -367,9 +383,11 @@ class Handle implements CrdtHandle {
 	applySync(message: Extract<CrdtInboundMessage, { type: 'sync' }>): void {
 		if (message.kind === 'reset') {
 			this.#reset_required = true;
+			this.#reset_reason = 'behind';
 			this.#client.reportReset({
 				node_id: this.node_id,
 				unacked_ops: this.#outbox.length,
+				reason: 'behind',
 			});
 			this.#openGate();
 			return;
@@ -394,6 +412,9 @@ class Handle implements CrdtHandle {
 	}
 
 	applyAck(op_id: string): void {
+		// After a refusal, an ack is for a commit that depends on the refused one:
+		// the server logged it but can only park it. It stays unsent work.
+		if (this.#reset_required) return;
 		const index = this.#outbox.findIndex((entry) => entry.op_id === op_id);
 		if (index === -1) return;
 		const [entry] = this.#outbox.splice(index, 1);
@@ -403,16 +424,24 @@ class Handle implements CrdtHandle {
 	}
 
 	/**
-	 * The server refused `op_id` for good. Drop it from the outbox, and
-	 * tombstone its log records like an ack, so neither a reconnect nor a
-	 * reload sends it again. Its operations stay in the local document.
+	 * The server refused `op_id` for good. Its operations are already in the
+	 * local document, and Loro makes every later local commit depend on them,
+	 * so the server would park each of those forever while this device showed
+	 * "synced". The document goes into the reset state instead: nothing more is
+	 * sent or accepted, and the refused commit and everything after it stay in
+	 * the outbox, counted as unsent work for the app's recovery, until the
+	 * document is purged.
 	 */
 	rejectOp(op_id: string): boolean {
-		const index = this.#outbox.findIndex((entry) => entry.op_id === op_id);
-		if (index === -1) return false;
-		const [entry] = this.#outbox.splice(index, 1);
-		for (const record_op_id of entry.record_op_ids) this.#store.appendAck(record_op_id);
-		this.#syncCounters();
+		if (!this.#outbox.some((entry) => entry.op_id === op_id)) return false;
+		if (this.#reset_required) return true;
+		this.#reset_required = true;
+		this.#reset_reason = 'refused';
+		this.#client.reportReset({
+			node_id: this.node_id,
+			unacked_ops: this.#outbox.length,
+			reason: 'refused',
+		});
 		return true;
 	}
 
@@ -828,7 +857,7 @@ export class CrdtClient {
 	reportReset(info: CrdtResetInfo): void {
 		this.reportError({
 			code: 'reset_required',
-			message: 'This device is too far behind to sync this document.',
+			message: RESET_MESSAGES[info.reason],
 			node_id: info.node_id,
 		});
 		this.#on_reset?.(info);

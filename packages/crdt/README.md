@@ -208,9 +208,10 @@ wire decision. The set maps one-to-one onto the server: `subscribe` → `syncFor
 
 **Answer a refused `update` with its `op_id`.** When `applyUpdate()` throws a 4xx (such as
 `update_too_large`), send `{ type: 'error', node_id, op_id, code, message }`. The client
-drops that op from its outbox instead of resending it on every reconnect, and reports it on
-`last_error`. Leave `op_id` off for a failure worth retrying. An error clears from
-`sync_state` the next time a document is synced with nothing pending.
+reports it on `last_error` and puts the document into the reset state with
+`reason: 'refused'` (below): the refused commit is already in the local document, and every
+later commit from this device depends on it, so none of them could ever be applied. Leave
+`op_id` off for a failure worth retrying.
 
 The reason is not purity. In a real app one connection carries metadata sync, presence and
 document bodies; a CRDT package that opens its own is a second socket, a second reconnect
@@ -281,7 +282,9 @@ If the server answers a `subscribe` with `kind: 'reset'`, this device holds stat
 predates the retained history. Its commits can never be accepted and the server's snapshot can
 never be imported on top of them. The client **does not apply it**: it marks the handle
 unusable (`transact()` throws `reset_required`), sets `sync_state` to `error`, and calls
-`config.on_reset({ node_id, unacked_ops })`. Discarding a user's offline work is a decision a
+`config.on_reset({ node_id, unacked_ops, reason: 'behind' })`. A refused `update` does the
+same with `reason: 'refused'`, counting the refused commit and every commit after it in
+`unacked_ops`; those stay readable in the handle until it is purged. Discarding a user's offline work is a decision a
 UI makes, not a library. Recover with `await crdt.purge(node_id)` then `await crdt.open(...)`.
 
 Register your devices with the server (`syncFor` / `notePeer`) and this stays rare — see the

@@ -75,9 +75,9 @@ export type CrdtInboundMessage =
 	 * document next reaches a healthy synced state.
 	 *
 	 * `op_id` marks a permanent refusal of that one `update` (a 4xx, such as
-	 * `update_too_large`): the client drops it from its outbox instead of
-	 * resending it on every reconnect. Leave it off for a failure worth
-	 * retrying.
+	 * `update_too_large`). Every later commit from that device depends on it,
+	 * so the document goes into the reset state (`reason: 'refused'`) and stops
+	 * syncing until it is purged. Leave it off for a failure worth retrying.
 	 */
 	| { type: 'error'; node_id?: string; op_id?: string; code: string; message: string };
 

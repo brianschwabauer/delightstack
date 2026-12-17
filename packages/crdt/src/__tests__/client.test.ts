@@ -658,7 +658,7 @@ describe('sync state', () => {
 		transport.setConnected(true);
 		await waitFor(() => resets.length > 0, { label: 'the reset verdict to be surfaced' });
 
-		expect(resets).toEqual([{ node_id: NODE_ID, unacked_ops: 1 }]);
+		expect(resets).toEqual([{ node_id: NODE_ID, unacked_ops: 1, reason: 'behind' }]);
 		expect(client.sync_state).toBe('error');
 		// The local text is untouched: nothing was discarded on the user's behalf.
 		expect(textOf(handle.doc)).toBe('work the server never saw');
@@ -682,18 +682,22 @@ describe('sync state', () => {
 		expect(client.sync_state).toBe('synced');
 	});
 
-	it('drops an update the server refused, and clears the error once synced again', async () => {
+	it('surfaces a refused update as a reset, keeping it and every later edit as unsent work', async () => {
 		const served = network.doc(NODE_ID);
 		const transport = network.transport('device-a');
+		const resets: { node_id: string; unacked_ops: number; reason: string }[] = [];
 		const client = new CrdtClient({
 			transport,
 			storage: new MemoryCrdtStorage(),
 			actor: 'user:a',
 			bootstrap_timeout_ms: 5,
 			send_debounce_ms: 0,
+			on_reset: (info) => resets.push(info),
 		});
 		const handle = await client.open(NODE_ID);
 		await handle.ready();
+		write(handle, 0, 'hello ');
+		await waitFor(() => client.sync_state === 'synced', { label: 'the first edit' });
 
 		// Too large for one SQLite row: the server refuses it with a 413.
 		let huge = '';
@@ -701,32 +705,70 @@ describe('sync state', () => {
 			huge += String.fromCharCode(0x4e00 + ((index * 7919) % 20_000));
 		}
 		write(handle, 0, huge);
-		await waitFor(() => client.sync_state === 'error', { label: 'the refusal' });
-		const refused_op = served.received[0];
-		expect(client.last_error).toMatchObject({
-			code: 'update_too_large',
-			node_id: NODE_ID,
-			op_id: refused_op,
-		});
-		expect(handle.pending_count).toBe(0);
+		// Made before the refusal comes back (here coalesced into the same send).
+		// Loro makes every later commit depend on the refused one.
+		write(handle, 0, 'X');
+		await waitFor(() => resets.length > 0, { label: 'the refusal' });
 
-		// A reconnect does not send it again.
+		expect(resets).toEqual([{ node_id: NODE_ID, unacked_ops: 1, reason: 'refused' }]);
+		expect(client.sync_state).toBe('error');
+		expect(client.last_error).toMatchObject({ code: 'update_too_large', node_id: NODE_ID });
+		// Nothing is discarded on the user's behalf, and nothing more is accepted.
+		expect(handle.pending_count).toBe(1);
+		expect(textOf(handle.doc).startsWith('X')).toBe(true);
+		expect(() => write(handle, 0, 'more')).toThrowError(/refused a change/);
+
+		// A reconnect sends nothing: the document waits to be purged.
+		const sent_before = served.received.length;
 		transport.setConnected(false);
 		transport.setConnected(true);
-		await waitFor(
-			() => transport.sent.filter((m) => m.type === 'subscribe').length === 2,
-			{
-				label: 'the re-subscribe',
-			},
-		);
 		await tick(5);
-		expect(served.received.filter((op_id) => op_id === refused_op)).toHaveLength(1);
+		expect(served.received.length).toBe(sent_before);
 
-		// The next edit that is acked leaves the document synced with nothing
-		// pending, and the error goes with it.
-		write(handle, 0, 'x');
+		// The documented recovery path brings back what the server holds.
+		await client.purge(NODE_ID);
+		const fresh = await client.open(NODE_ID);
+		await fresh.ready();
+		await waitFor(() => textOf(fresh.doc) === 'hello ', {
+			label: 'the reopened document to bootstrap from the server',
+		});
+		write(fresh, 0, 'Y');
 		await waitFor(() => client.sync_state === 'synced', { label: 'a healthy sync' });
+		expect(textOf(served.server.document)).toBe('Yhello ');
 		expect(client.last_error).toBeNull();
+	});
+
+	it('keeps a commit sent after a refused one as unsent work, even though the server acks it', async () => {
+		network.doc(NODE_ID);
+		const transport = network.transport('device-a');
+		const resets: { unacked_ops: number }[] = [];
+		const client = new CrdtClient({
+			transport,
+			storage: new MemoryCrdtStorage(),
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+			send_debounce_ms: 0,
+			on_reset: (info) => resets.push(info),
+		});
+		const handle = await client.open(NODE_ID);
+		await handle.ready();
+		const flush = () => (handle as unknown as { flushSend(): void }).flushSend();
+
+		let huge = '';
+		for (let index = 0; index < 700_000; index++) {
+			huge += String.fromCharCode(0x4e00 + ((index * 7919) % 20_000));
+		}
+		write(handle, 0, huge);
+		flush();
+		// On the wire before the refusal comes back. The server can't apply it (it
+		// depends on the refused commit), logs it as pending and acks it.
+		write(handle, 0, 'X');
+		flush();
+		await waitFor(() => resets.length > 0, { label: 'the refusal' });
+		await tick(5);
+
+		expect(resets).toEqual([expect.objectContaining({ unacked_ops: 2 })]);
+		expect(handle.pending_count).toBe(2);
 	});
 
 	it('reports local storage that stopped saving until the document is reopened', async () => {

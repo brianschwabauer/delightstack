@@ -29,6 +29,7 @@ export {
 	type CrdtClientError,
 	type CrdtHandle,
 	type CrdtResetInfo,
+	type CrdtResetReason,
 	type CrdtSyncState,
 } from './crdt.client.svelte.js';
 
