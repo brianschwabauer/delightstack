@@ -14,6 +14,7 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { wheelZooms } from './carousel.js';
 	import { DelightError, ripple } from '@delightstack/utilities';
 	import Button from '../actions/Button.svelte';
 
@@ -149,6 +150,10 @@
 		/** Enable drag/touch/scroll interaction */
 		interactive = true,
 
+		/** Zoom on the mouse wheel. Turn it off for a panorama inside a scrolling
+		 *  page: the wheel then scrolls past it, and a pinch or Ctrl + wheel zooms. */
+		wheel_zoom = true,
+
 		/** Enable device orientation control on mobile */
 		gyroscope = false,
 
@@ -192,6 +197,7 @@
 		show_controls?: boolean;
 		embedded?: boolean;
 		interactive?: boolean;
+		wheel_zoom?: boolean;
 		gyroscope?: boolean;
 		hotspots?: Hotspot[];
 		fallback?: string;
@@ -413,7 +419,7 @@
 	}
 
 	function handleWheel(e: WheelEvent) {
-		if (!interactive) return;
+		if (!interactive || !wheelZooms(e, wheel_zoom, is_fullscreen)) return;
 		e.preventDefault();
 		const delta = e.deltaY > 0 ? 5 : -5;
 		current_fov = Math.max(FOV_MIN, Math.min(FOV_MAX, current_fov + delta));
@@ -858,7 +864,11 @@
 		// Set up visibility observer
 		intersection_observer = new IntersectionObserver(
 			(entries) => {
-				is_visible = entries[0]?.isIntersecting ?? true;
+				// One callback can carry several entries for the panorama, oldest
+				// first: a carousel slide mounted off screen and swiped into view
+				// reports "hidden" then "visible" together. The newest one is the
+				// truth; reading the first left it hidden and never drawing again.
+				is_visible = entries.at(-1)?.isIntersecting ?? true;
 				if (is_visible) requestRender();
 			},
 			{ threshold: 0.1 },

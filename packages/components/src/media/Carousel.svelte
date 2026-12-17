@@ -2239,7 +2239,7 @@
 									<Panorama
 										src={pickLargestSrc(item.src)}
 										show_controls={false}
-										interactive={!inline}
+										wheel_zoom={!inline}
 										onload={() => item.loaded || (list[i].loaded = true)} />
 								{:else}
 									<div class="rich-loading" aria-label="Loading panorama">

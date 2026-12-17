@@ -385,6 +385,20 @@ export function clampMatrix(matrix: DOMMatrix, options: FitParams) {
 	return matrix.translate(targetX - x, targetY - y);
 }
 
+/**
+ * Whether a wheel over the panorama zooms it. With `wheel_zoom` off the wheel
+ * scrolls the page instead, and only a trackpad pinch (which arrives as a
+ * wheel with Ctrl held) or Ctrl + wheel zooms. Fullscreen there is no page to
+ * scroll, so the wheel always zooms.
+ */
+export function wheelZooms(
+	e: Pick<WheelEvent, 'ctrlKey'>,
+	wheel_zoom: boolean,
+	fullscreen: boolean,
+) {
+	return wheel_zoom || fullscreen || e.ctrlKey;
+}
+
 /** Returns the deltaX/deltaY of the given wheel event - normalized between devices */
 export function normalizeWheel(e: WheelEvent) {
 	function limit(delta: number, max_delta: number) {
