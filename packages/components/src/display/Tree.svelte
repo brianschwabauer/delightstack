@@ -12,6 +12,8 @@
 		disabled?: boolean;
 		/** Whether this node can be selected. When undefined, inherits from the tree's selectable prop. Set to false to make clicking expand/collapse instead. */
 		selectable?: boolean;
+		/** A node with no children: with `load_children`, it isn't offered as one to load. */
+		leaf?: boolean;
 		/** Whether this node can accept children via drag-and-drop (defaults to true if node has children array) */
 		allowChildren?: boolean;
 		/** Arbitrary user data attached to the node (passed back in selection/drop callbacks) */
@@ -31,14 +33,16 @@
 		disabled?: boolean;
 		/** Whether this node can be selected. When undefined, inherits from the tree's selectable prop. */
 		selectable?: boolean;
+		/** A node with no children: with `load_children`, it isn't offered as one to load. */
+		leaf?: boolean;
 		/** Arbitrary user data attached to the node (passed back in selection/drop callbacks) */
 		data?: unknown;
 	}
 </script>
 
 <script lang="ts">
-	import { setContext, tick, untrack, type Snippet } from 'svelte';
-	import { ripple } from '@delightstack/utilities';
+	import { flushSync, setContext, tick, untrack, type Snippet } from 'svelte';
+	import { ripple, tooltip } from '@delightstack/utilities';
 	import {
 		applySelection,
 		clearSelection,
@@ -156,6 +160,7 @@
 				icon: item.icon,
 				disabled: item.disabled,
 				selectable: item.selectable,
+				leaf: item.leaf,
 				data: item.data,
 				children: [],
 			});
@@ -320,7 +325,9 @@
 	}
 
 	function hasLoadableChildren(node: TreeNode): boolean {
-		return !!load_children && !node.children?.length && !lazy_cache.has(node.id);
+		return (
+			!!load_children && !node.leaf && !node.children?.length && !lazy_cache.has(node.id)
+		);
 	}
 
 	function getVisibleChildren(node: TreeNode): TreeNode[] {
@@ -799,6 +806,8 @@
 	/* ------------------------------------------------------------------ */
 
 	let hovered_id = $state<string | null>(null);
+	/** The hovered row whose label is cut off, which shows whole in a tooltip */
+	let cut_label_id = $state<string | null>(null);
 
 	/** Selected + hovered nodes — any two adjacent highlighted nodes flatten their touching corners */
 	const highlighted_set = $derived.by(() => {
@@ -1310,6 +1319,9 @@
 		{#each tree as node, root_index (node.id)}
 			{@render treeNode(node, 1, root_index)}
 		{/each}
+		{#if is_filtering && !tree.some(isNodeVisible)}
+			<li role="none" class="no-matches">No matches</li>
+		{/if}
 	</ul>
 {/if}
 
@@ -1350,6 +1362,14 @@
 				onpointerenter={(e) => {
 					// A tap would leave the row looking hovered until something else is touched
 					if (e.pointerType !== 'touch') hovered_id = node.id;
+					// A cut-off label shows whole in a tooltip. Attached now, before the
+					// pointer reaches the label inside, so this hover already shows it.
+					const label = e.currentTarget.querySelector<HTMLElement>('.label');
+					const cut = !!label && label.scrollWidth > label.clientWidth;
+					if (cut !== (cut_label_id === node.id)) {
+						cut_label_id = cut ? node.id : null;
+						flushSync();
+					}
 				}}
 				onpointerleave={() => {
 					if (hovered_id === node.id) hovered_id = null;
@@ -1502,7 +1522,9 @@
 								<node.icon />
 							</span>
 						{/if}
-						<span class="label">
+						<span
+							class="label"
+							{@attach tooltip(cut_label_id === node.id ? node.label : '')}>
 							{#if is_filtering}
 								{#each highlightMatch(node.label, filter_term) as part}
 									{#if part.bold}<mark>{part.text}</mark>{:else}{part.text}{/if}
@@ -1924,6 +1946,12 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 
+		/* No hover to show a cut-off label in a tooltip: wrap it instead */
+		@media (hover: none) {
+			white-space: normal;
+			overflow-wrap: anywhere;
+		}
+
 		mark {
 			background: light-dark(
 				rgb(from var(--color-action, #1976d2) r g b / 0.2),
@@ -2280,5 +2308,11 @@
 			clip-path: none;
 			transition: none;
 		}
+	}
+
+	.no-matches {
+		list-style: none;
+		padding: 0.5em 0.75em;
+		color: light-dark(var(--color-text-muted, #666), var(--color-text-muted, #aaa));
 	}
 </style>

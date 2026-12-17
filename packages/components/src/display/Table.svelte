@@ -1004,7 +1004,9 @@
 		const bk = Object.keys(b);
 		if (ak.length !== bk.length) return false;
 		for (const k of ak) {
-			if (!sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) {
+			if (
+				!sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])
+			) {
 				return false;
 			}
 		}
@@ -1084,6 +1086,11 @@
 		} else {
 			sort_by = newSortBy;
 			sort_direction = newDirection;
+		}
+		// A new order starts from its first page
+		if (pagination && page !== 1) {
+			page = 1;
+			onpagechange?.({ page: 1, page_size });
 		}
 	}
 
@@ -1755,6 +1762,14 @@
 		// Keep the optimistic value so the user's input stays visible for a retry.
 	}
 
+	/** Whether a row is still in `data`: the same object, or a row with its own key (not
+	 * its index, which another row takes over) that matches. */
+	function rowInData(row: T, rowId: string | number) {
+		if (data.includes(row)) return true;
+		const own_key = keyOf(row, -1) !== -1;
+		return own_key && data.some((r, i) => keyOf(r, i) === rowId);
+	}
+
 	// Called by the editor when a changed value is committed.
 	function commitCell(
 		rowId: string | number,
@@ -1763,7 +1778,10 @@
 		index: number,
 		col: Column<T>,
 		next: unknown,
+		edited_row: T = row,
 	) {
+		// The app removed the row while it was being edited: its draft goes with it
+		if (!rowInData(edited_row, rowId)) return;
 		const previous = getCellValue(row, colKey);
 		if (Object.is(next, previous)) return;
 		undoStack.push({ row_id: rowId, col_key: colKey, prev: previous, next });
@@ -3288,7 +3306,8 @@
 							isFirstCell={isFirstNavCell({ row_id: rowId, col_key: col.key })}
 							isLastCell={isLastNavCell({ row_id: rowId, col_key: col.key })}
 							autoOpenMenu={autoOpenEditorMenu}
-							oncommit={(d) => commitCell(rowId, col.key, row, dataIndex, col, d.value)}
+							oncommit={(d) =>
+								commitCell(rowId, col.key, row, dataIndex, col, d.value, d.row)}
 							onliveinput={(d) => liveInput(rowId, col.key, row, dataIndex, col, d.value)}
 							onnavigate={(d) => navigate(d.dir)}
 							onexit={() => exitEdit(rowId, col.key)} />

@@ -68,7 +68,8 @@
 		isFirstCell?: boolean;
 		isLastCell?: boolean;
 		autoOpenMenu?: boolean;
-		oncommit?: (detail: { value: unknown }) => void;
+		/** `row` is the row the editor opened on, which the draft belongs to */
+		oncommit?: (detail: { value: unknown; row: T }) => void;
 		onnavigate?: (detail: {
 			dir: 'up' | 'down' | 'left' | 'right' | 'next' | 'prev';
 		}) => void;
@@ -110,6 +111,9 @@
 		() => typeof column.editor === 'string' && column.editor === 'boolean',
 	);
 	const initialText = untrack(() => formatValue(value));
+	// The row this editor opened on: rows keyed by index can put another row in its
+	// place while it's open, and the draft still belongs to this one
+	const opened_row = untrack(() => row);
 	const initialBool = untrack(() => !!value);
 
 	// ---- Local state ----
@@ -326,7 +330,7 @@
 			return false;
 		}
 		baseline_text = text;
-		oncommit?.({ value: parsed });
+		oncommit?.({ value: parsed, row: opened_row });
 		return true;
 	}
 
@@ -342,7 +346,7 @@
 			return false;
 		}
 		baseline_value = parsed;
-		oncommit?.({ value: parsed });
+		oncommit?.({ value: parsed, row: opened_row });
 		return true;
 	}
 
@@ -381,7 +385,7 @@
 
 	function toggleBoolean() {
 		draft = !(draft as boolean);
-		oncommit?.({ value: draft });
+		oncommit?.({ value: draft, row: opened_row });
 	}
 
 	function cancel() {
