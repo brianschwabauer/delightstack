@@ -82,32 +82,32 @@ export default defineConfig({
 						{
 							label: 'Actions',
 							collapsed: true,
-							autogenerate: { directory: 'components/actions' },
+							items: [{ autogenerate: { directory: 'components/actions' } }],
 						},
 						{
 							label: 'Display',
 							collapsed: true,
-							autogenerate: { directory: 'components/display' },
+							items: [{ autogenerate: { directory: 'components/display' } }],
 						},
 						{
 							label: 'Feedback',
 							collapsed: true,
-							autogenerate: { directory: 'components/feedback' },
+							items: [{ autogenerate: { directory: 'components/feedback' } }],
 						},
 						{
 							label: 'Form',
 							collapsed: true,
-							autogenerate: { directory: 'components/form' },
+							items: [{ autogenerate: { directory: 'components/form' } }],
 						},
 						{
 							label: 'Media',
 							collapsed: true,
-							autogenerate: { directory: 'components/media' },
+							items: [{ autogenerate: { directory: 'components/media' } }],
 						},
 						{
 							label: 'Navigation',
 							collapsed: true,
-							autogenerate: { directory: 'components/navigation' },
+							items: [{ autogenerate: { directory: 'components/navigation' } }],
 						},
 					],
 				},

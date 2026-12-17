@@ -64,7 +64,7 @@
 		"test:workerd": "vitest run --config vitest.workers.config.ts"
 	},
 	"dependencies": {
-		"@delightstack/utilities": "workspace:*",
+		"@delightstack/utilities": "workspace:^",
 		"loro-crdt": "^1.14.1"
 	},
 	"peerDependencies": {
@@ -89,10 +89,10 @@
 		"@sveltejs/package": "^2.4.0",
 		"@types/node": "^24.1.0",
 		"fake-indexeddb": "^6.2.5",
-		"prosemirror-model": "^1.25.0",
-		"prosemirror-state": "^1.4.3",
-		"prosemirror-transform": "^1.10.4",
-		"prosemirror-view": "^1.40.0",
+		"prosemirror-model": "^1.25.13",
+		"prosemirror-state": "^1.4.4",
+		"prosemirror-transform": "^1.13.0",
+		"prosemirror-view": "^1.44.4",
 		"svelte": "^5.36.16",
 		"tslib": "^2.8.1",
 		"typescript": "^5.8.3",

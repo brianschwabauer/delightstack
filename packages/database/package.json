@@ -70,7 +70,7 @@
 		}
 	},
 	"dependencies": {
-		"@delightstack/utilities": "workspace:*",
+		"@delightstack/utilities": "workspace:^",
 		"comlink": "^4.4.2",
 		"fast-equals": "^6.0.0"
 	},

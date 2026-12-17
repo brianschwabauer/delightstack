@@ -163,15 +163,15 @@
 		"vitest": "^3.2.1"
 	},
 	"dependencies": {
-		"@delightstack/diff": "workspace:*",
-		"@delightstack/utilities": "workspace:*",
+		"@delightstack/diff": "workspace:^",
+		"@delightstack/utilities": "workspace:^",
 		"thumbhash": "^0.1.1"
 	},
 	"peerDependencies": {
 		"@delightstack/styles": "workspace:^",
 		"svelte": "^5.36.0",
 		"hls.js": ">=1.4.0",
-		"pdfjs-dist": ">=4.0.0",
+		"pdfjs-dist": ">=6.2.108",
 		"three": ">=0.150.0"
 	},
 	"peerDependenciesMeta": {

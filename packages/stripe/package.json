@@ -79,7 +79,7 @@
 		}
 	},
 	"dependencies": {
-		"@delightstack/utilities": "workspace:*",
+		"@delightstack/utilities": "workspace:^",
 		"stripe": "^17.7.0"
 	},
 	"devDependencies": {
