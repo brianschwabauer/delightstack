@@ -18,27 +18,27 @@ const JWT_HEADER = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9';
 describe('signState / verifyState (JWT format)', () => {
 	it('round-trips a simple object', async () => {
 		const data = { theme: 'dark', org_id: 'org_123' };
-		const signed = await signState(data, SECRET);
-		const result = await verifyState(signed, SECRET);
+		const signed = await signState(data, SECRET, 'c');
+		const result = await verifyState(signed, SECRET, 'c');
 		expect(result).toEqual(data);
 	});
 
 	it('round-trips an empty object', async () => {
 		const data = {};
-		const signed = await signState(data, SECRET);
-		const result = await verifyState(signed, SECRET);
+		const signed = await signState(data, SECRET, 'c');
+		const result = await verifyState(signed, SECRET, 'c');
 		expect(result).toEqual({});
 	});
 
 	it('round-trips nested data', async () => {
 		const data = { settings: { sidebar: true }, tags: [1, 2, 3] };
-		const signed = await signState(data, SECRET);
-		const result = await verifyState(signed, SECRET);
+		const signed = await signState(data, SECRET, 'c');
+		const result = await verifyState(signed, SECRET, 'c');
 		expect(result).toEqual(data);
 	});
 
 	it('produces a valid JWT with header.payload.signature format', async () => {
-		const signed = await signState({ a: 1 }, SECRET);
+		const signed = await signState({ a: 1 }, SECRET, 'c');
 		const parts = signed.split('.');
 		expect(parts).toHaveLength(3);
 		expect(parts[0]).toBe(JWT_HEADER);
@@ -48,53 +48,53 @@ describe('signState / verifyState (JWT format)', () => {
 	});
 
 	it('returns null for tampered payload', async () => {
-		const signed = await signState({ theme: 'dark' }, SECRET);
+		const signed = await signState({ theme: 'dark' }, SECRET, 'c');
 		const parts = signed.split('.');
 		// Tamper with the payload (index 1)
 		const tampered_payload = (parts[1][0] === 'a' ? 'b' : 'a') + parts[1].slice(1);
 		const tampered = `${parts[0]}.${tampered_payload}.${parts[2]}`;
-		const result = await verifyState(tampered, SECRET);
+		const result = await verifyState(tampered, SECRET, 'c');
 		expect(result).toBeNull();
 	});
 
 	it('returns null for tampered signature', async () => {
-		const signed = await signState({ theme: 'dark' }, SECRET);
+		const signed = await signState({ theme: 'dark' }, SECRET, 'c');
 		const parts = signed.split('.');
 		// Tamper with the signature (index 2)
 		const tampered_sig = (parts[2][0] === 'a' ? 'b' : 'a') + parts[2].slice(1);
 		const tampered = `${parts[0]}.${parts[1]}.${tampered_sig}`;
-		const result = await verifyState(tampered, SECRET);
+		const result = await verifyState(tampered, SECRET, 'c');
 		expect(result).toBeNull();
 	});
 
 	it('returns null for tampered header', async () => {
-		const signed = await signState({ theme: 'dark' }, SECRET);
+		const signed = await signState({ theme: 'dark' }, SECRET, 'c');
 		const parts = signed.split('.');
 		// Tamper with the header (index 0)
 		const tampered_header = (parts[0][0] === 'a' ? 'b' : 'a') + parts[0].slice(1);
 		const tampered = `${tampered_header}.${parts[1]}.${parts[2]}`;
-		const result = await verifyState(tampered, SECRET);
+		const result = await verifyState(tampered, SECRET, 'c');
 		expect(result).toBeNull();
 	});
 
 	it('returns null for wrong secret', async () => {
-		const signed = await signState({ theme: 'dark' }, SECRET);
-		const result = await verifyState(signed, OTHER_SECRET);
+		const signed = await signState({ theme: 'dark' }, SECRET, 'c');
+		const result = await verifyState(signed, OTHER_SECRET, 'c');
 		expect(result).toBeNull();
 	});
 
 	it('returns null for missing dots (no separator)', async () => {
-		const result = await verifyState('nodothere', SECRET);
+		const result = await verifyState('nodothere', SECRET, 'c');
 		expect(result).toBeNull();
 	});
 
 	it('returns null for only one dot (2-part non-JWT format)', async () => {
-		const result = await verifyState('part1.part2', SECRET);
+		const result = await verifyState('part1.part2', SECRET, 'c');
 		expect(result).toBeNull();
 	});
 
 	it('returns null for empty string', async () => {
-		const result = await verifyState('', SECRET);
+		const result = await verifyState('', SECRET, 'c');
 		expect(result).toBeNull();
 	});
 
@@ -120,14 +120,14 @@ describe('signState / verifyState (JWT format)', () => {
 		const sig = await crypto.subtle.sign(
 			'HMAC',
 			key,
-			new TextEncoder().encode(signing_input),
+			new TextEncoder().encode(`c\n${signing_input}`),
 		);
 		const sigStr = btoa(String.fromCharCode(...new Uint8Array(sig)))
 			.replace(/\+/g, '-')
 			.replace(/\//g, '_')
 			.replace(/=+$/g, '');
 
-		const result = await verifyState(`${signing_input}.${sigStr}`, SECRET);
+		const result = await verifyState(`${signing_input}.${sigStr}`, SECRET, 'c');
 		expect(result).toBeNull();
 	});
 
@@ -152,15 +152,24 @@ describe('signState / verifyState (JWT format)', () => {
 		const sig = await crypto.subtle.sign(
 			'HMAC',
 			key,
-			new TextEncoder().encode(signing_input),
+			new TextEncoder().encode(`c\n${signing_input}`),
 		);
 		const sigStr = btoa(String.fromCharCode(...new Uint8Array(sig)))
 			.replace(/\+/g, '-')
 			.replace(/\//g, '_')
 			.replace(/=+$/g, '');
 
-		const result = await verifyState(`${signing_input}.${sigStr}`, SECRET);
+		const result = await verifyState(`${signing_input}.${sigStr}`, SECRET, 'c');
 		expect(result).toBeNull();
+	});
+
+	it('never verifies a value signed for a different cookie', async () => {
+		// A user picks their preferences keys; an org's billing_* keys they must not.
+		const preferences = await signState({ billing_plan_ids: ['pro'] }, SECRET, 'app-pref');
+		expect(await verifyState(preferences, SECRET, 'app-org-org_1')).toBeNull();
+		expect(await verifyState(preferences, SECRET, 'app-pref')).toEqual({
+			billing_plan_ids: ['pro'],
+		});
 	});
 
 	it('throws for oversized state', async () => {
@@ -168,13 +177,13 @@ describe('signState / verifyState (JWT format)', () => {
 		for (let i = 0; i < 100; i++) {
 			large_data[`key_${i}`] = 'x'.repeat(50);
 		}
-		await expect(signState(large_data, SECRET)).rejects.toThrow('exceeds');
+		await expect(signState(large_data, SECRET, 'c')).rejects.toThrow('exceeds');
 	});
 
 	it('handles special characters in values', async () => {
 		const data = { name: 'héllo wörld', emoji: '🎉', path: '/foo/bar?q=1&b=2' };
-		const signed = await signState(data, SECRET);
-		const result = await verifyState(signed, SECRET);
+		const signed = await signState(data, SECRET, 'c');
+		const result = await verifyState(signed, SECRET, 'c');
 		expect(result).toEqual(data);
 	});
 });
@@ -218,7 +227,7 @@ describe('serializing cookies for hand-built responses', () => {
 		expect(header).toContain('Max-Age=86400');
 
 		const value = decodeURIComponent(header.slice('app-pref='.length).split(';')[0]);
-		expect(await verifyState(value, SECRET)).toEqual({ theme: 'dark' });
+		expect(await verifyState(value, SECRET, 'app-pref')).toEqual({ theme: 'dark' });
 	});
 
 	it('serializes an org state cookie under the org-specific name', async () => {
@@ -227,7 +236,10 @@ describe('serializing cookies for hand-built responses', () => {
 		});
 		expect(header.startsWith('app-org-org_1=')).toBe(true);
 		const value = decodeURIComponent(header.slice('app-org-org_1='.length).split(';')[0]);
-		expect(await verifyState(value, SECRET)).toEqual({ last_tab: 2 });
+		expect(await verifyState(value, SECRET, 'app-org-org_1')).toEqual({ last_tab: 2 });
+		// Signed for this org's cookie only: never valid as another org's or as preferences.
+		expect(await verifyState(value, SECRET, 'app-org-org_2')).toBeNull();
+		expect(await verifyState(value, SECRET, 'app-pref')).toBeNull();
 	});
 
 	it('serializes a deletion when there is nothing left to store', async () => {

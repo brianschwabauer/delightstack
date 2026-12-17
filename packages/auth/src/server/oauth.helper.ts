@@ -183,11 +183,14 @@ export const getOauthAccount = async (
 /** Maps OpenID Connect style claims (from an id_token or a user info endpoint) to an account */
 function accountFromClaims(claims: Record<string, unknown>): OauthAccountIdentity {
 	const email = typeof claims.email === 'string' ? claims.email : undefined;
-	// Vendors send `email_verified` as a boolean or as a string in any casing ('true',
-	// 'FALSE'). Only an explicit "not verified" is disqualifying — plenty of vendors
-	// omit the claim
-	const verified = claims.email_verified ?? claims.verified_email;
-	const email_verified = `${verified ?? true}`.trim().toLowerCase() !== 'false';
+	// Vendors send the claim as a boolean or as a string in any casing ('true',
+	// 'FALSE'): `email_verified` (OpenID Connect), `verified_email` (Google's v2 user
+	// info) or `verified` (Discord). Only an explicit "verified" counts. A vendor that
+	// omits it (Microsoft's id_token, GitHub's /user) may hand back an address the
+	// user typed but never proved, and the email is what links a sign-in to an
+	// existing account, so trusting it would let anyone take over that account.
+	const verified = claims.email_verified ?? claims.verified_email ?? claims.verified;
+	const email_verified = `${verified ?? false}`.trim().toLowerCase() === 'true';
 	const id = claims.sub ?? claims.id;
 	const image = claims.picture ?? claims.avatar_url ?? claims.image;
 	return {

@@ -658,6 +658,42 @@ describe('matchRoute', () => {
 		});
 	});
 
+	describe('membership and session hooks', () => {
+		it('reports a permission change and a removal through onOrgMemberChanged', async () => {
+			const onOrgMemberChanged = vi.fn(async () => {});
+			const auth = { updateUserPermission: vi.fn(async () => {}) };
+			const config = { hooks: { onOrgMemberChanged } };
+			await callRoute('PATCH', '/org/org_1/user/user_2', {
+				orgs: { org_1: 0b0111 },
+				body: { permission: ['org:read'] },
+				auth,
+				config,
+			});
+			await callRoute('DELETE', '/org/org_1/user/user_2', {
+				orgs: { org_1: 0b0111 },
+				auth,
+				config,
+			});
+			expect(onOrgMemberChanged.mock.calls.map(([ctx]) => ctx)).toEqual([
+				expect.objectContaining({ org_id: 'org_1', user_id: 'user_2', permission: 0b0001 }),
+				expect.objectContaining({ org_id: 'org_1', user_id: 'user_2', permission: 0 }),
+			]);
+		});
+
+		it('reports a revoked session through onSignOut', async () => {
+			const onSignOut = vi.fn(async () => {});
+			const auth = { revokeSession: vi.fn(async () => {}) };
+			const { response } = await callRoute('DELETE', '/session/us_9', {
+				auth,
+				config: { hooks: { onSignOut } },
+			});
+			expect(response.status).toBe(204);
+			expect(onSignOut).toHaveBeenCalledWith(
+				expect.objectContaining({ user_id: 'user_1', session_id: 'us_9' }),
+			);
+		});
+	});
+
 	describe('invitation route authorization', () => {
 		const ADMIN = 0b0111; // org:read + org:write + org:admin
 		const MEMBER = 0b0011; // org:read + org:write

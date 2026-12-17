@@ -604,4 +604,41 @@ export const AUTH_DATABASE_UPGRADES = [
 		ALTER TABLE user_session ADD COLUMN code_hash TEXT;
 		ALTER TABLE user_session ADD COLUMN code_attempts INTEGER;
 	`,
+	(sql: SqlTaggedTemplate) => sql`
+		-- Indexes for every lookup the auth server makes, and for every foreign key that
+		-- cascades (without one, deleting a user or org scans each child table). Every
+		-- app's users share this one database, so an unindexed lookup grows with all of them.
+		CREATE INDEX IF NOT EXISTS user_auth_by_email ON user_auth (email);
+		CREATE INDEX IF NOT EXISTS user_auth_by_user ON user_auth (user_id);
+		CREATE INDEX IF NOT EXISTS user_auth_by_oauth_token ON user_auth (oauth_token_id);
+		CREATE INDEX IF NOT EXISTS user_auth_deleted_by_user ON user_auth_deleted (user_id);
+		CREATE INDEX IF NOT EXISTS user_session_by_user ON user_session (user_id, type);
+		CREATE INDEX IF NOT EXISTS user_session_by_user_auth ON user_session (user_auth_id);
+		CREATE INDEX IF NOT EXISTS user_session_by_expiry ON user_session (type, expires_at);
+		CREATE INDEX IF NOT EXISTS oauth_token_by_vendor ON oauth_token (vendor, vendor_id);
+		CREATE INDEX IF NOT EXISTS oauth_token_permission_by_token ON oauth_token_permission (oauth_token_id, user_id);
+		CREATE INDEX IF NOT EXISTS oauth_token_permission_by_user ON oauth_token_permission (user_id);
+		CREATE INDEX IF NOT EXISTS org_by_owner ON org (owner_id);
+		CREATE INDEX IF NOT EXISTS org_user_by_org ON org_user (org_id, user_id);
+		CREATE INDEX IF NOT EXISTS org_user_by_user ON org_user (user_id, org_id);
+		CREATE INDEX IF NOT EXISTS org_invitation_by_org ON org_invitation (org_id);
+		CREATE INDEX IF NOT EXISTS org_invitation_by_user ON org_invitation (user_id);
+		CREATE INDEX IF NOT EXISTS org_invitation_log_by_org ON org_invitation_log (org_id);
+		CREATE INDEX IF NOT EXISTS org_invitation_log_by_invitation ON org_invitation_log (invitation_id);
+		CREATE INDEX IF NOT EXISTS org_invitation_log_by_inviter ON org_invitation_log (inviter_id);
+		CREATE INDEX IF NOT EXISTS org_invitation_log_by_invitee ON org_invitation_log (invitee_id);
+		CREATE INDEX IF NOT EXISTS global_key_by_org ON global_key (org_id);
+		CREATE INDEX IF NOT EXISTS oauth_application_user_by_app ON oauth_application_user (oauth_application_id, user_id);
+		CREATE INDEX IF NOT EXISTS oauth_application_user_by_user ON oauth_application_user (user_id);
+		CREATE INDEX IF NOT EXISTS oauth_application_token_by_refresh ON oauth_application_token (refresh_token);
+		CREATE INDEX IF NOT EXISTS oauth_application_token_by_app ON oauth_application_token (oauth_application_id, org_id);
+		CREATE INDEX IF NOT EXISTS oauth_application_token_by_org ON oauth_application_token (org_id, user_id);
+		CREATE INDEX IF NOT EXISTS oauth_application_token_by_user ON oauth_application_token (user_id);
+		CREATE INDEX IF NOT EXISTS oauth_application_auth_code_by_app ON oauth_application_auth_code (oauth_application_id);
+		CREATE INDEX IF NOT EXISTS oauth_application_auth_code_by_user ON oauth_application_auth_code (user_id);
+		CREATE INDEX IF NOT EXISTS oauth_application_auth_code_by_org ON oauth_application_auth_code (org_id);
+		CREATE INDEX IF NOT EXISTS user_passkey_by_user ON user_passkey (user_id);
+		CREATE INDEX IF NOT EXISTS user_passkey_by_user_auth ON user_passkey (user_auth_id);
+		CREATE INDEX IF NOT EXISTS webauthn_challenge_by_expiry ON webauthn_challenge (expires_at);
+	`,
 ];

@@ -2515,6 +2515,22 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		}
 		if (permission === current_org_user.permission) return;
 
+		// The owner keeps admin until ownership moves to someone else. Removed,
+		// they would lose the org they own, and since people only join through
+		// an invitation, they couldn't get back in.
+		if (!decoded.includes(this.orgAdminPermission)) {
+			const org = this.sql.get('org', org_id);
+			if (org.owner_id === user_id) {
+				throw new DelightError({
+					message: permission
+						? "The organization's owner keeps admin access. Transfer ownership first."
+						: "The organization's owner can't be removed. Transfer ownership first.",
+					status: 400,
+					code: 'org_owner',
+				});
+			}
+		}
+
 		// Update the user's role in the organization
 		if (permission) {
 			this.sql.update('org_user', current_org_user.id, {

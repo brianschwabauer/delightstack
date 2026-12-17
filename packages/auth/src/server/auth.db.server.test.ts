@@ -586,6 +586,28 @@ describe('ownership and validation', () => {
 		);
 	});
 
+	it('updateUserPermission never removes the owner or takes away their admin', async () => {
+		const owner = await signUp('owner@example.com');
+		const admin = await signUp('admin@example.com');
+		const org_id = createOrg(owner.user_id);
+		server.addOrgUser(org_id, admin.user_id, ADMIN);
+		// A second admin exists, so the only-admin rule doesn't stop it.
+		expect(() => server.updateUserPermission(owner.user_id, org_id, 0)).toThrow(
+			expect.objectContaining({ status: 400 }),
+		);
+		expect(() => server.updateUserPermission(owner.user_id, org_id, READ)).toThrow(
+			expect.objectContaining({ status: 400 }),
+		);
+		expect(membership(owner.user_id, org_id)).toEqual([ADMIN]);
+		// Adding permissions on top of admin is fine.
+		server.updateUserPermission(owner.user_id, org_id, ADMIN | READ);
+		expect(membership(owner.user_id, org_id)).toEqual([ADMIN | READ]);
+		// After a transfer, the former owner is an ordinary member.
+		server.updateOrg(org_id, { owner_id: admin.user_id });
+		server.updateUserPermission(owner.user_id, org_id, 0);
+		expect(membership(owner.user_id, org_id)).toEqual([]);
+	});
+
 	it('addOrgUser adds a member once, with a validated permission', async () => {
 		const owner = await signUp('owner@example.com');
 		const newcomer = await signUp('newcomer@example.com');
@@ -613,6 +635,27 @@ describe('ownership and validation', () => {
 		// Once a member, updateUserPermission takes over
 		server.updateUserPermission(newcomer.user_id, org_id, READ);
 		expect(membership(newcomer.user_id, org_id)).toEqual([READ]);
+	});
+});
+
+describe('indexes', () => {
+	it('answers the hot lookups from an index, not a table scan', () => {
+		const plan = (query: string) =>
+			(db.prepare(`EXPLAIN QUERY PLAN ${query}`).all() as { detail: string }[])
+				.map((row) => row.detail)
+				.join(' | ');
+		expect(plan(`SELECT * FROM user_auth WHERE email = 'a@example.com'`)).toMatch(
+			/USING INDEX user_auth_by_email/,
+		);
+		expect(
+			plan(`SELECT * FROM org_user WHERE org_id = 'o' AND user_id = 'u'`),
+		).toMatch(/USING (COVERING )?INDEX org_user_by_/);
+		expect(
+			plan(`SELECT * FROM oauth_token WHERE vendor = 'google' AND vendor_id = '1'`),
+		).toMatch(/USING INDEX oauth_token_by_vendor/);
+		expect(
+			plan(`SELECT * FROM user_session WHERE user_id = 'u' AND type = 'auth'`),
+		).toMatch(/USING INDEX user_session_by_user/);
 	});
 });
 

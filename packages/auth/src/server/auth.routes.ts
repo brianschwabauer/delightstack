@@ -7,6 +7,7 @@ import type { UserSessionMeta } from '../types/index.js';
 import { resolveErrorCode } from '../types/error.type.js';
 import {
 	decodePermissions,
+	encodePermissions,
 	EncodedPermission,
 	EmailPasswordSignIn,
 	EmailCodeSignIn,
@@ -880,6 +881,13 @@ const sessionRevoke: AuthRouteHandler = (ctx) =>
 		if (!id) throw new DelightError({ message: 'Session ID is required', status: 400 });
 		// Only the caller's own sessions: someone else's id answers 404
 		await ctx.auth.revokeSession(id, ctx.locals.session!.uid);
+		if (ctx.config.hooks?.onSignOut) {
+			await ctx.config.hooks.onSignOut({
+				auth: ctx.auth,
+				user_id: ctx.locals.session!.uid,
+				session_id: id,
+			});
+		}
 		return noContent();
 	});
 
@@ -1372,6 +1380,17 @@ const orgUpdateUserPermission: AuthRouteHandler = (ctx) =>
 			await ctx.event.request.json(),
 		);
 		await ctx.auth.updateUserPermission(user_id, org_id, body.permission);
+		if (ctx.config.hooks?.onOrgMemberChanged) {
+			await ctx.config.hooks.onOrgMemberChanged({
+				auth: ctx.auth,
+				org_id,
+				user_id,
+				permission:
+					typeof body.permission === 'number'
+						? body.permission
+						: encodePermissions(ctx.config.permissions, body.permission),
+			});
+		}
 		return noContent();
 	});
 
@@ -1389,6 +1408,14 @@ const orgRemoveUser: AuthRouteHandler = (ctx) =>
 			await requireOrgAdmin(ctx, org_id);
 		}
 		await ctx.auth.updateUserPermission(user_id, org_id, 0);
+		if (ctx.config.hooks?.onOrgMemberChanged) {
+			await ctx.config.hooks.onOrgMemberChanged({
+				auth: ctx.auth,
+				org_id,
+				user_id,
+				permission: 0,
+			});
+		}
 		return noContent();
 	});
 

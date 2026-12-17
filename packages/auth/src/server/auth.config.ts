@@ -282,6 +282,11 @@ export interface AuthConfig<
 			meta: UserSessionMeta;
 		}) => Promise<void>;
 
+		/**
+		 * A session ended: the user signed out, or revoked one of their other
+		 * sessions. Close anything still running on it, such as its websocket
+		 * connections (`closeUserSession(session_id)`).
+		 */
 		onSignOut?: (ctx: {
 			auth: AuthStub;
 			user_id: string;
@@ -302,6 +307,19 @@ export interface AuthConfig<
 			auth: AuthStub;
 			user_id: string;
 			org_id: string;
+		}) => Promise<void>;
+		/**
+		 * A member's permissions in an org changed through the auth routes.
+		 * `permission` is the new encoded value; 0 means they were removed (or
+		 * left). Their session token keeps the old permissions until it
+		 * refreshes, so cut off anything that holds them meanwhile, such as the
+		 * org's websocket connections (`closeUser(user_id)`).
+		 */
+		onOrgMemberChanged?: (ctx: {
+			auth: AuthStub;
+			org_id: string;
+			user_id: string;
+			permission: number;
 		}) => Promise<void>;
 	};
 }

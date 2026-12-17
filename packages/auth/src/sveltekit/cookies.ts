@@ -92,7 +92,7 @@ export async function serializePreferencesCookie(
 ): Promise<string> {
 	const name = config.cookies.preferences_name;
 	if (Object.keys(data).length === 0) return serializeDeleteCookie(config, name);
-	return serializeCookie(config, name, await signState(data, secret));
+	return serializeCookie(config, name, await signState(data, secret, name));
 }
 
 /** Serializes a Set-Cookie header for an org's signed state cookie */
@@ -104,7 +104,7 @@ export async function serializeOrgStateCookie(
 ): Promise<string> {
 	const name = orgStateCookieName(config, org_id);
 	if (Object.keys(data).length === 0) return serializeDeleteCookie(config, name);
-	return serializeCookie(config, name, await signState(data, secret));
+	return serializeCookie(config, name, await signState(data, secret, name));
 }
 
 // ── Signed state cookie primitives (JWT format) ──────────────
@@ -116,12 +116,24 @@ const MAX_STATE_BYTES = 3072;
 const JWT_HEADER = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'; // {"alg":"HS256","typ":"JWT"}
 
 /**
- * Signs a data object into a JWT cookie value.
- * Format: base64url(header).base64url(payload).base64url(hmac-sha256(header.payload, secret))
+ * What the HMAC covers: the cookie's name as well as its contents, so a value
+ * signed for one cookie never verifies as another. Without the name, a user
+ * could copy their own preferences cookie (whose keys they choose) into an
+ * org's state cookie (whose `billing_*` keys they must not), or one org's
+ * state cookie into another's. A newline can't appear in a cookie name.
+ */
+function stateSigningBytes(name: string, header: string, payload: string): Uint8Array {
+	return new TextEncoder().encode(`${name}\n${header}.${payload}`);
+}
+
+/**
+ * Signs a data object into a JWT-shaped value for the cookie called `name`.
+ * Format: base64url(header).base64url(payload).base64url(hmac-sha256(name + "\n" + header.payload, secret))
  */
 export async function signState(
 	data: Record<string, unknown>,
 	secret: string,
+	name: string,
 ): Promise<string> {
 	const payload = base64urlEncode(JSON.stringify(data));
 	const signing_input = `${JWT_HEADER}.${payload}`;
@@ -129,7 +141,7 @@ export async function signState(
 	const signature = await crypto.subtle.sign(
 		'HMAC',
 		key,
-		new TextEncoder().encode(signing_input),
+		stateSigningBytes(name, JWT_HEADER, payload) as Uint8Array<ArrayBuffer>,
 	);
 	const cookie_value = `${signing_input}.${base64urlEncodeBuffer(signature)}`;
 
@@ -143,12 +155,13 @@ export async function signState(
 }
 
 /**
- * Verifies a JWT cookie value and returns the parsed payload.
- * Returns null if the value is missing, malformed, or has an invalid signature.
+ * Verifies a value read from the cookie called `name` and returns its payload.
+ * Returns null if the value is missing, malformed, or wasn't signed for that cookie.
  */
 export async function verifyState(
 	cookie_value: string,
 	secret: string,
+	name: string,
 ): Promise<Record<string, unknown> | null> {
 	const parts = cookie_value.split('.');
 	if (parts.length !== 3) return null;
@@ -170,12 +183,11 @@ export async function verifyState(
 		return null;
 	}
 
-	const signing_input = `${header}.${payload}`;
 	const valid = await crypto.subtle.verify(
 		'HMAC',
 		key,
 		sig_bytes,
-		new TextEncoder().encode(signing_input),
+		stateSigningBytes(name, header, payload) as Uint8Array<ArrayBuffer>,
 	);
 	if (!valid) return null;
 
@@ -201,7 +213,7 @@ export async function getPreferencesCookie(
 ): Promise<Record<string, unknown>> {
 	const raw = cookies.get(config.cookies.preferences_name);
 	if (!raw) return {};
-	const data = await verifyState(raw, secret);
+	const data = await verifyState(raw, secret, config.cookies.preferences_name);
 	return data ?? {};
 }
 
@@ -216,7 +228,7 @@ export async function setPreferencesCookie(
 		deletePreferencesCookie(cookies, config);
 		return;
 	}
-	const value = await signState(data, secret);
+	const value = await signState(data, secret, config.cookies.preferences_name);
 	cookies.set(config.cookies.preferences_name, value, {
 		path: config.cookies.path,
 		httpOnly: config.cookies.http_only,
@@ -249,9 +261,10 @@ export async function getOrgStateCookie(
 	secret: string,
 	org_id: string,
 ): Promise<Record<string, unknown>> {
-	const raw = cookies.get(orgStateCookieName(config, org_id));
+	const name = orgStateCookieName(config, org_id);
+	const raw = cookies.get(name);
 	if (!raw) return {};
-	const data = await verifyState(raw, secret);
+	const data = await verifyState(raw, secret, name);
 	return data ?? {};
 }
 
@@ -268,7 +281,7 @@ export async function setOrgStateCookie(
 		cookies.delete(name, { path: config.cookies.path });
 		return;
 	}
-	const value = await signState(data, secret);
+	const value = await signState(data, secret, name);
 	cookies.set(name, value, {
 		path: config.cookies.path,
 		httpOnly: config.cookies.http_only,

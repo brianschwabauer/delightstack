@@ -123,7 +123,7 @@ describe('getOauthAccount', () => {
 		expect(account.account_email).toBe('a@b.com');
 	});
 
-	it('keeps the email when the vendor omits the verified claim', async () => {
+	it('drops the email when the vendor omits the verified claim', async () => {
 		const account = await getOauthAccount(
 			{},
 			{
@@ -131,7 +131,24 @@ describe('getOauthAccount', () => {
 				payload: { id_token: makeIdToken({ sub: '1', email: 'a@b.com' }) },
 			},
 		);
-		expect(account.account_email).toBe('a@b.com');
+		expect(account.account_email).toBeUndefined();
+	});
+
+	it("reads Discord's `verified` flag", async () => {
+		for (const [verified, expected] of [
+			[true, 'd@example.com'],
+			[false, undefined],
+		] as const) {
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () => Response.json({ id: '9', email: 'd@example.com', verified })),
+			);
+			const account = await getOauthAccount(
+				{ user_info_url: 'https://discord.com/api/users/@me' },
+				{ access_token: 'at' },
+			);
+			expect(account.account_email).toBe(expected);
+		}
 	});
 
 	it('falls back to the user info endpoint when there is no id_token', async () => {
@@ -149,9 +166,10 @@ describe('getOauthAccount', () => {
 		const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
 		expect(url).toBe('https://api.github.com/user');
 		expect((init.headers as Record<string, string>).Authorization).toBe('Bearer at');
+		// GitHub's /user says nothing about whether the address is verified.
 		expect(account).toEqual({
 			vendor_id: '42',
-			account_email: 'gh@example.com',
+			account_email: undefined,
 			account_name: 'GH',
 			account_image: 'img',
 		});
