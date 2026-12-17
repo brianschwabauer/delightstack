@@ -37,9 +37,8 @@ import {
 import { isoBase64URL } from '@simplewebauthn/server/helpers';
 
 import { argon2id, setWASMModules, argon2Verify } from 'argon2-wasm-edge';
-// @ts-expect-error
-import argon2WASM from 'argon2-wasm-edge/wasm/argon2.wasm'; // <-- imports of wasm modules works differently in CF
-// @ts-expect-error
+// Typed in argon2-wasm.d.ts: the Workers bundler hands these over as compiled modules
+import argon2WASM from 'argon2-wasm-edge/wasm/argon2.wasm';
 import blake2bWASM from 'argon2-wasm-edge/wasm/blake2b.wasm';
 setWASMModules({ argon2WASM, blake2bWASM });
 

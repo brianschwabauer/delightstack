@@ -660,7 +660,9 @@ describe('matchRoute', () => {
 
 	describe('membership and session hooks', () => {
 		it('reports a permission change and a removal through onOrgMemberChanged', async () => {
-			const onOrgMemberChanged = vi.fn(async () => {});
+			const onOrgMemberChanged = vi.fn<
+				(ctx: { org_id: string; user_id: string; permission: number }) => Promise<void>
+			>(async () => {});
 			const auth = { updateUserPermission: vi.fn(async () => {}) };
 			const config = { hooks: { onOrgMemberChanged } };
 			await callRoute('PATCH', '/org/org_1/user/user_2', {
