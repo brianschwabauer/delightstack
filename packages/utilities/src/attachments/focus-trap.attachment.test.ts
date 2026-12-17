@@ -146,6 +146,71 @@ describe('focusTrap', () => {
 	});
 });
 
+describe('focusTrap focus return', () => {
+	const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+	async function openFrom(page: string) {
+		const { focusTrap, preloadFocusTrap, release } = await loadAttachment();
+		release();
+		await preloadFocusTrap();
+		document.body.innerHTML = page;
+		document.getElementById('opener')!.focus();
+		const el = container();
+		const { options } = trapOptions();
+		const cleanup = focusTrap(options)(el);
+		await tick();
+		expect(el.contains(document.activeElement)).toBe(true);
+		return cleanup;
+	}
+
+	it('goes back to the opener', async () => {
+		const cleanup = await openFrom(
+			'<button id="opener">Open</button><button id="next">Next</button>',
+		);
+		cleanup?.();
+		await tick();
+		expect(document.activeElement?.id).toBe('opener');
+	});
+
+	// The opener's row went with the dialog (an Alert that deleted it), and focus
+	// fell to <body>.
+	it('goes after the opener’s place when the opener is gone', async () => {
+		const cleanup = await openFrom(
+			'<button id="first">First</button><div id="row"><button id="opener">Delete</button></div><button id="next">Next</button>',
+		);
+		document.getElementById('row')!.remove();
+		cleanup?.();
+		await tick();
+		expect(document.activeElement?.id).toBe('next');
+	});
+
+	// Chrome shows a ring for a script focus whenever a key was pressed earlier,
+	// so focus returned after a click showed one.
+	it('returns focus without a ring after a pointer closed it, with one after a key', async () => {
+		const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+		let cleanup = await openFrom('<button id="opener">Open</button>');
+		document.body.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'a', bubbles: true }),
+		);
+		document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+		focus.mockClear();
+		cleanup?.();
+		await tick();
+		expect(focus).toHaveBeenCalledWith({ preventScroll: false, focusVisible: false });
+
+		document.getElementById('opener')!.focus();
+		cleanup = await openFrom('<button id="opener">Open</button>');
+		document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+		document.body.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+		);
+		focus.mockClear();
+		cleanup?.();
+		await tick();
+		expect(focus).toHaveBeenCalledWith({ preventScroll: false });
+	});
+});
+
 describe('preloadFocusTrap', () => {
 	it('shares one load across every call', async () => {
 		const { preloadFocusTrap, release } = await loadAttachment();

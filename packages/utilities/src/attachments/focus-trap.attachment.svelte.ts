@@ -3,6 +3,7 @@
 // imports an overlay component or this package.
 import type { Options, FocusTrap } from 'focus-trap';
 import type { Attachment } from 'svelte/attachments';
+import { noteFocusReturn, type FindFocusReturn } from '../helpers/focus-return.helper.js';
 
 export interface FocusTrapOptions extends Options {
 	/** Whether the focus trap should be enabled. @default true */
@@ -79,6 +80,12 @@ export function preloadFocusTrap(): Promise<void> {
  * trap when it lands, provided it is still attached at that point, with the
  * `enabled` value current at that moment.
  *
+ * Focus goes back by delightstack's one rule (see `noteFocusReturn`): to the
+ * element `setReturnFocus` picks (the opener by default) while it can take
+ * focus, otherwise near where the opener was instead of to `<body>`. Returned
+ * after a pointer closed the trap, it shows no focus ring: Chrome shows one for
+ * a script focus whenever a key was pressed earlier, a click since or not.
+ *
  * @example
  * ```svelte
  * <div {@attach focusTrap({ enabled: true })}</div>
@@ -99,11 +106,55 @@ export function focusTrap(options?: FocusTrapOptions): Attachment<HTMLElement> {
 		}
 		/** Cleared by this run's teardown, so a load that lands later leaves it alone */
 		let attached = true;
+		/** Where focus goes back to, noted as the trap activates */
+		let find_return: FindFocusReturn | undefined;
+		/** Whether the last input while the trap was up was a pointer */
+		let last_input_pointer = false;
+		const onInputPointer = () => (last_input_pointer = true);
+		const onInputKey = () => (last_input_pointer = false);
+		const stopInputWatch = () => {
+			el.ownerDocument.removeEventListener('pointerdown', onInputPointer, true);
+			el.ownerDocument.removeEventListener('keydown', onInputKey, true);
+		};
 		const applyTrap = ({ createFocusTrap }: FocusTrapModule) => {
 			if (!trap) {
 				trap = createFocusTrap(el, {
 					...options,
 					fallbackFocus: options?.fallbackFocus ?? el,
+					onActivate: () => {
+						const doc = el.ownerDocument;
+						// Without an opener there is nowhere to go back to: the container is
+						// a layer of its own, so its place in the document says nothing
+						find_return = noteFocusReturn(el, { opener: doc.activeElement, within: el });
+						last_input_pointer = false;
+						stopInputWatch();
+						doc.addEventListener('pointerdown', onInputPointer, true);
+						doc.addEventListener('keydown', onInputKey, true);
+						options?.onActivate?.();
+					},
+					setReturnFocus: (noted) => {
+						const own = options?.setReturnFocus;
+						let pick = typeof own === 'function' ? own(noted) : (own ?? noted);
+						if (pick === false) return false;
+						if (typeof pick === 'string')
+							pick = el.ownerDocument.querySelector<HTMLElement>(pick) ?? noted;
+						// Gone, or no longer focusable (an Alert's opener in the row it deleted):
+						// near where it was
+						const target = find_return ? find_return(pick) : pick;
+						if (target && target !== el.ownerDocument.activeElement) {
+							const focus_options: FocusOptions & { focusVisible?: boolean } = {
+								preventScroll: !!options?.preventScroll,
+							};
+							if (last_input_pointer) focus_options.focusVisible = false;
+							target.focus(focus_options);
+						}
+						// Focused here, with the ring decided above
+						return false;
+					},
+					onPostDeactivate: () => {
+						stopInputWatch();
+						options?.onPostDeactivate?.();
+					},
 				});
 				options?.oninit?.(trap);
 			}
@@ -139,6 +190,7 @@ export function focusTrap(options?: FocusTrapOptions): Attachment<HTMLElement> {
 		}
 		return () => {
 			attached = false;
+			// Still listening for the trap's return, which comes a tick after this
 			trap?.deactivate();
 			if (added_tabindex) {
 				el.removeAttribute('tabindex');

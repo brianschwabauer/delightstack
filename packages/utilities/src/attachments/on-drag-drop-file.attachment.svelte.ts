@@ -375,32 +375,31 @@ function onDragEnter(event: DragEvent) {
  * Mime types are in the format of `image/*`, `video/*`, `application/pdf`, etc
  */
 async function getDragDropFiles(event: DragEvent, mimeTypes?: string[]): Promise<File[]> {
-	if (!event?.dataTransfer?.items?.length && !event.dataTransfer?.files?.length) {
-		return [];
-	}
-	const fileList = event.dataTransfer.items
-		? Array.from(event.dataTransfer.items)
-		: Array.from(event.dataTransfer.files);
-	const files: File[] = [];
-
-	// Loop through the files/folders a part of the drag/drop event
-	for (const item of fileList) {
-		if (!item) continue;
-		if ('webkitGetAsEntry' in item) {
-			const entry = item.webkitGetAsEntry();
-			if (entry) {
-				if (entry.isDirectory) {
-					files.push(...(await getFolderFiles(entry)));
-				} else {
-					files.push(item.getAsFile()!);
-				}
+	const data = event.dataTransfer;
+	if (!data?.items?.length && !data?.files?.length) return [];
+	// The drag data can only be read while the drop event is being dispatched: once
+	// it returns, `getAsFile()` and `webkitGetAsEntry()` give null. So every item is
+	// read here, before the first await; only the folders are walked after.
+	const sources: (File | FileSystemEntry)[] = [];
+	if (data.items?.length) {
+		for (const item of Array.from(data.items)) {
+			// A dragged link or text selection arrives as a string item, not a file
+			if (item.kind !== 'file') continue;
+			const entry = item.webkitGetAsEntry?.();
+			if (entry?.isDirectory) {
+				sources.push(entry);
+				continue;
 			}
-		} else if (item instanceof File) {
-			files.push(item);
-		} else {
-			const file = (item as DataTransferItem).getAsFile();
-			if (file) files.push(file);
+			const file = item.getAsFile();
+			if (file) sources.push(file);
 		}
+	} else {
+		sources.push(...Array.from(data.files));
+	}
+	const files: File[] = [];
+	for (const source of sources) {
+		if (source instanceof File) files.push(source);
+		else files.push(...(await getFolderFiles(source)));
 	}
 	return files.filter((file) => {
 		if (!mimeTypes) return true;

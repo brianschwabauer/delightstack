@@ -46,7 +46,7 @@ export function onFocusWithin(options?: FocustWithinOptions): Attachment<HTMLEle
 		let timer: number | undefined = undefined;
 		const onFocusChange = () => {
 			window.clearTimeout(timer);
-			timer = window.setTimeout(checkFocus, 30);
+			timer = window.setTimeout(() => checkFocus(el), 30);
 		};
 		checkFocus(el);
 		if (options?.enabled !== false) {
@@ -54,6 +54,8 @@ export function onFocusWithin(options?: FocustWithinOptions): Attachment<HTMLEle
 			el.addEventListener('focusout', onFocusChange);
 		}
 		return () => {
+			// A check still pending would run after teardown, on an element that may be gone
+			window.clearTimeout(timer);
 			el.removeEventListener('focusin', onFocusChange);
 			el.removeEventListener('focusout', onFocusChange);
 		};

@@ -20,23 +20,42 @@ export function truncateText(
 		if (!parent) return;
 		// Slicing text (not innerHTML) so a cut can never land inside a tag or an
 		// entity like `&amp;`, and so the aria-label gets plain text, not markup.
-		const originalText = el.textContent ?? '';
-		if (el.getAttribute('aria-label') === null)
-			el.setAttribute('aria-label', originalText);
+		let originalText = el.textContent ?? '';
+		const labelled_by_us = el.getAttribute('aria-label') === null;
+		if (labelled_by_us) el.setAttribute('aria-label', originalText);
+		/**
+		 * Puts text in the element. A lone text node keeps its identity and only
+		 * its data changes: Svelte holds that node and writes the app's next text
+		 * to it, so replacing it (as `textContent =` does) would leave the app
+		 * writing to a node no longer on the page.
+		 */
+		function show(text: string) {
+			const only = el.childNodes.length === 1 ? el.firstChild : null;
+			if (only?.nodeType === Node.TEXT_NODE) (only as Text).data = text;
+			else el.textContent = text;
+		}
 		const convertToNumber = (px: string) => {
 			if (!px.length) return 0;
 			return +px.slice(0, -2);
 		};
 		function truncate() {
 			if (options?.limit) {
-				if (options?.location === 'start') {
-					el.textContent = `...${originalText.slice(-options.limit)}`;
+				const limit = options.limit;
+				// Text within the limit is shown whole, with no ellipsis
+				if (originalText.length <= limit) {
+					show(originalText);
+				} else if (options?.location === 'start') {
+					show(`...${originalText.slice(-limit)}`);
 				} else if (options?.location === 'end') {
-					el.textContent = `${originalText.slice(0, options.limit)}...`;
+					show(`${originalText.slice(0, limit)}...`);
 				} else {
-					const start = originalText.slice(0, options.limit / 2);
-					const end = originalText.slice(-options.limit / 2);
-					el.textContent = `${start}...${end}`;
+					// An odd limit gives the extra character to the start
+					const head = Math.ceil(limit / 2);
+					const tail = limit - head;
+					const start = originalText.slice(0, head);
+					// slice(-0) would be the whole text
+					const end = tail ? originalText.slice(-tail) : '';
+					show(`${start}...${end}`);
 				}
 				return;
 			}
@@ -51,24 +70,48 @@ export function truncateText(
 			for (let i = 0; i < originalText.length; i++) {
 				if (el.scrollWidth > parentWidth) {
 					if (options?.location === 'start') {
-						el.textContent = `...${originalText.slice(-originalText.length + i)}`;
+						show(`...${originalText.slice(-originalText.length + i)}`);
 					} else if (options?.location === 'end') {
-						el.textContent = `${originalText.slice(0, originalText.length - i)}...`;
+						show(`${originalText.slice(0, originalText.length - i)}...`);
 					} else {
 						const start = originalText.slice(0, originalText.length / 2 - i);
 						const end = originalText.slice(-(originalText.length / 2) + i);
-						el.textContent = `${start}...${end}`;
+						show(`${start}...${end}`);
 					}
 				} else {
-					el.textContent = originalText;
+					show(originalText);
 				}
 				if (el.scrollWidth <= parentWidth) break;
 			}
 		}
 
-		truncate();
-		const r = new ResizeObserver(truncate);
+		// What truncate() left in the element, to tell its own writes from the app's
+		let shown = '';
+		function update() {
+			truncate();
+			shown = el.textContent ?? '';
+		}
+
+		update();
+		const r = new ResizeObserver(update);
 		r.observe(parent);
-		return () => r.disconnect();
+		// Text the app puts in the element later is the new full text. Without this
+		// the next resize cut the old text and put it back over the new one.
+		const m = new MutationObserver(() => {
+			const text = el.textContent ?? '';
+			if (text === shown) return;
+			originalText = text;
+			if (labelled_by_us) el.setAttribute('aria-label', text);
+			update();
+		});
+		m.observe(el, { childList: true, characterData: true, subtree: true });
+		return () => {
+			r.disconnect();
+			m.disconnect();
+			// The full text goes back, so a run with new options starts from it
+			// instead of reading the cut text as the original.
+			show(originalText);
+			if (labelled_by_us) el.removeAttribute('aria-label');
+		};
 	};
 }

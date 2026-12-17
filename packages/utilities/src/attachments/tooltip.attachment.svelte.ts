@@ -18,6 +18,14 @@ let groupCooldownTimer: ReturnType<typeof setTimeout>;
  * leave for good is never dismissed this way, so it still fades out normally.
  */
 let hideActiveTooltip: (() => void) | undefined;
+/**
+ * A host whose tooltip was showing, or waiting out its show delay, when its
+ * attachment was torn down. A new message re-runs the attachment on the same
+ * host while the pointer or focus is still there, so no new `pointerenter` or
+ * `focusin` will come: the new run picks this up and carries on, showing the
+ * new text in place. An entry no new run claims expires after the current task.
+ */
+const carried_over = new WeakMap<HTMLElement, 'shown' | 'pending'>();
 const SHOW_DELAY = 400;
 const HIDE_DELAY = 200;
 const GROUP_GRACE_PERIOD = 400;
@@ -77,21 +85,35 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 		const hideSelfInstantly = () => hideTooltip(true);
 
 		let showTimer: ReturnType<typeof setTimeout>;
+		/** Whether a show is waiting out its delay */
+		let show_pending = false;
+		/** Whether a hide is waiting out its delay */
+		let hide_pending = false;
 		function delayShowTooltip(e: PointerEvent | FocusEvent) {
 			if ('pointerType' in e && e.pointerType === 'touch') return;
 			// Keyboard focus only: a mouse click on a button also focuses it, but
 			// `:focus-visible` doesn't match then (and the pointer path covers it).
 			if (e.type === 'focusin' && !isFocusVisible(e.target)) return;
+			startShowing();
+		}
+		function startShowing() {
 			createTooltip();
 			linkDescription();
 			clearTimeout(showTimer);
 			clearTimeout(hideTimer);
+			hide_pending = false;
 			// Keep the warm window alive while we're hovering this element.
 			clearTimeout(groupCooldownTimer);
 			// Warm group: pop in instantly with no enter animation. Cold start: wait
 			// out the show delay, then fade in.
 			if (groupWarm) showTooltip(true);
-			else showTimer = setTimeout(() => showTooltip(), SHOW_DELAY);
+			else {
+				show_pending = true;
+				showTimer = setTimeout(() => {
+					show_pending = false;
+					showTooltip();
+				}, SHOW_DELAY);
+			}
 		}
 
 		let hideTimer: ReturnType<typeof setTimeout>;
@@ -106,7 +128,12 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 				return;
 			clearTimeout(showTimer);
 			clearTimeout(hideTimer);
-			hideTimer = setTimeout(() => hideTooltip(), HIDE_DELAY);
+			show_pending = false;
+			hide_pending = true;
+			hideTimer = setTimeout(() => {
+				hide_pending = false;
+				hideTooltip();
+			}, HIDE_DELAY);
 			// Leaving the element starts the grace period: enter another tooltip
 			// before it elapses and that tooltip shows instantly; otherwise the
 			// group goes cold and the next tooltip waits out the full delay.
@@ -117,6 +144,7 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			if (e.key !== 'Escape') return;
 			// Also cancel a show that is still waiting out its delay
 			clearTimeout(showTimer);
+			show_pending = false;
 			hideTooltip();
 		}
 
@@ -237,6 +265,20 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 		}
 		function destroy() {
 			destroyed = true;
+			clearTimeout(showTimer);
+			clearTimeout(hideTimer);
+			const state =
+				!el || hide_pending
+					? undefined
+					: el.style.opacity === '1'
+						? 'shown'
+						: show_pending
+							? 'pending'
+							: undefined;
+			if (state) {
+				carried_over.set(parent, state);
+				setTimeout(() => carried_over.delete(parent));
+			}
 			// Don't leave a removed tooltip registered as the active one.
 			if (hideActiveTooltip === hideSelfInstantly) hideActiveTooltip = undefined;
 			parent.removeEventListener('pointerenter', delayShowTooltip);
@@ -256,7 +298,17 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			else parent.setAttribute(name, value);
 		}
 
-		if (message) startListening();
+		if (message) {
+			startListening();
+			// The same host re-ran with a new message while its tooltip was up
+			const state = carried_over.get(parent);
+			carried_over.delete(parent);
+			if (state === 'shown') {
+				createTooltip();
+				linkDescription();
+				showTooltip(true);
+			} else if (state === 'pending') startShowing();
+		}
 		return () => destroy();
 	};
 }

@@ -276,3 +276,61 @@ describe('tooltip accessible name', () => {
 		expect(inner.hasAttribute('aria-describedby')).toBe(false);
 	});
 });
+
+describe('tooltip message change', () => {
+	/** Svelte re-runs an attachment for a new message: the old run's cleanup, then the new run */
+	function rerun(host: HTMLElement, message: string) {
+		cleanups.pop()?.();
+		attach(host, message);
+	}
+
+	it('keeps a shown tooltip on screen with the new text', () => {
+		const host = button('Save');
+		attach(host, 'Save the file');
+		host.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }));
+		vi.advanceTimersByTime(500);
+		expect(tooltipElement()?.style.opacity).toBe('1');
+		rerun(host, 'Saved');
+		const el = tooltipElement();
+		expect(el?.textContent).toBe('Saved');
+		expect(el?.style.opacity).toBe('1');
+		expect(host.getAttribute('aria-describedby')).toBe(el!.id);
+		// It still hides when the pointer leaves
+		host.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }));
+		vi.advanceTimersByTime(500);
+		expect(tooltipElement()?.style.opacity).toBe('0');
+	});
+
+	it('finishes a pending show with the new text', () => {
+		const host = button('Save');
+		attach(host, 'Save the file');
+		host.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }));
+		vi.advanceTimersByTime(100);
+		rerun(host, 'Saved');
+		vi.advanceTimersByTime(500);
+		expect(tooltipElement()?.textContent).toBe('Saved');
+		expect(tooltipElement()?.style.opacity).toBe('1');
+	});
+
+	it('does not come back for a tooltip that was leaving', () => {
+		const host = button('Save');
+		attach(host, 'Save the file');
+		host.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }));
+		vi.advanceTimersByTime(500);
+		host.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }));
+		rerun(host, 'Saved');
+		vi.advanceTimersByTime(500);
+		expect(tooltipElement()).toBeNull();
+	});
+
+	it('does not show on a later run once the old one is long gone', () => {
+		const host = button('Save');
+		attach(host, 'Save the file');
+		host.dispatchEvent(new PointerEvent('pointerenter', { pointerType: 'mouse' }));
+		vi.advanceTimersByTime(500);
+		cleanups.pop()?.();
+		vi.advanceTimersByTime(10);
+		attach(host, 'Saved');
+		expect(tooltipElement()).toBeNull();
+	});
+});

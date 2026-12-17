@@ -9,3 +9,4 @@ export * from './sql.helper.js';
 export * from './string.helper.js';
 export * from './url.helper.js';
 export * from './dev-proxy.helper.js';
+export * from './focus-return.helper.js';
