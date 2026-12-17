@@ -8,7 +8,7 @@
 </script>
 
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import Button from '../actions/Button.svelte';
 	import List from '../display/List.svelte';
 	import ListItem from '../display/ListItem.svelte';
@@ -21,7 +21,7 @@
 
 		/** Max visible items before collapsing middle items into an ellipsis dropdown.
 		 *  When undefined, the component auto-collapses to fit the container width using
-		 *  pure CSS container queries (no JS measurement, works during SSR). */
+		 *  CSS container queries: estimated for the server's paint, then measured. */
 		max_items = undefined as number | undefined,
 
 		/** Whether to show a home icon as the first breadcrumb */
@@ -77,10 +77,11 @@
 	// Width estimation (em, relative to the breadcrumb font-size).
 	//
 	// We can't measure the DOM during SSR, so each item's rendered width is
-	// *estimated* from its label length. These estimates feed CSS custom
-	// properties (`--bc-reveal`) that, combined with container query units
-	// (`cqi`), let the browser collapse/expand items purely in CSS — so the
-	// collapse is correct on the very first server-rendered paint.
+	// *estimated* from its label length for the server's paint, then measured once
+	// the trail has rendered (see `syncLayout`). These feed CSS custom properties
+	// (`--bc-reveal`) that, combined with container query units (`cqi`), let the
+	// browser collapse/expand items purely in CSS — so the collapse is close on the
+	// very first server-rendered paint, and exact from the client's first frame on.
 	// ──────────────────────────────────────────────────────────────────────
 	const CHAR_EM = 0.52; // approx width of one character
 	const LABEL_MAX_EM = 11; // cap (mirrors the label's max-width truncation)
@@ -88,7 +89,9 @@
 	const CUR_PAD_EM = 1.1; // current (last) item matches the button padding
 	const SEP_EM = 1.4; // separator glyph + its padding
 	const HOME_EM = 1; // home icon glyph
-	const ELLIPSIS_EM = SEP_EM + 1.5; // leading sep + "…" trigger
+	// Leading sep + "…" trigger, as the default style measures. The client measures the
+	// real one (dense, a custom separator) once it has rendered: see `ellipsis_em`.
+	const ELLIPSIS_EM = 4.3;
 	const MIN_LABEL_EM = 3 * CHAR_EM; // a truncated label: a character or two and the ellipsis
 
 	function estItem(
@@ -121,21 +124,30 @@
 
 	type MiddleEntry = { item: BreadcrumbItem; index: number; reveal: number };
 
+	// The "…" cell's width (em): estimated for the server's paint, then measured
+	let ellipsis_em = $state(ELLIPSIS_EM);
+	// Each crumb's whole width (em), its separator included, as last measured on screen
+	// (keyed by place and label, so a new trail starts over); until then estimated
+	let item_ems = $state.raw<ReadonlyMap<string, number>>(new Map());
+	const itemKey = (item: BreadcrumbItem, index: number) => `${index}:${item.label}`;
+
 	// Per-item reveal thresholds + the threshold at which the ellipsis disappears.
 	const collapse = $derived.by(() => {
 		if (!collapsible) {
 			return { middle: [] as MiddleEntry[], ellipsisReveal: 0 };
 		}
 		const isAuto = max_items === undefined;
-		const ests = allItems.map((it, i) =>
-			estItem(it, i, show_home && i === 0, i === n - 1),
+		const measured = item_ems;
+		const ests = allItems.map(
+			(it, i) =>
+				measured.get(itemKey(it, i)) ?? estItem(it, i, show_home && i === 0, i === n - 1),
 		);
 		const middle: MiddleEntry[] = [];
 
 		if (isAuto) {
 			const fullTrail = ests.reduce((a, b) => a + b, 0);
 			const baseB =
-				ests[0] + ELLIPSIS_EM + ests.slice(tailStart).reduce((a, b) => a + b, 0);
+				ests[0] + ellipsis_em + ests.slice(tailStart).reduce((a, b) => a + b, 0);
 			// The crumb before the current page is the right-most middle item. It
 			// truncates first (CSS, `.previous`) and folds last: only once even a
 			// truncated label can't fit.
@@ -207,8 +219,55 @@
 		middleEntries.filter((m) => collapsedSet.has(m.index)),
 	);
 
+	/**
+	 * A cell's whole width (px): its separator and crumb side by side, and what a label
+	 * cut short (the crumb before the current page, or the current page) hides, up to
+	 * its own cap. Only for a cell on screen: a folded one squeezes its crumb's padding.
+	 */
+	function wholeWidth(cell: HTMLElement) {
+		let width = 0;
+		for (const child of Array.from(cell.children))
+			width += child.getBoundingClientRect().width;
+		cell.querySelectorAll<HTMLElement>('[data-bc-label]').forEach((label) => {
+			const cap = parseFloat(getComputedStyle(label).maxWidth) || Infinity;
+			width += Math.max(0, Math.min(label.scrollWidth, cap) - label.clientWidth);
+		});
+		return width;
+	}
+
+	/** Measures the "…" and every crumb on screen, so the thresholds are exact */
+	function measure(nav: HTMLElement) {
+		const font_size = parseFloat(getComputedStyle(nav).fontSize);
+		// The "…" cell clips to nothing while the trail fits, but its separator and
+		// button keep their own widths, so it measures either way
+		const ellipsis = nav.querySelector<HTMLElement>('[data-bc-ellipsis]');
+		if (ellipsis) {
+			const em = wholeWidth(ellipsis) / font_size;
+			if (em > 0 && Math.abs(em - ellipsis_em) > 0.05) ellipsis_em = em;
+		}
+		const before = item_ems;
+		const widths = new Map<string, number>();
+		let moved = false;
+		nav.querySelectorAll<HTMLElement>('[data-bc-item]').forEach((cell) => {
+			const index = Number(cell.dataset.bcItem);
+			const item = allItems[index];
+			if (!item) return;
+			const key = itemKey(item, index);
+			const last = before.get(key);
+			if (cell.getBoundingClientRect().width < 1) {
+				if (last !== undefined) widths.set(key, last);
+				return;
+			}
+			const em = wholeWidth(cell) / font_size;
+			widths.set(key, em);
+			if (last === undefined || Math.abs(em - last) > 0.05) moved = true;
+		});
+		if (moved) item_ems = widths;
+	}
+
 	function syncLayout() {
 		if (!navEl) return;
+		untrack(() => measure(navEl!));
 		// CSS collapses items to zero size but leaves them in the DOM (and tab
 		// order). Mark the zero-size copies `inert` so only the visible copy is
 		// focusable / announced.
@@ -235,12 +294,20 @@
 		if (changed) collapsedSet = next;
 	}
 
+	// Runs again once measured widths have moved the thresholds, to mark what they hid
 	$effect(() => {
+		void [ellipsis_em, item_ems];
 		if (!navEl) return;
+		let live = true;
 		const ro = new ResizeObserver(() => syncLayout());
 		ro.observe(navEl);
 		syncLayout();
-		return () => ro.disconnect();
+		// A web font arriving changes every label's width, and not the trail's
+		document.fonts?.ready.then(() => live && syncLayout());
+		return () => {
+			live = false;
+			ro.disconnect();
+		};
 	});
 
 	const schemaJson = $derived(
@@ -294,7 +361,7 @@
 
 {#snippet itemButton(item: BreadcrumbItem, index: number, isLast: boolean)}
 	{#if isLast}
-		<span class="label current">
+		<span class="label current" data-bc-label>
 			{#if show_home && index === 0}
 				{@render homeIcon()}
 				<span class="sr-only">{item.label}</span>
@@ -312,7 +379,7 @@
 				{@render homeIcon()}
 				<span class="sr-only">{item.label}</span>
 			{:else}
-				<span class="label">{item.label}</span>
+				<span class="label" data-bc-label>{item.label}</span>
 			{/if}
 		</Button>
 	{/if}
@@ -364,14 +431,18 @@
 				{/each}
 			{:else}
 				<!-- Head: always visible -->
-				<li>
+				<li data-bc-item="0">
 					{@render itemButton(allItems[0], 0, n === 1)}
 				</li>
 
 				<!-- Ellipsis: a real Button + Popover menu listing the collapsed items.
 				     The separator + trigger collapse to zero (pure CSS) once every
 				     middle item fits inline; the portaled Popover is unaffected. -->
-				<li class="collapse-inv" style:--bc-reveal="{ellipsisReveal}em" data-bc-inert>
+				<li
+					class="collapse-inv"
+					style:--bc-reveal="{ellipsisReveal}em"
+					data-bc-inert
+					data-bc-ellipsis>
 					<span class="sep" aria-hidden="true">{@render sep()}</span>
 					<Button
 						transparent
@@ -403,7 +474,8 @@
 						class:previous={m.index === n - 2}
 						style:--bc-reveal="{m.reveal}em"
 						data-bc-inert
-						data-bc-mid={m.index}>
+						data-bc-mid={m.index}
+						data-bc-item={m.index}>
 						<span class="sep" aria-hidden="true">{@render sep()}</span>
 						{@render itemButton(m.item, m.index, false)}
 					</li>
@@ -414,7 +486,8 @@
 					<li
 						class:current={t.isLast}
 						class:previous={t.index === n - 2}
-						aria-current={t.isLast ? 'page' : undefined}>
+						aria-current={t.isLast ? 'page' : undefined}
+						data-bc-item={t.index}>
 						<span class="sep" aria-hidden="true">{@render sep()}</span>
 						{@render itemButton(t.item, t.index, t.isLast)}
 					</li>
@@ -612,8 +685,18 @@
 		min-height: calc(1em * var(--control-height-ratio-dense, 2.5));
 		line-height: 1em;
 	}
+	/* A narrow trail shrinks the bars rather than overflow, as the loaded trail
+	 * truncates; the home cell keeps its icon whole. */
+	li:has(.skeleton-bar) {
+		flex-shrink: 1;
+	}
+	.skeleton-cell:has(.skeleton-bar) {
+		min-width: 0;
+	}
 	.skeleton-bar {
 		display: block;
+		flex-shrink: 1;
+		min-width: 1.5em;
 		height: 0.7em;
 		border-radius: var(--radius-full, 1e5px);
 		position: relative;

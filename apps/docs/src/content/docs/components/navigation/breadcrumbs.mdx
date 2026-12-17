@@ -40,8 +40,8 @@ ${'  '}];
 
 With no `max_items` set, the trail auto-collapses to fit its container — the first
 item and the last two stay pinned while the middle items fold into the “…” menu,
-starting from the center. This is done in **pure CSS** with container queries, so
-it's already correct in server-rendered HTML (no layout flash, no JS measuring).
+starting from the center. This is done with CSS container queries, so the
+server-rendered HTML is already collapsed (no layout flash).
 
 <ComponentPreview code={`<!-- Just render the items — collapsing is automatic -->
 <Breadcrumbs {items} />`}>
@@ -166,7 +166,7 @@ moment real `items` are provided.
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
 | `items` | `BreadcrumbItem[]` | `[]` | The breadcrumb items to display |
-| `max_items` | `number` | `undefined` | Max visible items before collapsing the middle block into the ellipsis dropdown. When omitted, the trail auto-collapses to fit its container width (pure CSS, SSR-safe) |
+| `max_items` | `number` | `undefined` | Max visible items before collapsing the middle block into the ellipsis dropdown. When omitted, the trail auto-collapses to fit its container width (SSR-safe) |
 | `show_home` | `boolean` | `true` | Whether to show a home icon as the first breadcrumb |
 | `home_href` | `string` | `'/'` | The href for the home breadcrumb |
 | `size` | `'0' \| '1' \| '2' \| '3'` | `'1'` | Size of the breadcrumbs |
@@ -199,13 +199,11 @@ interface BreadcrumbItem {
 
 When `max_items` is omitted, the component estimates each item's width from its
 label length and uses CSS [container query units](https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_containment/Container_queries)
-to decide what fits. Because the decision is made entirely in CSS, the correct
-collapsed state is present in the first server-rendered paint — there's no
-measure-then-reflow flash. The first item and the last two are always kept; the
-middle items fold into the “…” menu from the center outward as space shrinks.
-
-Estimates are intentionally approximate (proportional fonts vary), so leave a
-little breathing room if precise control matters — or set `max_items` explicitly.
+to decide what fits, so the first server-rendered paint is already collapsed —
+there's no measure-then-reflow flash. Once the trail is on screen it measures each
+crumb and the “…”, and from then on folds exactly when it stops fitting. The first
+item and the current page are always kept; the middle items fold into the “…” menu
+from the center outward as space shrinks.
 
 ## Accessibility
 

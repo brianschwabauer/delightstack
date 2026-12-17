@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { flushSync } from 'svelte';
 	import { ripple } from '@delightstack/utilities';
 	import Button from '../actions/Button.svelte';
 	import List from '../display/List.svelte';
@@ -33,10 +34,10 @@
 		/** Show item range info ("Showing X-Y of Z") */
 		show_info = false,
 
-		/** Number of sibling pages to show around the current page */
+		/** Number of sibling pages to show around the current page, room allowing */
 		sibling_count = 1,
 
-		/** Number of pages to always show at the start and end */
+		/** Number of pages to show at the start and end, room allowing */
 		boundary_count = 1,
 
 		/** Size of the pagination buttons */
@@ -99,21 +100,71 @@
 	 * Ellipsis algorithm: compute the list of page numbers and ellipsis markers.
 	 * Returns an array of numbers (page numbers) and strings ('...') for gaps.
 	 */
+	/*
+	 * Fitting: a row too wide for its container drops page buttons, siblings first, then
+	 * the boundary pages, down to the current page alone. Each step is a (siblings,
+	 * boundaries) pair; `fit_level` is how many steps the container needs. Measured, so a
+	 * server render shows the full run until the client fits it.
+	 */
+	const fit_steps = $derived.by(() => {
+		const steps: [number, number][] = [];
+		for (let s = sibling_count; s >= 0; s--) steps.push([s, boundary_count]);
+		for (let b = boundary_count - 1; b >= 0; b--) steps.push([0, b]);
+		return steps;
+	});
+	let fit_level = $state(0);
+	/** While measuring, Prev and Next are down to their arrows: pages come before the
+	 * labels, which show again only in room the pages leave */
+	let fitting = $state(false);
+
+	let controls_el = $state<HTMLDivElement>();
+	let fit_queued = false;
+	/** Steps down from the full run until the controls fit, before the browser paints */
+	function fit() {
+		fit_queued = false;
+		const el = controls_el;
+		if (!el?.isConnected) return;
+		const last = fit_steps.length - 1;
+		let level = 0;
+		fitting = true;
+		fit_level = 0;
+		flushSync();
+		while (level < last && el.scrollWidth > el.clientWidth + 1) {
+			fit_level = ++level;
+			flushSync();
+		}
+		fitting = false;
+	}
+	function queueFit() {
+		if (fit_queued) return;
+		fit_queued = true;
+		queueMicrotask(fit);
+	}
+	// Again whenever the run or its buttons change, and whenever the container resizes
+	$effect(() => {
+		const numbered = !skeleton && !simple && !compact;
+		void [page, total_pages, fit_steps, size];
+		const el = controls_el;
+		if (!numbered || !el) return;
+		queueFit();
+		const ro = new ResizeObserver(queueFit);
+		ro.observe(el.parentElement ?? el);
+		return () => ro.disconnect();
+	});
+
 	const pageRange = $derived.by(() => {
 		if (total_pages <= 0) return [];
+		const [siblings, boundaries] = fit_steps[Math.min(fit_level, fit_steps.length - 1)];
 
 		const range: (number | '...')[] = [];
 
 		// Compute boundary sets
-		const startBoundary = Math.min(boundary_count, total_pages);
-		const endBoundaryStart = Math.max(
-			total_pages - boundary_count + 1,
-			startBoundary + 1,
-		);
+		const startBoundary = Math.min(boundaries, total_pages);
+		const endBoundaryStart = Math.max(total_pages - boundaries + 1, startBoundary + 1);
 
 		// Compute sibling range around current page
-		const siblingStart = Math.max(page - sibling_count, 1);
-		const siblingEnd = Math.min(page + sibling_count, total_pages);
+		const siblingStart = Math.max(page - siblings, 1);
+		const siblingEnd = Math.min(page + siblings, total_pages);
 
 		// Collect all page numbers that should appear
 		const pages = new Set<number>();
@@ -292,7 +343,7 @@
 			<span class="info">{infoText}</span>
 		{/if}
 
-		<div class="pagination-controls">
+		<div class="pagination-controls" class:fitting bind:this={controls_el}>
 			{#if compact}
 				<!-- Compact mode: < 6 / 11 > -->
 				<button
@@ -623,6 +674,11 @@
 				margin-inline: 0 0.25em;
 			}
 		}
+	}
+
+	/* While Pagination measures what fits (see `fit`) */
+	.pagination-controls.fitting button:has(> svg) > span {
+		display: none;
 	}
 
 	.ellipsis {

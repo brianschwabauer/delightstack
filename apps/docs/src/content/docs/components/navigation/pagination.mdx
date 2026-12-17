@@ -117,8 +117,8 @@ Control how many sibling and boundary pages are visible.
 | `compact` | `boolean` | `false` | Compact mode: minimal prev/next with "X / Y" |
 | `show_page_size` | `boolean` | `false` | Show a page size selector |
 | `show_info` | `boolean` | `false` | Show item range info ("Showing X-Y of Z") |
-| `sibling_count` | `number` | `1` | Number of sibling pages to show around the current page |
-| `boundary_count` | `number` | `1` | Number of pages to always show at the start and end |
+| `sibling_count` | `number` | `1` | Number of sibling pages to show around the current page. A row too wide for its container drops siblings first, then boundary pages |
+| `boundary_count` | `number` | `1` | Number of pages to show at the start and end, room allowing |
 | `size` | `'0' \| '1' \| '2' \| '3'` | `'1'` | Size of the pagination buttons |
 | `skeleton` | `boolean` | `false` | Show skeleton placeholder |
 | `id` | `string` | auto | Element ID |
