@@ -7,7 +7,8 @@ import type { WebsocketSessionMeta, AuthSessionMeta } from '../types/index.js';
 
 /** Subset of AuthLocals that the default authorize behavior needs */
 interface WebsocketAuthLocals {
-	session: unknown;
+	/** The decoded session JWT; `exp` is its expiry in epoch seconds */
+	session: { exp?: number } | null;
 	user: {
 		id: string;
 		name: string;
@@ -181,6 +182,9 @@ function defaultAuthorize(
 
 	return {
 		room: locals.org_id,
+		// The permissions below are only as current as this token: once it
+		// expires, the connection has to be authorized again.
+		...(typeof locals.session.exp === 'number' ? { expires_at: locals.session.exp * 1000 } : {}),
 		meta: {
 			user_id: locals.user.id,
 			user_name: locals.user.name,

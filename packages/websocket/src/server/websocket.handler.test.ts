@@ -28,7 +28,7 @@ function makeEvent(overrides: EventOverrides = {}): RequestEvent {
 }
 
 const auth_locals = {
-	session: { id: 's1' },
+	session: { id: 's1', exp: 1_900_000_000 },
 	user: {
 		id: 'u1',
 		name: 'Ada',
@@ -139,6 +139,8 @@ describe('createWebsocketHandle', () => {
 		expect(init.headers.get('Upgrade')).toBe('websocket');
 		expect(JSON.parse(init.headers.get('X-WS-Meta')!)).toEqual({
 			room: 'org1',
+			// The connection lasts as long as the session JWT it was authorized with.
+			expires_at: 1_900_000_000_000,
 			meta: {
 				user_id: 'u1',
 				user_name: 'Ada',

@@ -32,7 +32,12 @@ function controllableBody() {
 function setup() {
 	const provider = controllableBody();
 	const broadcasts: WebsocketMessage[] = [];
-	const ws = { broadcast: (message: WebsocketMessage) => void broadcasts.push(message) };
+	const direct: { user_id: string; message: WebsocketMessage }[] = [];
+	const ws = {
+		broadcast: (message: WebsocketMessage) => void broadcasts.push(message),
+		sendToUser: (user_id: string, message: WebsocketMessage) =>
+			void direct.push({ user_id, message }),
+	};
 	const binding = {
 		gateway: () => ({
 			run: async () => new Response(provider.body),
@@ -43,7 +48,7 @@ function setup() {
 		gateway: 'gw',
 		ws: () => ws,
 	});
-	return { ai, provider, broadcasts };
+	return { ai, provider, broadcasts, direct };
 }
 
 /** Let the background stream loop run */
@@ -118,6 +123,19 @@ describe('stream ownership', () => {
 		});
 		ai.cancelStream(stream_id);
 		await vi.waitFor(() => expect(provider.state.cancelled).toBe(true));
+	});
+});
+
+describe('who receives a stream', () => {
+	it("sends a user's stream to that user's connections only", async () => {
+		const { ai, provider, broadcasts, direct } = setup();
+		await ai.streamToClient({ messages: MESSAGES, model: 'openai/gpt-4o', user_id: 'owner' });
+		provider.send('secret');
+		provider.finish();
+		await vi.waitFor(() => expect(direct.at(-1)?.message).toMatchObject({ done: true }));
+		expect(broadcasts).toEqual([]);
+		expect(direct.every((entry) => entry.user_id === 'owner')).toBe(true);
+		expect(direct.at(-1)?.message).toMatchObject({ accumulated: 'secret' });
 	});
 });
 

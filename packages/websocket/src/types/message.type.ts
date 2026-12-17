@@ -133,6 +133,13 @@ export interface WebsocketSessionMeta<
 	ws_session_id: string;
 	/** The room/org ID this connection belongs to */
 	room?: string;
+	/**
+	 * When the authorization behind this connection runs out (epoch ms). Past
+	 * it, the server closes the connection (code 4001) before delivering
+	 * anything else, so the client reconnects and is authorized again. The
+	 * default `authorize` sets it to the session JWT's expiry.
+	 */
+	expires_at?: number;
 	/** Session metadata — shape depends on the `Meta` type parameter */
 	meta?: Meta;
 }

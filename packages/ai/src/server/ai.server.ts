@@ -30,6 +30,8 @@ import { createAiError } from './ai.errors.js';
  */
 export interface AiBroadcastChannel {
 	broadcast(message: WebsocketMessage): void | Promise<void>;
+	/** Send to every connection of one user. */
+	sendToUser(user_id: string, message: WebsocketMessage): unknown;
 }
 
 export interface AiServerOptions extends AiProcessingOptions {
@@ -68,9 +70,10 @@ export interface AiServer {
 	gateway: AiGatewayClient;
 
 	/**
-	 * Stream a completion over WebSocket to all clients in the room.
-	 * Buffers chunks in memory for resumability. `options.user_id` is recorded
-	 * as the stream's owner.
+	 * Stream a completion over WebSocket. With `options.user_id` (the stream's
+	 * owner) the chunks go to that user's connections only; without one
+	 * (server code streaming to everyone) they go to the whole room.
+	 * Buffers chunks in memory for resumability.
 	 * Returns the stream_id for client-side tracking.
 	 */
 	streamToClient(options: CompletionOptions): Promise<{ stream_id: string }>;
@@ -270,9 +273,13 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 			streamBuffers.set(stream_id, buffer);
 			ensureCleanupInterval();
 
+			// The prompt and the reply are the owner's: nobody else in the room
+			// sees them. A stream with no owner was started for everyone.
+			const owner = buffer.user_id;
+			const emit = (message: WebsocketMessage) =>
+				owner ? ws.sendToUser(owner, message) : ws.broadcast(message);
+
 			// Process stream in the background (non-blocking).
-			// Chunks go to the whole room: the WebSocket server has no way to
-			// address one user's connections.
 			(async () => {
 				try {
 					for await (const chunk of streamGen) {
@@ -283,7 +290,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 
 						// Only send delta per chunk; send accumulated + metadata on final chunk
 						if (chunk.done) {
-							ws.broadcast({
+							emit({
 								event: 'ai:stream:chunk',
 								stream_id,
 								delta: chunk.delta,
@@ -294,7 +301,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 								tool_calls: chunk.tool_calls,
 							} satisfies AiStreamChunkMessage);
 						} else if (chunk.tool_calls?.length) {
-							ws.broadcast({
+							emit({
 								event: 'ai:stream:chunk',
 								stream_id,
 								delta: chunk.delta,
@@ -302,7 +309,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 								tool_calls: chunk.tool_calls,
 							} satisfies AiStreamChunkMessage);
 						} else {
-							ws.broadcast({
+							emit({
 								event: 'ai:stream:chunk',
 								stream_id,
 								delta: chunk.delta,
@@ -321,7 +328,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 							(error as { code?: AiErrorCode })?.code ?? 'STREAM_INTERRUPTED';
 						const message = error instanceof Error ? error.message : 'Stream interrupted';
 
-						ws.broadcast({
+						emit({
 							event: 'ai:stream:error',
 							stream_id,
 							message,
@@ -335,7 +342,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 
 				if (buffer.cancelled) {
 					// Cancelled streams complete cleanly — no error broadcast
-					ws.broadcast({
+					emit({
 						event: 'ai:stream:chunk',
 						stream_id,
 						delta: '',

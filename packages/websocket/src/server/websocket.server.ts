@@ -57,7 +57,9 @@ export interface WebsocketServerConfig<
 	 *
 	 * Staleness caveat: session metadata (including any `permission` bits) is
 	 * captured at connect time and restored from the hibernation attachment, so
-	 * a role change only takes effect when that client reconnects.
+	 * a role change only takes effect when that client reconnects: when its
+	 * session expires (`expires_at`), or right away if the app calls
+	 * {@link WebsocketServer.closeUser} when it changes the role.
 	 *
 	 * A filter that throws withholds the event from that one session and is
 	 * logged once per broadcast; the remaining sessions are unaffected.
@@ -221,6 +223,10 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 
 		const session = this.sessions.get(ws);
 		if (!session) return;
+		if (isExpired(session, Date.now())) {
+			this.endSessions([[ws, session]], 4001, 'Session expired');
+			return;
+		}
 
 		let parsed: Record<string, unknown>;
 		try {
@@ -295,6 +301,9 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 				return DelightError.badRequest('Invalid session metadata').toResponse();
 			}
 		}
+
+		// Expired connections leave before the newcomer is told who is here.
+		this.sweepExpired();
 
 		const ws_session_id = generateID();
 		const webSocketPair = new WebSocketPair();
@@ -372,9 +381,6 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 			return;
 		}
 
-		// Serialize ONCE and reuse: a per-session JSON.stringify would scale the
-		// cost of every write with the size of the room.
-		const serialized = JSON.stringify(message);
 		const change = {
 			action,
 			entity_type,
@@ -382,15 +388,10 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 			data: data as Record<string, unknown> | undefined,
 			sparse: sparse as Record<string, unknown> | undefined,
 		};
-		const disconnected: WebsocketSessionMeta<Meta>[] = [];
 		let logged_filter_error = false;
-
-		for (const ws of this.ctx.getWebSockets()) {
-			const session = this.sessions.get(ws);
-			if (!session) continue;
-			let allowed = false;
+		this.deliver(message, (_ws, session) => {
 			try {
-				allowed = filter(change, session) !== false;
+				return filter(change, session) !== false;
 			} catch (error) {
 				// Withhold from this session only — one bad filter call must not
 				// cost the rest of the room their event.
@@ -398,25 +399,9 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 					logged_filter_error = true;
 					console.error('filterEntityChange threw; withholding event', error);
 				}
-				continue;
+				return false;
 			}
-			if (!allowed) continue;
-			try {
-				ws.send(serialized);
-			} catch {
-				// Dead connection — collect for cleanup after the loop
-				this.sessions.delete(ws);
-				disconnected.push(session);
-			}
-		}
-
-		for (const session of disconnected) {
-			this.broadcast({
-				event: 'session:disconnected',
-				...sessionFields(session),
-				num_connections: this.getActiveSessions().length,
-			} as WebsocketMessage);
-		}
+		});
 	}
 
 	/**
@@ -438,45 +423,57 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 
 	/** Broadcast a message to all connected clients. Optionally exclude one connection. */
 	broadcast(message: WebsocketMessage, exclude?: WebSocket): void {
-		const serialized = JSON.stringify(message);
-		const disconnected: WebsocketSessionMeta<Meta>[] = [];
+		this.deliver(message, (ws) => ws !== exclude);
+	}
 
-		for (const ws of this.ctx.getWebSockets()) {
-			if (ws === exclude) continue;
-			const session = this.sessions.get(ws);
-			if (!session) continue;
-			try {
-				ws.send(serialized);
-			} catch {
-				// Dead connection — collect for cleanup after the loop
-				this.sessions.delete(ws);
-				disconnected.push(session);
-			}
-		}
+	/**
+	 * Send a message to every connection of one user (`meta.user_id`): all of
+	 * their tabs and devices in this room. Returns how many received it.
+	 */
+	sendToUser(user_id: string, message: WebsocketMessage): number {
+		return this.deliver(message, (_ws, session) => metaField(session, 'user_id') === user_id);
+	}
 
-		// Notify remaining connections about each disconnected session (non-recursive)
-		if (disconnected.length > 0) {
-			const active_count = this.getActiveSessions().length;
-			for (const session of disconnected) {
-				const disconnect_msg = JSON.stringify({
-					event: 'session:disconnected',
-					...sessionFields(session),
-					num_connections: active_count,
-				});
-				for (const ws of this.ctx.getWebSockets()) {
-					if (!this.sessions.has(ws)) continue;
-					try {
-						ws.send(disconnect_msg);
-					} catch {
-						// Already dead — will be cleaned up on next broadcast
-					}
-				}
-			}
-		}
+	/** Send a message to one connection, by its `ws_session_id`. Returns whether it was sent. */
+	sendToSession(ws_session_id: string, message: WebsocketMessage): boolean {
+		return this.deliver(message, (_ws, session) => session.ws_session_id === ws_session_id) > 0;
+	}
+
+	/**
+	 * Close every connection of one user (`meta.user_id`), for when they lose
+	 * access to this room: removed from the org, say. Their clients reconnect
+	 * and are authorized again, which a removed user fails. Returns how many
+	 * connections were closed.
+	 */
+	closeUser(user_id: string): number {
+		return this.endSessions(
+			this.liveSessions().filter(([, session]) => metaField(session, 'user_id') === user_id),
+			4003,
+			'Access revoked',
+		);
+	}
+
+	/**
+	 * Close the connections opened under one sign-in (`meta.user_session_id`),
+	 * for when that session is revoked or signs out. Returns how many were closed.
+	 */
+	closeUserSession(user_session_id: string): number {
+		return this.endSessions(
+			this.liveSessions().filter(
+				([, session]) => metaField(session, 'user_session_id') === user_session_id,
+			),
+			4003,
+			'Access revoked',
+		);
 	}
 
 	/** Send a message to a specific connection. */
 	send(ws: WebSocket, message: WebsocketMessage): void {
+		const session = this.sessions.get(ws);
+		if (session && isExpired(session, Date.now())) {
+			this.endSessions([[ws, session]], 4001, 'Session expired');
+			return;
+		}
 		try {
 			ws.send(JSON.stringify(message));
 		} catch {
@@ -500,6 +497,112 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 	// -----------------------------------------------------------------------
 	// Private
 	// -----------------------------------------------------------------------
+
+	/**
+	 * Send `message` to every live connection `admit` accepts, serialized once.
+	 * Expired connections are closed first; connections that turn out to be
+	 * dead are dropped. The rest of the room hears about both.
+	 * Returns how many connections received the message.
+	 */
+	private deliver(
+		message: WebsocketMessage,
+		admit: (ws: WebSocket, session: WebsocketSessionMeta<Meta>) => boolean,
+	): number {
+		this.sweepExpired();
+		// Serialize ONCE and reuse: a per-session JSON.stringify would scale the
+		// cost of every write with the size of the room.
+		const serialized = JSON.stringify(message);
+		const dead: WebsocketSessionMeta<Meta>[] = [];
+		let delivered = 0;
+		for (const [ws, session] of this.liveSessions()) {
+			if (!admit(ws, session)) continue;
+			try {
+				ws.send(serialized);
+				delivered++;
+			} catch {
+				this.forget(ws, session);
+				dead.push(session);
+			}
+		}
+		this.announceDisconnected(dead);
+		return delivered;
+	}
+
+	/** Every connection with session metadata, in socket order. */
+	private liveSessions(): Array<[WebSocket, WebsocketSessionMeta<Meta>]> {
+		const live: Array<[WebSocket, WebsocketSessionMeta<Meta>]> = [];
+		for (const ws of this.ctx.getWebSockets()) {
+			const session = this.sessions.get(ws);
+			if (session) live.push([ws, session]);
+		}
+		return live;
+	}
+
+	/**
+	 * Close every connection whose session has expired. The session metadata
+	 * (permissions included) was captured at connect time; past `expires_at`
+	 * it is no longer vouched for, so the client has to reconnect and be
+	 * authorized again before it receives anything else.
+	 */
+	private sweepExpired(): void {
+		const now = Date.now();
+		const expired = this.liveSessions().filter(([, session]) => isExpired(session, now));
+		if (expired.length > 0) this.endSessions(expired, 4001, 'Session expired');
+	}
+
+	/** Close these connections, drop them from the room and tell everyone else. */
+	private endSessions(
+		targets: Array<[WebSocket, WebsocketSessionMeta<Meta>]>,
+		code: number,
+		reason: string,
+	): number {
+		for (const [ws, session] of targets) {
+			this.forget(ws, session);
+			try {
+				ws.close(code, reason);
+			} catch {
+				// Already closed — nothing to do
+			}
+		}
+		this.announceDisconnected(targets.map(([, session]) => session));
+		return targets.length;
+	}
+
+	/** Remove a connection from the room's bookkeeping. */
+	private forget(ws: WebSocket, session: WebsocketSessionMeta<Meta>): void {
+		this.sessions.delete(ws);
+		this.rate_limit_buckets.delete(session.ws_session_id);
+		this.ephemeral_buckets.delete(session.ws_session_id);
+	}
+
+	/**
+	 * Tell the remaining connections about sessions that left without a close
+	 * frame reaching {@link handleDisconnect} first (non-recursive: a send that
+	 * fails here is cleaned up on the next delivery), and run `onDisconnect`.
+	 */
+	private announceDisconnected(sessions: WebsocketSessionMeta<Meta>[]): void {
+		if (sessions.length === 0) return;
+		const remaining = this.liveSessions();
+		for (const session of sessions) {
+			const notice = JSON.stringify({
+				event: 'session:disconnected',
+				...sessionFields(session),
+				num_connections: remaining.length,
+			});
+			for (const [ws] of remaining) {
+				try {
+					ws.send(notice);
+				} catch {
+					// Already dead — cleaned up on the next delivery
+				}
+			}
+			if (this.config.onDisconnect) {
+				Promise.resolve(this.config.onDisconnect(session, this)).catch((error) =>
+					console.error('onDisconnect threw', error),
+				);
+			}
+		}
+	}
 
 	private async handleDisconnect(ws: WebSocket): Promise<void> {
 		const session = this.sessions.get(ws);
@@ -603,6 +706,19 @@ export class WebsocketServer<Meta extends Record<string, unknown> = AuthSessionM
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** Whether a session's authorization has run out. */
+function isExpired(session: WebsocketSessionMeta<Record<string, unknown>>, now: number): boolean {
+	return typeof session.expires_at === 'number' && now >= session.expires_at;
+}
+
+/** A field of a session's `meta`, whatever the app's meta shape is. */
+function metaField(
+	session: WebsocketSessionMeta<Record<string, unknown>>,
+	field: string,
+): unknown {
+	return (session.meta as Record<string, unknown> | undefined)?.[field];
+}
 
 /** Extract session fields for broadcast messages (omits internal-only fields like `room`) */
 function sessionFields(s: WebsocketSessionMeta<Record<string, unknown>>) {

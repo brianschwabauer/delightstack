@@ -327,7 +327,7 @@ export class WebsocketDO extends WebsocketServer {
 
 Returns `{ handled: true, reply? }` for `ai:stream:resume` and `ai:stream:cancel` events, or `null` for unrecognized events.
 
-A stream started through the handle belongs to the user who started it. Resume and cancel are only allowed for that user (`session.meta.user_id`); anyone else gets an `error` reply with status 403, as does a call without the session. Chunks are still broadcast to the whole room, since the WebSocket server has no way to address one user's connections.
+A stream started through the handle belongs to the user who started it. Resume and cancel are only allowed for that user (`session.meta.user_id`); anyone else gets an `error` reply with status 403, as does a call without the session. Its chunks go to that user's connections only (`sendToUser`); a stream started by server code without a `user_id` goes to the whole room.
 
 ## Embeddings
 

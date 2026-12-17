@@ -804,3 +804,102 @@ describe('WebsocketServer', () => {
 		});
 	});
 });
+
+// ---------------------------------------------------------------------------
+// Targeted sends, revocation and expiry
+// ---------------------------------------------------------------------------
+
+describe('targeted sends and closing connections', () => {
+	const tab_1: WebsocketSessionMeta = {
+		ws_session_id: 't1',
+		meta: { user_id: 'u1', user_session_id: 's1' },
+	};
+	const tab_2: WebsocketSessionMeta = {
+		ws_session_id: 't2',
+		meta: { user_id: 'u1', user_session_id: 's2' },
+	};
+	const other: WebsocketSessionMeta = {
+		ws_session_id: 'o',
+		meta: { user_id: 'u2', user_session_id: 's3' },
+	};
+
+	function room() {
+		const sockets = [makeSocket(tab_1), makeSocket(tab_2), makeSocket(other)];
+		const { server } = createServer({}, sockets);
+		return { server, sockets };
+	}
+
+	it('sendToUser reaches every connection of that user and nobody else', () => {
+		const { server, sockets } = room();
+		expect(server.sendToUser('u1', { event: 'note', text: 'hi' })).toBe(2);
+		expect(sentMessages(sockets[0])).toEqual([{ event: 'note', text: 'hi' }]);
+		expect(sentMessages(sockets[1])).toEqual([{ event: 'note', text: 'hi' }]);
+		expect(sockets[2].send).not.toHaveBeenCalled();
+	});
+
+	it('sendToSession reaches exactly one connection', () => {
+		const { server, sockets } = room();
+		expect(server.sendToSession('t2', { event: 'note' })).toBe(true);
+		expect(server.sendToSession('missing', { event: 'note' })).toBe(false);
+		expect(sockets[0].send).not.toHaveBeenCalled();
+		expect(sentMessages(sockets[1])).toEqual([{ event: 'note' }]);
+	});
+
+	it('closeUser closes every connection of that user and tells the rest of the room', () => {
+		const { server, sockets } = room();
+		expect(server.closeUser('u1')).toBe(2);
+		expect(sockets[0].close).toHaveBeenCalledWith(4003, 'Access revoked');
+		expect(sockets[1].close).toHaveBeenCalledWith(4003, 'Access revoked');
+		expect(sockets[2].close).not.toHaveBeenCalled();
+		const notices = sentMessages(sockets[2]).filter((m) => m.event === 'session:disconnected');
+		expect(notices.map((m) => m.ws_session_id).sort()).toEqual(['t1', 't2']);
+		// Gone from the room: nothing more reaches them.
+		server.broadcast({ event: 'later' });
+		expect(sockets[0].send).not.toHaveBeenCalled();
+	});
+
+	it('closeUserSession closes only the connections of that sign-in', () => {
+		const { server, sockets } = room();
+		expect(server.closeUserSession('s2')).toBe(1);
+		expect(sockets[0].close).not.toHaveBeenCalled();
+		expect(sockets[1].close).toHaveBeenCalledWith(4003, 'Access revoked');
+	});
+
+	it('closes an expired connection instead of delivering to it', () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(1_000_000);
+		const expiring = makeSocket({ ...tab_1, expires_at: 1_000_500 });
+		const fresh = makeSocket({ ...other, expires_at: 9_000_000 });
+		const { server } = createServer({}, [expiring, fresh]);
+
+		server.broadcast({ event: 'before' });
+		expect(sentMessages(expiring)).toEqual([{ event: 'before' }]);
+
+		vi.setSystemTime(1_000_500);
+		server.broadcast({ event: 'after' });
+		server.entityChanged('updated', 'note', 'n1', { id: 'n1' });
+		server.sendToUser('u1', { event: 'direct' });
+		expect(sentMessages(expiring)).toEqual([{ event: 'before' }]);
+		expect(expiring.close).toHaveBeenCalledWith(4001, 'Session expired');
+		expect(sentMessages(fresh).map((m) => m.event)).toEqual([
+			'before',
+			'session:disconnected',
+			'after',
+			'entity:updated',
+		]);
+	});
+
+	it('ignores messages from an expired connection and closes it', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(2_000_000);
+		const onMessage = vi.fn();
+		const expired = makeSocket({ ...tab_1, expires_at: 1_999_999 });
+		const { server } = createServer({ onMessage }, [expired]);
+		await server.webSocketMessage(
+			expired as unknown as WebSocket,
+			JSON.stringify({ event: 'hello' }),
+		);
+		expect(onMessage).not.toHaveBeenCalled();
+		expect(expired.close).toHaveBeenCalledWith(4001, 'Session expired');
+	});
+});
