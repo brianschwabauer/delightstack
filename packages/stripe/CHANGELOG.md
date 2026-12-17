@@ -1,5 +1,15 @@
 # @delightstack/stripe
 
+## 1.4.1
+
+### Patch Changes
+
+- 2d3fc7d: Depend on other delightstack packages by caret range instead of an exact version, so an app gets one copy of each (one `DelightError` class, so `instanceof` checks work across packages).
+- 0a740bd: - `onOneTimePurchase` runs only once a purchase is paid. A delayed method such as a bank debit completes checkout before the money arrives; that purchase is now granted from `checkout.session.async_payment_succeeded` instead of at checkout, and a debit that fails is never granted. Register that event on any production webhook endpoint you created yourself (dev mode registers it for you).
+- Updated dependencies [a3b6364]
+- Updated dependencies [22e5232]
+  - @delightstack/utilities@1.5.0
+
 ## 1.4.0
 
 ### Minor Changes

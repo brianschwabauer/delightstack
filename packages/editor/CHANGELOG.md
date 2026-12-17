@@ -1,5 +1,22 @@
 # @delightstack/editor
 
+## 2.3.1
+
+### Patch Changes
+
+- 2d3fc7d: Depend on other delightstack packages by caret range instead of an exact version, so an app gets one copy of each (one `DelightError` class, so `instanceof` checks work across packages).
+- 5129aa8: - Requires `prosemirror-view` 1.44.4 or later (with `prosemirror-transform` 1.13 and `prosemirror-model` 1.25.13, which it needs). Versions before 1.42.3 let pasted HTML run script (GHSA-c8x8-7fp4-3x9w).
+  - Code highlighting updates only the code block an edit changed, instead of rebuilding every block's decorations on each keystroke.
+- Updated dependencies [2d3fc7d]
+- Updated dependencies [a3b6364]
+- Updated dependencies [904cde4]
+- Updated dependencies [2534315]
+- Updated dependencies [ac2d9b8]
+- Updated dependencies [22e5232]
+- Updated dependencies [22e5232]
+  - @delightstack/components@2.7.0
+  - @delightstack/utilities@1.5.0
+
 ## 2.3.0
 
 ### Minor Changes

@@ -1,5 +1,18 @@
 # @delightstack/crdt
 
+## 0.7.0
+
+### Minor Changes
+
+- 0f2e40a: - A refused update puts the document into the reset state instead of being dropped. Before, the client kept the refused operations in its document and went on sending later edits, which all depend on them in Loro, so the server could only park those edits while the device showed "synced". Now `on_reset` fires with `reason: 'refused'`, the refused commit and everything after it count as `unacked_ops` and stay readable in the handle, `transact()` throws `reset_required`, and nothing more is sent until the document is purged. `CrdtResetInfo` gains `reason: 'behind' | 'refused'`.
+
+### Patch Changes
+
+- 2d3fc7d: Depend on other delightstack packages by caret range instead of an exact version, so an app gets one copy of each (one `DelightError` class, so `instanceof` checks work across packages).
+- Updated dependencies [a3b6364]
+- Updated dependencies [22e5232]
+  - @delightstack/utilities@1.5.0
+
 ## 0.6.1
 
 ### Patch Changes

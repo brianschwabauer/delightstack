@@ -1,5 +1,23 @@
 # @delightstack/ai
 
+## 1.3.0
+
+### Minor Changes
+
+- 7e7aebf: - A stream started for a user (`user_id`, which the handle always sets) goes to that user's websocket connections only. Before, every chunk went to the whole room, so anyone else in the org could read the reply. The `ws` channel now needs `sendToUser` as well as `broadcast`; `WebsocketServer` from `@delightstack/websocket` has both. A stream with no `user_id` still goes to the whole room.
+
+### Patch Changes
+
+- 2d3fc7d: Depend on other delightstack packages by caret range instead of an exact version, so an app gets one copy of each (one `DelightError` class, so `instanceof` checks work across packages).
+- Updated dependencies [2d3fc7d]
+- Updated dependencies [a3b6364]
+- Updated dependencies [282b3ef]
+- Updated dependencies [22e5232]
+- Updated dependencies [7e7aebf]
+  - @delightstack/database@3.2.4
+  - @delightstack/websocket@2.5.0
+  - @delightstack/utilities@1.5.0
+
 ## 1.2.4
 
 ### Patch Changes
