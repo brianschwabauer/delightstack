@@ -164,7 +164,30 @@
 
 		/** Called when the form is reset */
 		onreset = undefined as (() => void) | undefined,
+
+		/**
+		 * Where a valid submit goes: a SvelteKit form action (`'?/save'`) or any URL.
+		 * The form validates first, then submits natively, or through `use:enhance`
+		 * when it's attached (`{@attach fromAction(enhance)}`); `onsubmit` isn't
+		 * called. For a page's default action, set only `method="post"`.
+		 */
+		action = undefined as string | undefined,
+
+		/** The submit method; `'post'` when `action` is set */
+		method = undefined as 'get' | 'post' | undefined,
+
+		/**
+		 * Field errors to show, keyed by field name: those a form action returns
+		 * with `fail()`. Each new object replaces the shown errors.
+		 */
+		errors: errors_prop = undefined as Record<string, string> | undefined,
+
+		/** Other attributes and attachments for the `<form>` element */
+		...rest
 	} = $props();
+
+	/** The form submits to a URL (an action) instead of calling `onsubmit` */
+	const submits_natively = $derived(action !== undefined || method !== undefined);
 
 	/* ------------------------------------------------------------------ */
 	/*  Data access                                                        */
@@ -238,7 +261,17 @@
 	let field_validators = new Map<string, (value: unknown) => unknown>();
 
 	/** Validation errors keyed by field name */
-	let errors = $state<Record<string, string>>({});
+	// svelte-ignore state_referenced_locally
+	let errors = $state<Record<string, string>>({ ...errors_prop });
+	// A form action's errors arrive as a new object after each submit
+	// svelte-ignore state_referenced_locally
+	let last_errors_prop = errors_prop;
+	$effect.pre(() => {
+		if (errors_prop === last_errors_prop) return;
+		last_errors_prop = errors_prop;
+		errors = { ...errors_prop };
+		if (errors_prop) focusFirstError(errors_prop);
+	});
 
 	/** Touched state keyed by field name */
 	let touched = $state<Record<string, boolean>>({});
@@ -452,19 +485,47 @@
 	 */
 	let submit_in_flight = false;
 
+	/** Set while a validated submit is dispatched again for the action to take */
+	let passing_to_action = false;
+
+	/**
+	 * Listens in the capture phase so it runs before `use:enhance` (a bubble
+	 * listener on the same form): a submit is held back for validation, and only
+	 * the validated one, dispatched again, reaches the browser or `enhance`.
+	 */
 	async function handleSubmit(event: SubmitEvent) {
+		if (passing_to_action) return;
 		event.preventDefault();
+		if (submits_natively) event.stopImmediatePropagation();
 
 		if (submit_in_flight || effectively_submitting) return;
 		submit_in_flight = true;
 		try {
-			await submit();
+			await submit(event.submitter);
 		} finally {
 			submit_in_flight = false;
 		}
 	}
 
-	async function submit() {
+	/** Submits the validated form to its action, keeping the button that was pressed */
+	function submitToAction(submitter: HTMLElement | null) {
+		if (!form_element) return;
+		passing_to_action = true;
+		try {
+			// A submitter removed, or no longer this form's, can't be passed on;
+			// the form still submits, without its name/value.
+			const owner = (submitter as HTMLButtonElement | HTMLInputElement | null)?.form;
+			if (submitter?.isConnected && owner === form_element) {
+				form_element.requestSubmit(submitter);
+			} else {
+				form_element.requestSubmit();
+			}
+		} finally {
+			passing_to_action = false;
+		}
+	}
+
+	async function submit(submitter: HTMLElement | null = null) {
 		// Validate all fields
 		const field_errors = await validate(form_data);
 		errors = field_errors;
@@ -479,6 +540,15 @@
 		if (!valid) {
 			onerror?.({ errors: field_errors });
 			focusFirstError(field_errors);
+			return;
+		}
+
+		if (submits_natively) {
+			// Validation can settle while the first submit event is still being
+			// dispatched (its listeners run between microtasks), and the browser
+			// ignores a submit requested during that: wait for the next task.
+			await new Promise((resolve) => setTimeout(resolve));
+			submitToAction(submitter);
 			return;
 		}
 
@@ -563,7 +633,10 @@
 	class:comfortable
 	class:disabled={effectively_disabled}
 	data-disabled={effectively_disabled || undefined}
-	onsubmit={handleSubmit}
+	{action}
+	method={method ?? (action !== undefined ? 'post' : undefined)}
+	{...rest}
+	onsubmitcapture={handleSubmit}
 	onreset={handleReset}>
 	{#if children}
 		{@render children()}

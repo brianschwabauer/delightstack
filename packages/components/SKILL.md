@@ -121,7 +121,7 @@ have the exact types. Do not guess prop names.
 - `Checkbox` — Styled checkbox with animated checkmark and indeterminate state (docs: /components/form/checkbox.md)
 - `Fieldset` — Semantic form-field grouping with optional border, grid layout, collapsible sections; `disabled` disables every control inside it (docs: /components/form/fieldset.md)
 - `FileUpload` — Drag-and-drop file upload with previews; dropzone, compact, avatar variants; shows why a file was turned away unless an `onerror` handler takes it (docs: /components/form/file-upload.md)
-- `Form` — Form container with Standard Schema validation, field-level validators, promise-aware submit, error auto-focus (docs: /components/form/form.md)
+- `Form` — Form container with Standard Schema validation, field-level validators, promise-aware submit, error auto-focus, SvelteKit form actions (`action`, `errors`, `{@attach fromAction(enhance)}`) (docs: /components/form/form.md)
 - `Input` — 13 input types with floating labels, autocomplete, chips, masking, password strength, `parse` validation (docs: /components/form/input.md)
 - `Radio` / `RadioGroup` — Styled radio buttons, standalone or grouped. Like Range and Rating, a given `value`/`bind:value` wins over Form data (docs: /components/form/radio.md)
 - `Range` — Slider with two-thumb range mode, tick marks, value tooltips (docs: /components/form/range.md)

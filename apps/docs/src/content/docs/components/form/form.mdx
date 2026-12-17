@@ -177,6 +177,40 @@ ${'  '}<Button type="submit">Submit</Button>
   <FormResetDemo client:load />
 </ComponentPreview>
 
+### SvelteKit Form Actions
+
+With `action`, a submit that passes validation goes to the form action instead of `onsubmit`: as a normal form post, or through `use:enhance` when you attach it. Errors the action returns with `fail()` go in `errors`. For a page's default action, set `method="post"` instead of `action`.
+
+```svelte
+<script lang="ts">
+  import { enhance } from '$app/forms';
+  import { fromAction } from 'svelte/attachments';
+  import { Form, Input } from '@delightstack/components/form';
+  import { Button } from '@delightstack/components/actions';
+
+  let { form } = $props();
+</script>
+
+<Form action="?/save" {schema} errors={form?.errors} {@attach fromAction(enhance)}>
+  <Input name="title" label="Title" required />
+  <Button type="submit" name="intent" value="publish">Publish</Button>
+</Form>
+```
+
+```ts
+// +page.server.ts
+import { fail } from '@sveltejs/kit';
+
+export const actions = {
+  save: async ({ request }) => {
+    const data = await request.formData();
+    if (await titleTaken(data.get('title'))) {
+      return fail(400, { errors: { title: 'That title is taken' } });
+    }
+  },
+};
+```
+
 ## Props
 
 | Prop | Type | Default | Description |
@@ -192,6 +226,9 @@ ${'  '}<Button type="submit">Submit</Button>
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
 | `children` | `Snippet` | - | Form content |
+| `action` | `string` | - | Where a valid submit goes, e.g. a SvelteKit form action (`'?/save'`). The form submits natively or through `use:enhance`, not `onsubmit` |
+| `method` | `'get' \| 'post'` | `'post'` with `action` | The submit method. `method="post"` alone targets a page's default action |
+| `errors` | `Record<string, string>` | - | Field errors to show, such as those a form action returns with `fail()` |
 
 ## Events
 
