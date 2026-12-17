@@ -9,6 +9,7 @@
 <script lang="ts" generics="T extends CorkboardCardLike">
 	import { type Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
+	import { ripple } from '@delightstack/utilities';
 	import {
 		arrowTarget,
 		columnCount,
@@ -424,6 +425,7 @@
 					animate:flip={FLIP}
 					class:cursor={cursor === item.id}
 					class:selected={selected.includes(item.id)}
+					class:disabled={item.disabled}
 					class:dragged={drag_ids.includes(item.id)}
 					class:drop-before={drop?.index === index && drop.edge === 'before'}
 					class:drop-after={drop?.index === index && drop.edge === 'after'}
@@ -436,7 +438,8 @@
 					ondrop={onDrop}
 					ondragend={clearDrag}
 					onclick={(e) => onCardClick(item, e)}
-					ondblclick={() => !item.disabled && onopen?.(item)}>
+					ondblclick={() => !item.disabled && onopen?.(item)}
+					{@attach ripple({ zIndex: 1, enabled: !item.disabled })}>
 					{@render card(item, {
 						selected: selected.includes(item.id),
 						cursor: cursor === item.id,
@@ -473,11 +476,42 @@
 		--_radius: var(--corkboard-radius, 8px);
 		position: relative;
 		border-radius: var(--_radius);
-		transition: background-color 250ms;
+		-webkit-tap-highlight-color: transparent;
+		transition:
+			background-color 250ms,
+			scale 180ms ease;
 
 		@supports (corner-shape: squircle) {
 			corner-shape: squircle;
 			border-radius: calc(var(--_radius) * var(--squircle-ratio, 2));
+		}
+
+		/* The hover tint, laid over the app's card so a card that paints its own
+		   background still shows it. Snaps in, eases out. */
+		&::before {
+			content: '';
+			position: absolute;
+			inset: 0;
+			z-index: 1;
+			border-radius: inherit;
+			@supports (corner-shape: squircle) {
+				corner-shape: inherit;
+			}
+			background: var(--color-text, currentColor);
+			opacity: 0;
+			pointer-events: none;
+			transition: opacity 250ms;
+		}
+
+		@media (hover: hover) {
+			&:not(.disabled):hover::before {
+				opacity: 0.05;
+				transition: none;
+			}
+		}
+
+		&:not(.disabled):active {
+			scale: 0.985;
 		}
 
 		&.cursor {

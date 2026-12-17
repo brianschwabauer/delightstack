@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { Attachment } from 'svelte/attachments';
+	import { ripple } from '@delightstack/utilities';
 	import { scrollbar } from '../actions/scrollbar.js';
 	import { tokenizeLine } from './code-tokens.js';
 
@@ -67,13 +68,21 @@
 	let copy_timeout = 0;
 
 	function handleCopy() {
-		navigator.clipboard.writeText(code).then(() => {
-			copy_state = 'copied';
-			if (copy_timeout) clearTimeout(copy_timeout);
-			copy_timeout = setTimeout(() => {
-				copy_state = 'idle';
-			}, 2000) as unknown as number;
-		});
+		// No Clipboard API outside a secure context (a page over plain http): as
+		// denied, where it threw a TypeError.
+		const clipboard = navigator.clipboard as Clipboard | undefined;
+		if (!clipboard) return;
+		clipboard.writeText(code).then(
+			() => {
+				copy_state = 'copied';
+				if (copy_timeout) clearTimeout(copy_timeout);
+				copy_timeout = setTimeout(() => {
+					copy_state = 'idle';
+				}, 2000) as unknown as number;
+			},
+			// Denied: the button stays as it was
+			() => {},
+		);
 	}
 
 	$effect(() => {
@@ -158,10 +167,13 @@
 					<span></span>
 				{/if}
 				{#if show_copy}
+					<!-- Ripple above the icon (zIndex 1): the button has no fill to hold
+					     one behind it -->
 					<button
 						type="button"
 						onclick={handleCopy}
-						aria-label={copy_state === 'copied' ? 'Copied' : 'Copy code'}>
+						aria-label={copy_state === 'copied' ? 'Copied' : 'Copy code'}
+						{@attach ripple({ zIndex: 1 })}>
 						{#if copy_state === 'copied'}
 							<svg
 								width="16"
@@ -313,14 +325,18 @@
 			color: light-dark(#64748b, #94a3b8);
 			cursor: pointer;
 			flex-shrink: 0;
+			/* Holds the ripple */
+			position: relative;
 			transition:
 				color 150ms ease,
 				background 150ms ease;
 
-			&:hover {
-				background: light-dark(rgb(0 0 0 / 0.06), rgb(255 255 255 / 0.08));
-				color: light-dark(#334155, #e2e8f0);
-				transition: none;
+			@media (hover: hover) {
+				&:hover {
+					background: light-dark(rgb(0 0 0 / 0.06), rgb(255 255 255 / 0.08));
+					color: light-dark(#334155, #e2e8f0);
+					transition: none;
+				}
 			}
 
 			&:active {

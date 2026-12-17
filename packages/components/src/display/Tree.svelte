@@ -38,6 +38,7 @@
 
 <script lang="ts">
 	import { setContext, tick, untrack, type Snippet } from 'svelte';
+	import { ripple } from '@delightstack/utilities';
 	import {
 		applySelection,
 		clearSelection,
@@ -180,6 +181,18 @@
 	/** Cache of lazily loaded children keyed by node ID */
 	let lazy_cache = $state(new Map<string, TreeNode[]>());
 	let loading_ids = $state(new Set<string>());
+	/**
+	 * Loading nodes the user collapsed again before their children arrived: the
+	 * load finishes into the cache, but the node stays closed.
+	 */
+	let withdrawn_ids = $state(new Set<string>());
+	function setWithdrawn(node_id: string, withdrawn: boolean) {
+		if (withdrawn === withdrawn_ids.has(node_id)) return;
+		const next = new Set(withdrawn_ids);
+		if (withdrawn) next.add(node_id);
+		else next.delete(node_id);
+		withdrawn_ids = next;
+	}
 	/** Nodes whose `load_children` rejected; they show a retry row */
 	let load_failed_ids = $state(new Set<string>());
 
@@ -300,7 +313,9 @@
 	}
 
 	function hasChildren(node: TreeNode): boolean {
-		if (lazy_cache.has(node.id)) return true;
+		// A load that found nothing makes the node a leaf, not an open branch
+		const loaded = lazy_cache.get(node.id);
+		if (loaded) return loaded.length > 0;
 		return !!node.children && node.children.length > 0;
 	}
 
@@ -318,8 +333,12 @@
 	/** Opens a node, loading its children first when they are lazy */
 	async function expandNode(node: TreeNode) {
 		if (node.disabled || isExpanded(node.id)) return;
-		// A second click while the first load is running must not load twice
-		if (loading_ids.has(node.id)) return;
+		// A second ask while the first load is running must not load twice; it
+		// asks again for an open a collapse withdrew
+		if (loading_ids.has(node.id)) {
+			setWithdrawn(node.id, false);
+			return;
+		}
 
 		if (hasLoadableChildren(node)) {
 			loading_ids = new Set(loading_ids).add(node.id);
@@ -331,11 +350,19 @@
 			try {
 				const children = await load_children!(node);
 				lazy_cache = new Map(lazy_cache).set(node.id, children);
+				// Nothing to show: the node is a leaf, not an open branch
+				if (children.length === 0) return;
+				// Collapsed while loading: the user's collapse wins
+				if (withdrawn_ids.has(node.id)) return;
 			} catch {
-				// Stay collapsed and offer a retry under the node
-				load_failed_ids = new Set(load_failed_ids).add(node.id);
+				// Stay collapsed and offer a retry under the node, unless the user
+				// had already closed it again
+				if (!withdrawn_ids.has(node.id)) {
+					load_failed_ids = new Set(load_failed_ids).add(node.id);
+				}
 				return;
 			} finally {
+				setWithdrawn(node.id, false);
 				const loading = new Set(loading_ids);
 				loading.delete(node.id);
 				loading_ids = loading;
@@ -348,6 +375,11 @@
 
 	async function toggleExpand(node: TreeNode) {
 		if (node.disabled) return;
+		// Still loading: a toggle withdraws the open, or asks for it again
+		if (loading_ids.has(node.id)) {
+			setWithdrawn(node.id, !withdrawn_ids.has(node.id));
+			return;
+		}
 		if (!isExpanded(node.id)) return expandNode(node);
 		expanded = expanded.filter((id) => id !== node.id);
 		onexpand?.({ node, expanded: false });
@@ -809,6 +841,17 @@
 	let pointer_focus = $state(false);
 	let tree_element: HTMLElement | undefined = $state(undefined);
 
+	/**
+	 * A click focuses the chevron or checkbox it lands on; hand focus to the tree,
+	 * whose cursor the keys move and whose `aria-activedescendant` names the row.
+	 * Those buttons are `aria-hidden`, so focus left on one gave a screen reader
+	 * nothing, and the keys went on from the row the cursor was on before.
+	 */
+	function focusTreeInstead(node_id: string) {
+		focusNode(node_id);
+		tree_element?.focus({ preventScroll: true });
+	}
+
 	function focusNode(node_id: string) {
 		focused = node_id;
 		// Scroll the focused element into view
@@ -900,8 +943,13 @@
 		const visible = getVisibleNodeOrder();
 		if (visible.length === 0) return;
 
-		const current_idx = focused ? visible.indexOf(focused) : -1;
-		const current_node = focused ? node_map.get(focused) : null;
+		// A cursor inside a branch the app closed (a bound `expanded`) is out of
+		// sight: carry on from its nearest open ancestor, not from the top.
+		let cursor = focused;
+		while (cursor && !visible.includes(cursor))
+			cursor = parent_map.get(cursor)?.id ?? null;
+		const current_idx = cursor ? visible.indexOf(cursor) : -1;
+		const current_node = cursor ? node_map.get(cursor) : null;
 
 		switch (e.key) {
 			case 'ArrowDown': {
@@ -959,7 +1007,8 @@
 					(hasChildren(current_node) || hasLoadableChildren(current_node)) &&
 					!isExpanded(current_node.id)
 				) {
-					toggleExpand(current_node);
+					// Not a toggle: a second → while the children load keeps them coming
+					expandNode(current_node);
 				} else if (isExpanded(current_node.id)) {
 					const children = getVisibleChildren(current_node);
 					if (children.length > 0) {
@@ -973,6 +1022,12 @@
 				if (!current_node) break;
 				if (isExpanded(current_node.id)) {
 					toggleExpand(current_node);
+				} else if (
+					loading_ids.has(current_node.id) &&
+					!withdrawn_ids.has(current_node.id)
+				) {
+					// Opening, but not open yet: ← closes it, as it would an open node
+					setWithdrawn(current_node.id, true);
 				} else {
 					const parent = parent_map.get(current_node.id);
 					if (parent) {
@@ -1092,7 +1147,8 @@
 		const current = e.currentTarget as HTMLElement;
 		if (related && current.contains(related)) return;
 		if (drop_target_id) {
-			const leaving_node = (e.currentTarget as HTMLElement).dataset.nodeId;
+			// The row sits inside the node's `li`, which carries the id
+			const leaving_node = current.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId;
 			if (leaving_node === drop_target_id) {
 				drop_target_id = null;
 			}
@@ -1262,7 +1318,7 @@
 		{@const node_expanded = isExpanded(node.id)}
 		{@const children = getVisibleChildren(node)}
 		{@const has_kids = hasChildren(node) || hasLoadableChildren(node)}
-		{@const is_loading = loading_ids.has(node.id)}
+		{@const is_loading = loading_ids.has(node.id) && !withdrawn_ids.has(node.id)}
 		{@const is_selected = selected.includes(node.id)}
 		{@const is_focused = focused === node.id}
 		{@const check_state = checkboxes ? getCheckState(node) : null}
@@ -1291,8 +1347,11 @@
 				class:adj-top={adj_top.has(node.id)}
 				class:adj-bottom={adj_bottom.has(node.id)}
 				style:padding-left="calc({level - 1} * var(--_indent))"
-				onmouseenter={() => (hovered_id = node.id)}
-				onmouseleave={() => {
+				onpointerenter={(e) => {
+					// A tap would leave the row looking hovered until something else is touched
+					if (e.pointerType !== 'touch') hovered_id = node.id;
+				}}
+				onpointerleave={() => {
 					if (hovered_id === node.id) hovered_id = null;
 				}}
 				draggable={draggable && !node.disabled ? 'true' : undefined}
@@ -1326,6 +1385,10 @@
 				}}
 				onkeydown={(e) => {
 					if (isFromEditable(e)) return;
+					// A clicked chevron or checkbox keeps focus after the arrows have
+					// moved the cursor to another row; the tree's own handler then acts
+					// on the cursor's row, not on this one.
+					if (focused !== node.id) return;
 					if (e.key === 'Enter' || e.key === ' ') {
 						e.preventDefault();
 						e.stopPropagation();
@@ -1333,7 +1396,8 @@
 						else if (has_kids) toggleExpand(node);
 					}
 				}}
-				onfocusin={() => focusNode(node.id)}>
+				onfocusin={() => focusNode(node.id)}
+				{@attach ripple({ enabled: !node.disabled })}>
 				<!-- Chevron / Expand toggle -->
 				<button
 					class="chevron"
@@ -1341,6 +1405,7 @@
 					tabindex={-1}
 					type="button"
 					aria-hidden="true"
+					onfocus={() => focusTreeInstead(node.id)}
 					onclick={(e) => {
 						e.stopPropagation();
 						if (has_kids || hasLoadableChildren(node)) toggleExpand(node);
@@ -1382,6 +1447,7 @@
 						tabindex={-1}
 						type="button"
 						aria-hidden="true"
+						onfocus={() => focusTreeInstead(node.id)}
 						onclick={(e) => {
 							e.stopPropagation();
 							focused = node.id;
@@ -1460,6 +1526,7 @@
 						type="button"
 						class="retry"
 						onclick={() => expandNode(node)}
+						{@attach ripple({ opacity: 0.12 })}
 						onkeydown={(e) => {
 							if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
 						}}>
@@ -1542,20 +1609,24 @@
 			border-radius: calc(8px * var(--squircle-ratio, 2));
 		}
 		position: relative;
+		/* Keeps the ripple (z-index -1) above the row's own background */
+		isolation: isolate;
 		min-height: 1.75rem;
 		transition:
 			background-color 100ms ease,
 			translate 200ms ease,
 			scale 200ms ease;
 
-		&:hover {
-			background: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.06),
-				rgb(from var(--color-text, #fff) r g b / 0.08)
-			);
-			transition:
-				translate 200ms ease,
-				scale 200ms ease;
+		@media (hover: hover) {
+			&:hover {
+				background: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.06),
+					rgb(from var(--color-text, #fff) r g b / 0.08)
+				);
+				transition:
+					translate 200ms ease,
+					scale 200ms ease;
+			}
 		}
 
 		&:active {
@@ -1584,24 +1655,36 @@
 	}
 
 	/* Flatten touching corners between visually adjacent highlighted nodes */
-	.node.selected > .row.adj-bottom,
-	.row:hover.adj-bottom {
+	.node.selected > .row.adj-bottom {
 		border-bottom-left-radius: 0;
 		border-bottom-right-radius: 0;
 	}
 
-	.node.selected > .row.adj-top,
-	.row:hover.adj-top {
+	.node.selected > .row.adj-top {
 		border-top-left-radius: 0;
 		border-top-right-radius: 0;
 	}
 
-	.node.selected > .row:hover {
-		background: light-dark(
-			rgb(from var(--color-action, #1976d2) r g b / 0.15),
-			rgb(from var(--color-action, #5c9ce6) r g b / 0.22)
-		);
-		transition: translate 200ms ease;
+	@media (hover: hover) {
+		.row:hover.adj-bottom {
+			border-bottom-left-radius: 0;
+			border-bottom-right-radius: 0;
+		}
+
+		.row:hover.adj-top {
+			border-top-left-radius: 0;
+			border-top-right-radius: 0;
+		}
+	}
+
+	@media (hover: hover) {
+		.node.selected > .row:hover {
+			background: light-dark(
+				rgb(from var(--color-action, #1976d2) r g b / 0.15),
+				rgb(from var(--color-action, #5c9ce6) r g b / 0.22)
+			);
+			transition: translate 200ms ease;
+		}
 	}
 
 	.node.focused > .row {
@@ -1653,16 +1736,20 @@
 			border-radius: calc(var(--radius-md, 4px) * var(--squircle-ratio, 2));
 		}
 
+		transition: background-color 300ms ease;
+
 		&:not(.has-children) {
 			visibility: hidden;
 		}
 
-		&:hover {
-			background: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.08),
-				rgb(from var(--color-text, #fff) r g b / 0.1)
-			);
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				background: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.08),
+					rgb(from var(--color-text, #fff) r g b / 0.1)
+				);
+				transition: none;
+			}
 		}
 	}
 
@@ -1965,7 +2052,6 @@
 	/* Active path: tint the rail of the group containing the hovered,
 	   selected, or keyboard-focused row — snap in (transition: none here),
 	   ease out (the --_tree-rail transition on the base ul rule above) */
-	.tree.show-lines .children > :global(ul:has(> .node > .row:hover)),
 	.tree.show-lines .children > :global(ul:has(> .node.selected)),
 	.tree.show-lines .children > :global(ul:has(> .node.focused)) {
 		--_tree-rail: light-dark(
@@ -1973,6 +2059,15 @@
 			rgb(from var(--color-action, #5c9ce6) r g b / 0.55)
 		);
 		transition: none;
+	}
+	@media (hover: hover) {
+		.tree.show-lines .children > :global(ul:has(> .node > .row:hover)) {
+			--_tree-rail: light-dark(
+				rgb(from var(--color-action, #1976d2) r g b / 0.5),
+				rgb(from var(--color-action, #5c9ce6) r g b / 0.55)
+			);
+			transition: none;
+		}
 	}
 
 	/* Shown under a node whose load_children rejected */
@@ -1992,6 +2087,33 @@
 			color: var(--color-action, #1976d2);
 			text-decoration: underline;
 			cursor: pointer;
+			/* Holds the ripple (z-index -1) above its own hover tint */
+			position: relative;
+			isolation: isolate;
+			border-radius: 4px;
+			transition:
+				background-color 300ms ease,
+				translate 200ms ease,
+				scale 200ms ease;
+
+			@media (hover: hover) {
+				&:hover {
+					background: rgb(from var(--color-action, #1976d2) r g b / 0.1);
+					transition:
+						translate 200ms ease,
+						scale 200ms ease;
+				}
+			}
+
+			&:active {
+				translate: 0 0.95px;
+				scale: 0.952;
+			}
+
+			&:focus-visible {
+				outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
+				outline-offset: 2px;
+			}
 		}
 	}
 

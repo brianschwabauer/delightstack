@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { type Snippet } from 'svelte';
+	import { ripple } from '@delightstack/utilities';
 	import { scrollbar } from '../actions/scrollbar.js';
 
 	const propId = $props.id();
@@ -431,7 +432,15 @@
 				return;
 		}
 
-		updateSize(new_size);
+		// Clamped but never snapped: a snap point within reach would pull every
+		// step back onto it, and Home/End would stop short of the ends. Snaps are
+		// for dragging.
+		snapped_to = null;
+		const next = Math.round(Math.min(max_size, Math.max(min_size, new_size)) * 100) / 100;
+		if (next !== size) {
+			size = next;
+			onresize?.({ size });
+		}
 	}
 
 	// ---- Expand button handler ----
@@ -452,11 +461,13 @@
 	class:collapsed-second={collapsed === 'second'}
 	{id}
 	bind:this={container}>
-	<!-- First pane -->
+	<!-- First pane. A collapsed pane is inert as well as aria-hidden: aria-hidden alone
+	     left its links reachable by Tab, focused inside a zero-width pane. -->
 	<div
 		class="pane first"
 		style:flex-basis={first_basis}
 		aria-hidden={collapsed === 'first' || undefined}
+		inert={collapsed === 'first'}
 		{@attach scrollbar()}>
 		{#if first}
 			{@render first()}
@@ -489,7 +500,8 @@
 			class:vertical
 			type="button"
 			aria-label="Expand first pane"
-			onclick={handleExpand}>
+			onclick={handleExpand}
+			{@attach ripple()}>
 			<svg viewBox="0 0 16 16" aria-hidden="true">
 				{#if vertical}
 					<path
@@ -516,7 +528,8 @@
 			class:vertical
 			type="button"
 			aria-label="Expand second pane"
-			onclick={handleExpand}>
+			onclick={handleExpand}
+			{@attach ripple()}>
 			<svg viewBox="0 0 16 16" aria-hidden="true">
 				{#if vertical}
 					<path
@@ -544,6 +557,7 @@
 		class="pane second"
 		style:flex-basis={second_basis}
 		aria-hidden={collapsed === 'second' || undefined}
+		inert={collapsed === 'second'}
 		{@attach scrollbar()}>
 		{#if second}
 			{@render second()}
@@ -634,10 +648,18 @@
 		outline: none;
 		z-index: 1;
 
-		&:hover,
 		&:active {
 			background: light-dark(var(--color-action, #1976d2), var(--color-action, #5c9ce6));
 			transition: none;
+		}
+		@media (hover: hover) {
+			&:hover {
+				background: light-dark(
+					var(--color-action, #1976d2),
+					var(--color-action, #5c9ce6)
+				);
+				transition: none;
+			}
 		}
 
 		&:focus-visible {
@@ -708,15 +730,23 @@
 		}
 		transition:
 			color 150ms ease,
-			background 150ms ease;
+			background 150ms ease,
+			scale 150ms ease;
 
-		&:hover {
-			color: light-dark(var(--color-action, #1976d2), var(--color-action, #5c9ce6));
-			background: light-dark(
-				var(--color-bg-active, #f5f5f5),
-				var(--color-bg-active, #2a2a2a)
-			);
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				color: light-dark(var(--color-action, #1976d2), var(--color-action, #5c9ce6));
+				background: light-dark(
+					var(--color-bg-active, #f5f5f5),
+					var(--color-bg-active, #2a2a2a)
+				);
+				transition: scale 150ms ease;
+			}
+		}
+
+		/* `scale`, not `transform`: the placement rules below own `transform` */
+		&:active {
+			scale: 0.9;
 		}
 
 		&:focus-visible {

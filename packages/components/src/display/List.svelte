@@ -217,6 +217,7 @@
 		class:disabled
 		style:--list-pad-x={padding_x}
 		style:--list-pad-y={padding_y}
+		{id}
 		{@attach onFocusWithin({
 			onfocuswithin: () => touched || (touched = true),
 		})}

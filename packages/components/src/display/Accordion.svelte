@@ -183,9 +183,11 @@
 		const container = target.closest('.accordion');
 		if (!container) return;
 
+		// Only this accordion's own headers, not a nested accordion's: those sit in a
+		// closed item's inert body, so a step onto one would stick.
 		const summaries = Array.from(
 			container.querySelectorAll<HTMLElement>('.summary:not([aria-disabled="true"])'),
-		);
+		).filter((summary) => summary.closest('.accordion') === container);
 		const idx = summaries.indexOf(target);
 		if (idx === -1) return;
 
@@ -372,14 +374,16 @@
 				border-radius: 4px;
 			}
 
-			&:hover {
-				background: light-dark(
-					rgb(from var(--color-text, #000) r g b / 0.04),
-					rgb(from var(--color-text, #fff) r g b / 0.06)
-				);
-				transition:
-					translate 200ms ease,
-					scale 200ms ease;
+			@media (hover: hover) {
+				&:hover {
+					background: light-dark(
+						rgb(from var(--color-text, #000) r g b / 0.04),
+						rgb(from var(--color-text, #fff) r g b / 0.06)
+					);
+					transition:
+						translate 200ms ease,
+						scale 200ms ease;
+				}
 			}
 			&:active {
 				translate: 0px 2px;

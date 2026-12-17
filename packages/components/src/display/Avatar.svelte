@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tooltip } from '@delightstack/utilities';
+	import { ripple, tooltip } from '@delightstack/utilities';
 	import { type Snippet } from 'svelte';
 	import { getInitials } from './avatar-initials.js';
 
@@ -183,7 +183,8 @@
 	style:--name-color={nameColor || null}
 	{onclick}
 	onkeydown={isInteractive ? handleKeyDown : undefined}
-	{@attach tooltip(tooltip_message)}>
+	{@attach tooltip(tooltip_message)}
+	{@attach ripple({ enabled: isInteractive, zIndex: 1 })}>
 	{#if show_skeleton}
 		<div class="skeleton-inner"></div>
 	{/if}
@@ -306,8 +307,10 @@
 				transform 150ms ease,
 				box-shadow 200ms ease;
 
-			&:hover {
-				transform: scale(1.05);
+			@media (hover: hover) {
+				&:hover {
+					transform: scale(1.05);
+				}
 			}
 			&:active {
 				transform: scale(0.97);

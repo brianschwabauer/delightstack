@@ -2,11 +2,11 @@
 <script lang="ts">
 	import Timeline, { TimelineItem } from './Timeline.svelte';
 
-	let { titles = [] as string[] } = $props();
+	let { titles = [] as string[], dates = [] as string[], horizontal = false } = $props();
 </script>
 
-<Timeline>
-	{#each titles as title (title)}
-		<TimelineItem {title} />
+<Timeline {horizontal}>
+	{#each titles as title, i (title)}
+		<TimelineItem {title} date={dates[i]} />
 	{/each}
 </Timeline>

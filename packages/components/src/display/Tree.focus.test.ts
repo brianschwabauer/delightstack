@@ -5,9 +5,19 @@
  * active, and a click used to select a row without moving it there, so keys that act on the
  * active row (an app's Delete, the arrows) started from the first row instead of the clicked one.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Tree from './Tree.svelte';
+
+// happy-dom has no Web Animations API; the rows' ripple uses it on Enter. The
+// stubs only keep it runnable.
+beforeAll(() => {
+	const proto = window.Element.prototype as unknown as Record<string, unknown>;
+	if (typeof proto.getAnimations !== 'function') proto.getAnimations = () => [];
+	if (typeof proto.animate !== 'function') {
+		proto.animate = () => ({ cancel() {}, finish() {}, finished: Promise.resolve() });
+	}
+});
 
 let mounted: ReturnType<typeof mount>[] = [];
 afterEach(() => {
@@ -58,5 +68,47 @@ describe('Tree active row', () => {
 		tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
 		flushSync();
 		expect(tree.getAttribute('aria-activedescendant')).toBe('t-node-c');
+	});
+});
+
+describe('Tree keys from a focused chevron', () => {
+	it('Enter acts on the cursor row after the arrows moved it', () => {
+		const tree = mountTree();
+		// A clicked chevron keeps DOM focus inside row "a"
+		const chevron = row(tree, 'a').querySelector<HTMLButtonElement>('.chevron')!;
+		chevron.focus();
+		flushSync();
+		chevron.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
+		);
+		flushSync();
+		expect(tree.getAttribute('aria-activedescendant')).toBe('t-node-b');
+		chevron.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		flushSync();
+		const selected = (id: string) =>
+			tree.querySelector(`[data-node-id="${id}"]`)!.getAttribute('aria-selected');
+		expect(selected('b')).toBe('true');
+		expect(selected('a')).toBe('false');
+	});
+});
+
+describe('Tree drag and drop', () => {
+	it('clears the drop marker when the drag leaves the row', () => {
+		const tree = mountTree({ draggable: true });
+		const item = (id: string) =>
+			tree.querySelector<HTMLElement>(`[data-node-id="${id}"]`)!;
+		row(tree, 'a').dispatchEvent(new Event('dragstart', { bubbles: true }));
+		row(tree, 'b').dispatchEvent(
+			new Event('dragover', { bubbles: true, cancelable: true }),
+		);
+		flushSync();
+		const marked = () =>
+			['drop-before', 'drop-after', 'drop-inside'].some((c) =>
+				item('b').classList.contains(c),
+			);
+		expect(marked()).toBe(true);
+		row(tree, 'b').dispatchEvent(new Event('dragleave', { bubbles: true }));
+		flushSync();
+		expect(marked()).toBe(false);
 	});
 });

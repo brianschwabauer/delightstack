@@ -88,3 +88,10 @@ describe('List arrow keys', () => {
 		expect(focused()).toBe('One');
 	});
 });
+
+describe('List id', () => {
+	it('is set on the list element', () => {
+		const target = render({ id: 'people' });
+		expect(target.querySelector('ul')!.id).toBe('people');
+	});
+});

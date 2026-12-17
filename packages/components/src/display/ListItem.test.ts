@@ -5,7 +5,7 @@
  * received the opposite of what the user had just chosen.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import ListItem from './ListItem.svelte';
 import type { ListContext } from './List.svelte';
 
@@ -79,5 +79,38 @@ describe('ListItem option semantics', () => {
 		const button = target.querySelector('button')!;
 		expect(button.hasAttribute('role')).toBe(false);
 		expect(button.hasAttribute('aria-selected')).toBe(false);
+	});
+});
+
+describe('ListItem link rows', () => {
+	it('run onclick, as a menu needs to close itself', () => {
+		let clicks = 0;
+		const target = mountItem('button', { href: '#here', onclick: () => clicks++ });
+		target.querySelector('a')!.click();
+		expect(clicks).toBe(1);
+	});
+
+	it('run nothing and stay put while disabled', () => {
+		let clicks = 0;
+		const target = mountItem('button', {
+			href: '#here',
+			disabled: true,
+			onclick: () => clicks++,
+		});
+		const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+		target.querySelector('a')!.dispatchEvent(event);
+		expect(clicks).toBe(0);
+		expect(event.defaultPrevented).toBe(true);
+	});
+});
+
+describe('ListItem menu button', () => {
+	it('has an accessible name', () => {
+		const menu = createRawSnippet(() => ({ render: () => '<div></div>' }));
+		const target = mountItem('button', { menu });
+		const button = target.querySelector<HTMLButtonElement>(
+			'.action button, button.action',
+		)!;
+		expect(button.getAttribute('aria-label')).toBe('More options');
 	});
 });

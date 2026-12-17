@@ -23,7 +23,11 @@
 		/** The link the user should be navigated to (uses an 'a' tag instead of the button) */
 		href = undefined as string | undefined,
 
-		/** Whether the list item is active (like when used as a button selection list) */
+		/**
+		 * Whether the list item is active (like when used as a button selection list): the
+		 * current choice. A button or link row's control gets `aria-current="true"` (unless
+		 * `item_selected` is given), and a Popover menu opens with focus on it.
+		 */
 		active = false,
 
 		/**
@@ -349,8 +353,17 @@
 					role={item_role}
 					id={item_id}
 					aria-selected={item_selected}
+					aria-current={active && item_selected === undefined ? 'true' : undefined}
 					{href}
 					{target}
+					onclick={(e) => {
+						// A disabled link row stays put and runs nothing
+						if (context.disabled || disabled) {
+							e.preventDefault();
+							return;
+						}
+						handleClick(e);
+					}}
 					{@attach ripple(ripple_options)}>
 					{#if children}{@render children()}{/if}
 				</a>
@@ -361,6 +374,7 @@
 					role={item_role}
 					id={item_id}
 					aria-selected={item_selected}
+					aria-current={active && item_selected === undefined ? 'true' : undefined}
 					aria-busy={isLoading ? 'true' : null}
 					onclick={handleClick}
 					{@attach ripple(ripple_options)}>
@@ -404,6 +418,7 @@
 				transparent
 				size="0"
 				class="action"
+				aria-label="More options"
 				{popover_close_on_inside_click}
 				{popover_placement}
 				menu={resetMenu}>
@@ -573,12 +588,14 @@
 			a,
 			button,
 			label {
-				&:hover:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']) {
-					&::before {
-						opacity: 0.06;
-						transition:
-							opacity 0ms ease,
-							border-radius 150ms ease;
+				@media (hover: hover) {
+					&:hover:not(:disabled):not([aria-disabled='true']):not([aria-busy='true']) {
+						&::before {
+							opacity: 0.06;
+							transition:
+								opacity 0ms ease,
+								border-radius 150ms ease;
+						}
 					}
 				}
 			}
@@ -595,26 +612,42 @@
 	   sibling .list-item in this component's own template). The `.text` guard
 	   skips non-interactive text rows in the hover case (no highlight to merge). */
 	:global(.list-item.active:has(+ .list-item.active))
-		:is(a, button, label, .text-content)::before,
-	:global(
-			.list-item.active:has(+ .list-item:hover:not(.disabled):not(.text):not(.is-loading))
-		)
-		:is(a, button, label, .text-content)::before,
-	:global(
-			.list-item:hover:not(.disabled):not(.text):not(.is-loading):has(+ .list-item.active)
-		)
 		:is(a, button, label, .text-content)::before {
 		border-bottom-left-radius: 0;
 		border-bottom-right-radius: 0;
 	}
 	:global(.list-item.active + .list-item.active)
-		:is(a, button, label, .text-content)::before,
-	:global(.list-item:hover:not(.disabled):not(.text):not(.is-loading) + .list-item.active)
-		:is(a, button, label, .text-content)::before,
-	:global(.list-item.active + .list-item:hover:not(.disabled):not(.text):not(.is-loading))
 		:is(a, button, label, .text-content)::before {
 		border-top-left-radius: 0;
 		border-top-right-radius: 0;
+	}
+	@media (hover: hover) {
+		:global(
+				.list-item.active:has(
+						+ .list-item:hover:not(.disabled):not(.text):not(.is-loading)
+					)
+			)
+			:is(a, button, label, .text-content)::before,
+		:global(
+				.list-item:hover:not(.disabled):not(.text):not(.is-loading):has(
+						+ .list-item.active
+					)
+			)
+			:is(a, button, label, .text-content)::before {
+			border-bottom-left-radius: 0;
+			border-bottom-right-radius: 0;
+		}
+		:global(
+				.list-item:hover:not(.disabled):not(.text):not(.is-loading) + .list-item.active
+			)
+			:is(a, button, label, .text-content)::before,
+		:global(
+				.list-item.active + .list-item:hover:not(.disabled):not(.text):not(.is-loading)
+			)
+			:is(a, button, label, .text-content)::before {
+			border-top-left-radius: 0;
+			border-top-right-radius: 0;
+		}
 	}
 
 	.spacer {
@@ -743,6 +776,8 @@
 		background-color: transparent;
 		text-decoration: none;
 		box-shadow: none;
+		/* A label that wraps reads from the start, not centered as a button's text is */
+		text-align: start;
 		/* The highlight's box inside the row. The hover/active ::before, the
 		   focus ring ::after and the ripple all use it, and all live inside
 		   this element, so the press scales them as one shape. */
@@ -815,6 +850,9 @@
 			cursor: auto;
 		}
 	}
+	/* Link rows too: the row clips the browser's own outline, so a keyboard user
+	   saw no focus on them */
+	a,
 	button {
 		&:focus-visible {
 			&::after {

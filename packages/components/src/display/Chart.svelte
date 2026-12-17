@@ -17,7 +17,7 @@
 </script>
 
 <script lang="ts">
-	import { resizeObserver } from '@delightstack/utilities';
+	import { resizeObserver, ripple } from '@delightstack/utilities';
 
 	const propId = $props.id();
 
@@ -91,6 +91,9 @@
 		class?: string;
 	} = $props();
 
+	/** The intro's longest part: the line draw's stroke-dashoffset transition */
+	const INTRO_MS = 1000;
+
 	// Defaults pull from the theme's categorical chart palette (tokens.css), so a
 	// chart dropped into a delightstack dashboard matches the active theme out of
 	// the box. The hex fallbacks only apply when the styles package isn't loaded.
@@ -119,16 +122,28 @@
 	// tracked separately so slice visibility never swaps which dataset renders.
 	let hidden_slices = $state(new Set<number>());
 	let has_animated = $state(false);
+	// The `animate` class stays on until the intro has played (the line draw, its
+	// longest part, takes 1s): taking it off sooner cancels the bar grow and pie
+	// spin a few frames in.
+	let intro_done = $state(false);
 
 	$effect(() => {
 		if (animate) {
 			has_animated = false;
+			intro_done = false;
 			const timer = setTimeout(() => {
 				has_animated = true;
 			}, 50);
-			return () => clearTimeout(timer);
+			const intro = setTimeout(() => {
+				intro_done = true;
+			}, 50 + INTRO_MS);
+			return () => {
+				clearTimeout(timer);
+				clearTimeout(intro);
+			};
 		} else {
 			has_animated = true;
+			intro_done = true;
 		}
 	});
 
@@ -808,6 +823,28 @@
 		if (!target?.closest('[data-mark]')) hideTooltip();
 	}
 
+	/**
+	 * Keeps the tooltip inside the plot, which clips it: pulled in from the
+	 * sides, and below the pointer when there is no room above. It ran off the
+	 * plot near the edges.
+	 */
+	let tooltip_el = $state<HTMLDivElement | undefined>(undefined);
+	const TOOLTIP_EDGE = 4;
+	$effect(() => {
+		const x = tooltip_x;
+		const y = tooltip_y;
+		// The text sets the width
+		void [tooltip_dataset, tooltip_label, tooltip_value, container_width];
+		if (!tooltip_el || !plot_el) return;
+		const half = tooltip_el.offsetWidth / 2;
+		const max = plot_el.clientWidth - half - TOOLTIP_EDGE;
+		const left = Math.max(Math.min(x, max), half + TOOLTIP_EDGE);
+		// y is 40px above the pointer; below it is 16px under the pointer
+		const top = y < TOOLTIP_EDGE ? y + 56 : y;
+		tooltip_el.style.left = `${left}px`;
+		tooltip_el.style.top = `${top}px`;
+	});
+
 	function onMarkFocus(index: number) {
 		focus_index = index;
 		const mark = marks[index];
@@ -836,13 +873,14 @@
 
 	/** Pointer, focus and keyboard wiring shared by bars and slices */
 	function markProps(index: number, name: string) {
+		// Without tooltips a mark is plain artwork. A focus listener would make
+		// Chromium turn the SVG element into a tab stop that announces nothing.
+		if (!show_tooltip) return { role: 'presentation' };
 		return {
-			'data-mark': show_tooltip ? index : undefined,
-			tabindex: show_tooltip ? (index === roving_index ? 0 : -1) : undefined,
-			role: show_tooltip ? 'img' : 'presentation',
-			'aria-label': show_tooltip
-				? `${name}: ${marks[index]?.value_text ?? ''}`
-				: undefined,
+			'data-mark': index,
+			tabindex: index === roving_index ? 0 : -1,
+			role: 'img',
+			'aria-label': `${name}: ${marks[index]?.value_text ?? ''}`,
 			onpointerenter: (e: PointerEvent) => onMarkPointerEnter(e, index),
 			onpointerleave: onMarkPointerLeave,
 			onfocus: () => onMarkFocus(index),
@@ -887,8 +925,9 @@
 		if (next.has(index)) {
 			next.delete(index);
 		} else {
-			// Don't hide if it's the last visible dataset
-			const total_visible = data.datasets.length - next.size;
+			// Don't hide if it's the last visible dataset. Counted, not subtracted: a
+			// hidden index past the end (the data shrank) hides nothing.
+			const total_visible = data.datasets.filter((_, i) => !next.has(i)).length;
 			if (total_visible > 1) {
 				next.add(index);
 			}
@@ -901,8 +940,8 @@
 		if (next.has(index)) {
 			next.delete(index);
 		} else {
-			// Don't hide if it's the last visible slice
-			const total_visible = data.labels.length - next.size;
+			// Don't hide if it's the last visible slice (counted, as above)
+			const total_visible = data.labels.filter((_, i) => !next.has(i)).length;
 			if (total_visible > 1) {
 				next.add(index);
 			}
@@ -927,7 +966,7 @@
 	{id}
 	class={['chart', `chart-${type}`, class_name].filter(Boolean).join(' ')}
 	class:skeleton
-	class:animate={animate && !has_animated}
+	class:animate={animate && !intro_done}
 	class:animated={animate && has_animated}
 	{@attach resizeObserver({
 		onresize: (el) => {
@@ -1220,7 +1259,7 @@
 
 			<!-- Tooltip -->
 			{#if show_tooltip && tooltip_visible}
-				<div class="tooltip" style:left="{tooltip_x}px" style:top="{tooltip_y}px">
+				<div class="tooltip" bind:this={tooltip_el}>
 					{#if tooltip_dataset}
 						<span class="dataset">{tooltip_dataset}</span>
 					{/if}
@@ -1239,7 +1278,8 @@
 							class:hidden={hidden_slices.has(i)}
 							type="button"
 							aria-pressed={!hidden_slices.has(i)}
-							onclick={() => toggleSlice(i)}>
+							onclick={() => toggleSlice(i)}
+							{@attach ripple({ zIndex: 1 })}>
 							<span class="dot" style:background-color={getColor(i)}></span>
 							<span class="label">{label}</span>
 						</button>
@@ -1250,7 +1290,8 @@
 							class:hidden={hidden_datasets.has(i)}
 							type="button"
 							aria-pressed={!hidden_datasets.has(i)}
-							onclick={() => toggleDataset(i)}>
+							onclick={() => toggleDataset(i)}
+							{@attach ripple({ zIndex: 1 })}>
 							<span class="dot" style:background-color={ds.color ?? getColor(i)}></span>
 							<span class="label">{ds.label}</span>
 						</button>
@@ -1327,10 +1368,12 @@
 		transition: r 0.15s ease;
 		cursor: pointer;
 
-		&:hover {
-			r: 6;
-			fill-opacity: 1;
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				r: 6;
+				fill-opacity: 1;
+				transition: none;
+			}
 		}
 	}
 
@@ -1343,10 +1386,12 @@
 			animation: chart-bar-grow 0.6s ease-out both;
 		}
 
-		&:hover {
-			opacity: 0.8;
-			cursor: pointer;
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				opacity: 0.8;
+				cursor: pointer;
+				transition: none;
+			}
 		}
 	}
 
@@ -1368,10 +1413,12 @@
 			animation: chart-hbar-grow 0.6s ease-out both;
 		}
 
-		&:hover {
-			opacity: 0.8;
-			cursor: pointer;
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				opacity: 0.8;
+				cursor: pointer;
+				transition: none;
+			}
 		}
 	}
 
@@ -1396,8 +1443,10 @@
 		stroke-width: 2px;
 		stroke-linejoin: round;
 
-		&:hover {
-			transform: scale(1.03);
+		@media (hover: hover) {
+			&:hover {
+				transform: scale(1.03);
+			}
 		}
 	}
 
@@ -1478,11 +1527,23 @@
 			}
 			font-size: 12px;
 			color: var(--color-text, light-dark(#111827, #f9fafb));
-			transition: opacity 0.15s ease;
+			/* Holds the ripple, which sits over the label (the button has no fill
+			   to hold it behind) */
+			position: relative;
+			transition:
+				opacity 0.15s ease,
+				background-color 0.15s ease,
+				scale 0.15s ease;
 
-			&:hover {
-				background: light-dark(rgb(0 0 0 / 0.05), rgb(255 255 255 / 0.05));
-				transition: none;
+			@media (hover: hover) {
+				&:hover {
+					background: light-dark(rgb(0 0 0 / 0.05), rgb(255 255 255 / 0.05));
+					transition: scale 0.15s ease;
+				}
+			}
+
+			&:active {
+				scale: 0.95;
 			}
 
 			&.hidden {

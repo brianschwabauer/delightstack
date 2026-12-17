@@ -1,0 +1,121 @@
+// @vitest-environment happy-dom
+
+import { afterEach, describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import Table from './Table.svelte';
+
+type Person = { name: string; age: number };
+
+let component: ReturnType<typeof mount> | undefined;
+afterEach(() => {
+	if (component) unmount(component);
+	component = undefined;
+	document.body.innerHTML = '';
+});
+
+const PEOPLE: Person[] = [
+	{ name: 'Alice', age: 30 },
+	{ name: 'Bob', age: 25 },
+];
+
+function mountTable(props: Record<string, unknown>) {
+	const target = document.createElement('div');
+	document.body.append(target);
+	component = mount(Table, {
+		target,
+		props: {
+			data: PEOPLE,
+			columns: [
+				{ key: 'name', label: 'Name', minWidth: '80px' },
+				{ key: 'age', label: 'Age' },
+			],
+			...props,
+		},
+	});
+	flushSync();
+	return target;
+}
+
+const press = (el: HTMLElement, key: string) => {
+	el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+	flushSync();
+};
+
+describe('Table resize handles', () => {
+	const handleFor = (target: HTMLElement, key: string) =>
+		target.querySelector<HTMLElement>(`th[data-col-key="${key}"] [role="separator"]`)!;
+
+	// An auto-fit dropped the width without reporting it.
+	it('reports an auto-fit through oncolumnresize, with the width it lands on', () => {
+		const resized: { column: string; width: number }[] = [];
+		const target = mountTable({
+			resizable: true,
+			oncolumnresize: (r: { column: string; width: number }) => resized.push(r),
+		});
+		const handle = handleFor(target, 'age');
+		handle.focus();
+		press(handle, 'ArrowRight');
+		press(handle, 'Home');
+		expect(resized.map((r) => r.column)).toEqual(['age', 'age']);
+		const th = target.querySelector<HTMLElement>('th[data-col-key="age"]')!;
+		expect(resized[1].width).toBe(Math.round(th.getBoundingClientRect().width));
+		handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+		flushSync();
+		// Nothing left to auto-fit: no second report.
+		expect(resized).toHaveLength(2);
+	});
+
+	it("gives each handle the column's width and minimum as its value", () => {
+		const target = mountTable({ resizable: true });
+		const name = handleFor(target, 'name');
+		expect(name.getAttribute('aria-valuemin')).toBe('80');
+		expect(handleFor(target, 'age').getAttribute('aria-valuemin')).toBe('60');
+		name.focus();
+		press(name, 'ArrowRight');
+		press(name, 'ArrowRight');
+		expect(Number(name.getAttribute('aria-valuenow'))).toBeGreaterThanOrEqual(80);
+		const before = Number(name.getAttribute('aria-valuenow'));
+		press(name, 'ArrowRight');
+		expect(name.getAttribute('aria-valuenow')).toBe(String(before + 12));
+	});
+});
+
+describe('Table export menu', () => {
+	// The menu had role="menu" and no arrow keys.
+	it('moves through the menu with the arrows, Home and End, wrapping', () => {
+		const target = mountTable({ exportable: true });
+		const trigger = target.querySelector<HTMLButtonElement>('.export > button')!;
+		trigger.click();
+		flushSync();
+		const [csv, json] = Array.from(
+			target.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+		);
+		trigger.focus();
+		press(trigger, 'ArrowDown');
+		expect(document.activeElement).toBe(csv);
+		press(csv, 'ArrowDown');
+		expect(document.activeElement).toBe(json);
+		press(json, 'ArrowDown');
+		expect(document.activeElement).toBe(csv);
+		press(csv, 'ArrowUp');
+		expect(document.activeElement).toBe(json);
+		press(json, 'Home');
+		expect(document.activeElement).toBe(csv);
+		press(csv, 'End');
+		expect(document.activeElement).toBe(json);
+		trigger.focus();
+		press(trigger, 'ArrowUp');
+		expect(document.activeElement).toBe(json);
+	});
+});
+
+describe('Table skeleton', () => {
+	it('marks the grid busy while it shows its skeleton', () => {
+		const target = mountTable({ skeleton: true });
+		expect(target.querySelector('[role="grid"]')!.getAttribute('aria-busy')).toBe('true');
+		unmount(component!);
+		component = undefined;
+		const loaded = mountTable({});
+		expect(loaded.querySelector('[role="grid"]')!.hasAttribute('aria-busy')).toBe(false);
+	});
+});

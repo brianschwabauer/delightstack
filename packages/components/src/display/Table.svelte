@@ -370,6 +370,24 @@
 
 	// ---- Internal state ----
 	let columnWidths = $state<Record<string, number>>({});
+	// Each column's rendered width, by key: its resize handle's `aria-valuenow`
+	// while it has no explicit width. One observer measures every header cell.
+	let measured_widths = $state<Record<string, number>>({});
+	let header_observer: ResizeObserver | undefined;
+	function observeHeaderWidth(th: HTMLElement) {
+		if (typeof ResizeObserver === 'undefined') return;
+		header_observer ??= new ResizeObserver((entries) => {
+			const next: Record<string, number> = {};
+			for (const entry of entries) {
+				const key = (entry.target as HTMLElement).dataset.colKey;
+				const width = entry.borderBoxSize?.[0]?.inlineSize;
+				if (key && width) next[key] = Math.round(width);
+			}
+			measured_widths = { ...measured_widths, ...next };
+		});
+		header_observer.observe(th);
+		return () => header_observer?.unobserve(th);
+	}
 	let resizing = $state<{
 		column_key: string;
 		start_x: number;
@@ -382,9 +400,11 @@
 	let hoveredResizeKey = $state<string | null>(null);
 	let expandedRows = $state(new Set<number>());
 	let collapsedGroups = $state(new Set<string>());
-	// Anchor + hovered row tracked as VISUAL positions so shift-range follows the
-	// rows as displayed (after sorting/grouping), not their order in `data`.
-	let lastSelectedVisual = $state<number | null>(null);
+	// The row a shift-click range starts from. Kept as the row itself: a visual
+	// position would point at another row once a sort, page or reorder moves the
+	// rows. The range follows the rows as displayed, so it is read back as a
+	// visual position (`anchor_visual`); the hovered row is one already.
+	let selection_anchor = $state.raw<T | null>(null);
 	let showExportMenu = $state(false);
 
 	// ---- Inline editing state ----
@@ -760,7 +780,10 @@
 		const order: string[] = [];
 		for (let i = 0; i < renderData.length; i++) {
 			const row = renderData[i];
-			const val = String(row[groupKey] ?? 'Other');
+			// A blank value joins the missing ones under "Other" rather than heading
+			// a group with an empty label.
+			const text = String(row[groupKey] ?? '');
+			const val = text.trim() === '' ? 'Other' : text;
 			if (!map.has(val)) {
 				map.set(val, []);
 				order.push(val);
@@ -897,12 +920,16 @@
 			return idx + Math.floor(remaining / rh);
 		};
 
+		const contentHeight = total * rh + totalExtra;
 		// `virtualOffset` already measures how far the row list has scrolled past
 		// the viewport top (header excluded), in the scroller's coordinate space.
-		const scroll = Math.max(0, virtualOffset);
+		// Held to the last screenful of rows: past it (the data shrank under a deep
+		// scroll, or the page scrolled on beyond the table) the window started after
+		// the last row, so nothing rendered and the top spacer kept the old height
+		// (or grew with the page), leaving a blank table with nothing to scroll back.
+		const scroll = Math.min(Math.max(0, virtualOffset), Math.max(0, contentHeight - vh));
 		const first = Math.max(0, indexAt(scroll) - overscan);
 		const last = Math.min(total, indexAt(scroll + vh) + overscan + 1);
-		const contentHeight = total * rh + totalExtra;
 		const top_pad = topAt(first);
 		const bottom_pad = Math.max(0, contentHeight - topAt(last));
 		return { first, last, top_pad, bottom_pad, rows: flatRows.slice(first, last) };
@@ -932,9 +959,13 @@
 	// every subgrid row stays aligned.
 	const gridTemplateColumns = $derived.by(() => {
 		const tracks: string[] = [];
-		if (reorderGrip) tracks.push('auto');
-		if (selectable) tracks.push('auto');
-		if (expandable) tracks.push('auto');
+		// The grip, checkbox and expander columns hold fixed-size controls, so they
+		// take their content's width. An `auto` track shrinks to the cells' minimum,
+		// and a cell's `min-width: 0` makes that its padding: on a phone, where the
+		// data columns use up the width, the checkbox column collapsed to 12px.
+		if (reorderGrip) tracks.push('max-content');
+		if (selectable) tracks.push('max-content');
+		if (expandable) tracks.push('max-content');
 		for (const col of columns) {
 			const w = columnWidths[col.key];
 			if (w) {
@@ -1000,12 +1031,17 @@
 	// ---- Shift-range preview ----
 	// Preview range is expressed in VISUAL positions (the rows between the anchor
 	// and the hovered row, inclusive).
+	const anchor_visual = $derived.by(() => {
+		if (selection_anchor === null) return null;
+		const i = renderData.indexOf(selection_anchor);
+		return i >= 0 ? i : null;
+	});
 	const previewRange = $derived.by((): Set<number> | null => {
-		if (!selectable || !shiftHeld || lastSelectedVisual === null || hoverIndex === null) {
+		if (!selectable || !shiftHeld || anchor_visual === null || hoverIndex === null) {
 			return null;
 		}
-		const start = Math.min(lastSelectedVisual, hoverIndex);
-		const end = Math.max(lastSelectedVisual, hoverIndex);
+		const start = Math.min(anchor_visual, hoverIndex);
+		const end = Math.max(anchor_visual, hoverIndex);
 		const set = new Set<number>();
 		for (let i = start; i <= end; i++) set.add(i);
 		return set;
@@ -1077,11 +1113,11 @@
 		event?: MouseEvent | KeyboardEvent,
 	) {
 		const next = new Set(selectedIndexSet);
-		if (event?.shiftKey && lastSelectedVisual !== null) {
+		if (event?.shiftKey && anchor_visual !== null) {
 			// Select the visually-contiguous range, mapping each displayed row back
 			// to its stable data index.
-			const start = Math.min(lastSelectedVisual, visualIndex);
-			const end = Math.max(lastSelectedVisual, visualIndex);
+			const start = Math.min(anchor_visual, visualIndex);
+			const end = Math.max(anchor_visual, visualIndex);
 			for (let v = start; v <= end; v++) {
 				const di = rowIndexMap.get(renderData[v]);
 				if (di !== undefined) next.add(di);
@@ -1093,7 +1129,7 @@
 			} else {
 				next.add(dataIndex);
 			}
-			lastSelectedVisual = visualIndex;
+			selection_anchor = data[dataIndex] ?? null;
 		}
 		emitSelected(next);
 	}
@@ -1203,7 +1239,8 @@
 	}
 
 	// Double-click / Enter / Home on the handle: drop the explicit width so the
-	// column returns to its content-driven (auto / flex) size.
+	// column returns to its content-driven (auto / flex) size, and report the
+	// width it lands on.
 	function autoFitColumn(e: Event, columnKey: string) {
 		e.preventDefault();
 		e.stopPropagation();
@@ -1211,6 +1248,10 @@
 		const next = { ...columnWidths };
 		delete next[columnKey];
 		columnWidths = next;
+		flushSync();
+		const width = currentColWidth(columnKey);
+		measured_widths = { ...measured_widths, [columnKey]: width };
+		oncolumnresize?.({ column: columnKey, width });
 	}
 
 	// Keyboard resizing from a focused handle (WAI-ARIA separator pattern):
@@ -1877,12 +1918,51 @@
 		return `${40 + (seed % 45)}%`;
 	}
 
-	// ---- Close export menu on outside click ----
+	// ---- Close export menu on outside click, focus-out and Escape ----
+	let export_trigger = $state<HTMLButtonElement | undefined>(undefined);
 	function handleExportBlur(e: FocusEvent) {
 		const related = e.relatedTarget as HTMLElement | null;
 		if (!related?.closest('.export')) {
 			showExportMenu = false;
 		}
+	}
+	function handleExportKeydown(e: KeyboardEvent) {
+		if (!showExportMenu) return;
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			showExportMenu = false;
+			export_trigger?.focus();
+			return;
+		}
+		// The menu pattern's arrows, from the button or an item: ↓/↑ step and
+		// wrap, Home/End jump to the ends.
+		const container = e.currentTarget as HTMLElement;
+		const items = Array.from(
+			container.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+		);
+		if (!items.length) return;
+		const current = items.indexOf(document.activeElement as HTMLElement);
+		let next: number;
+		if (e.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % items.length;
+		else if (e.key === 'ArrowUp')
+			next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+		else if (e.key === 'Home') next = 0;
+		else if (e.key === 'End') next = items.length - 1;
+		else return;
+		e.preventDefault();
+		items[next].focus();
+	}
+	// Attached to the open menu. A press outside closes it: the focus-out close
+	// misses where a click doesn't focus the button (Safari, iOS), and a press on
+	// the page's background moves no focus at all.
+	function closeExportOnOutsidePress(menu: HTMLElement) {
+		const container = menu.closest('.export');
+		const onPointerDown = (e: PointerEvent) => {
+			if (!container?.contains(e.target as Node)) showExportMenu = false;
+		};
+		document.addEventListener('pointerdown', onPointerDown, true);
+		return () => document.removeEventListener('pointerdown', onPointerDown, true);
 	}
 
 	// ======================================================================
@@ -2555,12 +2635,15 @@
 	{/if}
 	{#if exportable}
 		<div class="toolbar">
-			<div class="export" onfocusout={handleExportBlur}>
+			<!-- svelte-ignore a11y_no_static_element_interactions -->
+			<div class="export" onfocusout={handleExportBlur} onkeydown={handleExportKeydown}>
 				<button
 					type="button"
 					aria-haspopup="true"
 					aria-expanded={showExportMenu}
-					onclick={() => (showExportMenu = !showExportMenu)}>
+					bind:this={export_trigger}
+					onclick={() => (showExportMenu = !showExportMenu)}
+					{@attach ripple()}>
 					<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
 						<path
 							d="M8 2v8M8 10L5 7M8 10l3-3M3 12h10"
@@ -2580,9 +2663,11 @@
 					</svg>
 				</button>
 				{#if showExportMenu}
-					<div class="menu" role="menu">
-						<button type="button" role="menuitem" onclick={exportCSV}>Export CSV</button>
-						<button type="button" role="menuitem" onclick={exportJSON}>
+					<div class="menu" role="menu" {@attach closeExportOnOutsidePress}>
+						<button type="button" role="menuitem" onclick={exportCSV} {@attach ripple()}>
+							Export CSV
+						</button>
+						<button type="button" role="menuitem" onclick={exportJSON} {@attach ripple()}>
 							Export JSON
 						</button>
 					</div>
@@ -2615,6 +2700,7 @@
 		<table
 			role="grid"
 			class:editable
+			aria-busy={skeleton || undefined}
 			bind:this={tableEl}
 			onmouseover={resizable ? onResizeHover : undefined}
 			onkeydown={editable ? tableKeydown : undefined}
@@ -2655,6 +2741,7 @@
 							data-col-key={col.key}
 							role="columnheader"
 							aria-sort={getAriaSort(col)}
+							{@attach observeHeaderWidth}
 							class:sortable={col.sortable && !col.header}
 							class:col-resizing={resizing?.column_key === col.key}
 							class:col-hover={hoveredResizeKey === col.key}>
@@ -2723,6 +2810,8 @@
 									role="separator"
 									aria-orientation="vertical"
 									aria-label="Resize {col.label} column"
+									aria-valuenow={columnWidths[col.key] ?? measured_widths[col.key]}
+									aria-valuemin={colMinWidth(col.key)}
 									tabindex="0"
 									data-resize-key={col.key}
 									title="Drag to resize · double-click to auto-fit"
@@ -2824,7 +2913,8 @@
 									class="group-toggle"
 									type="button"
 									onclick={() => toggleGroup(group.key)}
-									aria-expanded={!collapsedGroups.has(group.key)}>
+									aria-expanded={!collapsedGroups.has(group.key)}
+									{@attach ripple()}>
 									<svg
 										class="group-chevron"
 										class:group-collapsed={collapsedGroups.has(group.key)}
@@ -3088,7 +3178,8 @@
 					onclick={(e) => {
 						e.stopPropagation();
 						toggleExpand(dataIndex);
-					}}>
+					}}
+					{@attach ripple({ centered: true })}>
 					<svg
 						class="expand-chevron"
 						class:expanded={expandedRows.has(dataIndex)}
@@ -3154,7 +3245,8 @@
 							toggleBooleanCell(rowId, col, row, dataIndex);
 						}}
 						onkeydown={(e) => booleanCellKeydown(e, rowId, col, row, dataIndex)}
-						onfocus={() => enterEdit(rowId, col.key)}>
+						onfocus={() => enterEdit(rowId, col.key)}
+						{@attach ripple({ centered: true, opacity: 0.15 })}>
 						<span class="cell-bool" class:checked={!!dispVal} aria-hidden="true">
 							<svg viewBox="0 0 24 24" width="20" height="20" fill="none">
 								<rect
@@ -3344,13 +3436,25 @@
 			color: light-dark(var(--color-text, #1a1a1a), var(--color-text, #f5f5f5));
 			cursor: pointer;
 			line-height: 1;
+			/* Holds the ripple (z-index -1) above the hover tint */
+			position: relative;
+			isolation: isolate;
+			transition:
+				background-color 200ms ease,
+				scale 150ms ease;
 
-			&:hover {
-				background: light-dark(
-					rgb(from var(--color-text, #000) r g b / 0.04),
-					rgb(from var(--color-text, #fff) r g b / 0.08)
-				);
-				transition: none;
+			@media (hover: hover) {
+				&:hover {
+					background: light-dark(
+						rgb(from var(--color-text, #000) r g b / 0.04),
+						rgb(from var(--color-text, #fff) r g b / 0.08)
+					);
+					transition: scale 150ms ease;
+				}
+			}
+
+			&:active {
+				scale: 0.96;
 			}
 		}
 
@@ -3385,11 +3489,24 @@
 			background: none;
 			color: light-dark(var(--color-text, #1a1a1a), var(--color-text, #f5f5f5));
 			cursor: pointer;
+			position: relative;
+			isolation: isolate;
+			transition: background-color 200ms ease;
 
-			&:hover {
+			@media (hover: hover) {
+				&:hover {
+					background: light-dark(
+						rgb(from var(--color-text, #000) r g b / 0.06),
+						rgb(from var(--color-text, #fff) r g b / 0.08)
+					);
+					transition: none;
+				}
+			}
+
+			&:active {
 				background: light-dark(
-					rgb(from var(--color-text, #000) r g b / 0.06),
-					rgb(from var(--color-text, #fff) r g b / 0.08)
+					rgb(from var(--color-text, #000) r g b / 0.1),
+					rgb(from var(--color-text, #fff) r g b / 0.12)
 				);
 			}
 
@@ -3575,13 +3692,15 @@
 			scale 200ms ease;
 
 		/* Instant hover tint (like Button), eased away on leave */
-		&:hover {
-			background-color: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.05),
-				rgb(from var(--color-text, #fff) r g b / 0.07)
-			);
-			color: light-dark(var(--color-text, #1a1a1a), var(--color-text, #f5f5f5));
-			transition: color 200ms ease;
+		@media (hover: hover) {
+			&:hover {
+				background-color: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.05),
+					rgb(from var(--color-text, #fff) r g b / 0.07)
+				);
+				color: light-dark(var(--color-text, #1a1a1a), var(--color-text, #f5f5f5));
+				transition: color 200ms ease;
+			}
 		}
 
 		&:active {
@@ -3630,8 +3749,10 @@
 			translate 180ms ease;
 	}
 
-	.th-button:hover .arrow-hint {
-		opacity: 0.9;
+	@media (hover: hover) {
+		.th-button:hover .arrow-hint {
+			opacity: 0.9;
+		}
 	}
 
 	/* Active arrow: rotates between asc/desc, pops in on first sort */
@@ -3960,18 +4081,20 @@
 	   hovering a striped row. Snapped in (see the ::before rule), eased out.
 	   Suppressed in `editable` tables, which tint the hovered CELL instead (the
 	   `:where()` keeps specificity identical so the resting tints still resolve). */
-	:where(table:not(.editable)) tbody tr.row:hover {
-		--row-bg: light-dark(
-			rgb(from var(--color-text, #000) r g b / 0.06),
-			rgb(from var(--color-text, #fff) r g b / 0.08)
-		);
-	}
+	@media (hover: hover) {
+		:where(table:not(.editable)) tbody tr.row:hover {
+			--row-bg: light-dark(
+				rgb(from var(--color-text, #000) r g b / 0.06),
+				rgb(from var(--color-text, #fff) r g b / 0.08)
+			);
+		}
 
-	:where(table:not(.editable)) tbody tr.row.selected:hover {
-		--row-bg: light-dark(
-			rgb(from var(--color-action, #1976d2) r g b / 0.17),
-			rgb(from var(--color-action, #5c9ce6) r g b / 0.24)
-		);
+		:where(table:not(.editable)) tbody tr.row.selected:hover {
+			--row-bg: light-dark(
+				rgb(from var(--color-action, #1976d2) r g b / 0.17),
+				rgb(from var(--color-action, #5c9ce6) r g b / 0.24)
+			);
+		}
 	}
 
 	/* Shift-range preview wins over hover (placed last, equal specificity) */
@@ -3983,10 +4106,14 @@
 	}
 
 	/* Snap the tint in for hover/preview; the ::before eases it out otherwise. */
-	tbody tr.row:hover::before,
-	tbody tr.row.selected:hover::before,
 	tbody tr.row.preview::before {
 		transition: none;
+	}
+	@media (hover: hover) {
+		tbody tr.row:hover::before,
+		tbody tr.row.selected:hover::before {
+			transition: none;
+		}
 	}
 
 	/* ========== Inline editing ========== */
@@ -4013,12 +4140,14 @@
 	.editable td.editable-cell {
 		cursor: cell;
 	}
-	.editable td.editable-cell:hover {
-		background-color: light-dark(
-			rgb(from var(--color-text, #000) r g b / 0.05),
-			rgb(from var(--color-text, #fff) r g b / 0.07)
-		);
-		transition: none;
+	@media (hover: hover) {
+		.editable td.editable-cell:hover {
+			background-color: light-dark(
+				rgb(from var(--color-text, #000) r g b / 0.05),
+				rgb(from var(--color-text, #fff) r g b / 0.07)
+			);
+			transition: none;
+		}
 	}
 
 	/* The active cell: a crisp focus ring and an opaque background so the editor
@@ -4082,6 +4211,8 @@
 		cursor: pointer;
 		-webkit-tap-highlight-color: transparent;
 		perspective: 120px;
+		/* Keeps the ripple (z-index -1) inside the cell, under the box */
+		isolation: isolate;
 	}
 	.cell-checkbox:focus-visible {
 		outline: none;
@@ -4089,8 +4220,23 @@
 	/* Press feedback matching the Checkbox component: the indicator presses down and
 	   scales in snappily (80ms), then eases back. A click anywhere in the cell
 	   triggers it since the button fills the cell. */
+	/* A round halo behind the box on hover, as on the Checkbox component */
 	.cell-checkbox .cell-bool {
-		transition: transform 150ms ease;
+		padding: 6px;
+		margin: -6px;
+		border-radius: 50%;
+		transition:
+			transform 150ms ease,
+			background-color 200ms ease;
+	}
+	@media (hover: hover) {
+		.cell-checkbox:hover .cell-bool {
+			background: color-mix(in srgb, var(--color-text, currentColor) 12%, transparent);
+			transition: transform 150ms ease;
+		}
+		.cell-checkbox:hover .cell-bool.checked {
+			background: color-mix(in srgb, var(--color-action, #1976d2) 16%, transparent);
+		}
 	}
 	.cell-checkbox:active .cell-bool {
 		transform: translateY(3px) scale(0.9);
@@ -4143,9 +4289,11 @@
 		color: light-dark(var(--color-text-muted, #9ca3af), var(--color-text-muted, #6b7280));
 		transition: color 200ms ease;
 	}
-	.grip-cell:hover {
-		color: light-dark(var(--color-text, #1a1a1a), var(--color-text, #f5f5f5));
-		transition: none;
+	@media (hover: hover) {
+		.grip-cell:hover {
+			color: light-dark(var(--color-text, #1a1a1a), var(--color-text, #f5f5f5));
+			transition: none;
+		}
 	}
 	.grip-cell:active {
 		cursor: grabbing;
@@ -4207,9 +4355,11 @@
 			--hover-tint: color-mix(in srgb, var(--color-action, #1976d2) 18%, transparent);
 		}
 
-		&:hover {
-			background: var(--hover-tint);
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				background: var(--hover-tint);
+				transition: none;
+			}
 		}
 
 		&:active {
@@ -4301,15 +4451,22 @@
 		background: none;
 		color: light-dark(var(--color-text-muted, #6b7280), var(--color-text-muted, #9ca3af));
 		cursor: pointer;
-		transition: background 160ms ease;
+		/* Holds the ripple (z-index -1) above the hover tint */
+		position: relative;
+		isolation: isolate;
+		transition:
+			background 160ms ease,
+			transform 150ms ease;
 
-		&:hover {
-			background: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.07),
-				rgb(from var(--color-text, #fff) r g b / 0.1)
-			);
-			/* Snap the tint in on hover; the base rule eases it back out on leave. */
-			transition: none;
+		@media (hover: hover) {
+			&:hover {
+				background: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.07),
+					rgb(from var(--color-text, #fff) r g b / 0.1)
+				);
+				/* Snap the tint in on hover; the base rule eases it back out on leave. */
+				transition: transform 150ms ease;
+			}
 		}
 
 		&:active {
@@ -4388,11 +4545,24 @@
 		cursor: pointer;
 		text-transform: uppercase;
 		letter-spacing: 0.02em;
+		position: relative;
+		isolation: isolate;
+		transition: background-color 200ms ease;
 
-		&:hover {
+		@media (hover: hover) {
+			&:hover {
+				background: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.04),
+					rgb(from var(--color-text, #fff) r g b / 0.06)
+				);
+				transition: none;
+			}
+		}
+
+		&:active {
 			background: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.04),
-				rgb(from var(--color-text, #fff) r g b / 0.06)
+				rgb(from var(--color-text, #000) r g b / 0.08),
+				rgb(from var(--color-text, #fff) r g b / 0.1)
 			);
 		}
 

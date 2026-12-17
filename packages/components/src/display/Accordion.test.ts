@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Accordion, { type AccordionContext } from './Accordion.svelte';
+import AccordionNestedHarness from './AccordionNestedHarness.test.svelte';
 
 let mounted: ReturnType<typeof mount>[] = [];
 afterEach(() => {
@@ -63,5 +64,27 @@ describe('AccordionItem without a value', () => {
 		const summary = mountItem({ title: 'One', value: 'first' }, containerContext(open));
 		summary.click();
 		expect(open.value).toBe('first');
+	});
+});
+
+describe('Accordion arrow keys', () => {
+	it('step over a nested accordion inside a closed item', () => {
+		const target = document.createElement('div');
+		document.body.append(target);
+		mounted.push(mount(AccordionNestedHarness, { target }));
+		flushSync();
+		const summary = (title: string) =>
+			Array.from(target.querySelectorAll<HTMLElement>('.summary')).find(
+				(el) => el.textContent?.trim() === title,
+			)!;
+		summary('Outer one').focus();
+		summary('Outer one').dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
+		);
+		expect(document.activeElement).toBe(summary('Outer two'));
+		summary('Outer two').dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
+		);
+		expect(document.activeElement).toBe(summary('Outer one'));
 	});
 });

@@ -41,7 +41,12 @@
 			grid-template-rows: min-content 1fr;
 			:global(> *) {
 				visibility: visible;
-				transition: visibility 0ms;
+				/* Unclipped once grown, so a focus ring or shadow at the edge shows
+				   whole; closing clips again at once. */
+				overflow: visible;
+				transition:
+					visibility 0ms,
+					overflow 0ms 300ms allow-discrete;
 			}
 		}
 	}

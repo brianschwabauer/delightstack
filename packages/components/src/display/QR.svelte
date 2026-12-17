@@ -905,9 +905,6 @@
 		/** Use rounded module shapes */
 		rounded = false,
 
-		/** Show a download button */
-		downloadable = false,
-
 		/** Filename for the downloaded PNG (without extension) */
 		download_filename = 'qr-code',
 
@@ -932,7 +929,6 @@
 		logo?: string;
 		logo_size?: number;
 		rounded?: boolean;
-		downloadable?: boolean;
 		download_filename?: string;
 		skeleton?: boolean;
 		id?: string;
@@ -964,7 +960,7 @@
 	const logo_modules = $derived(Math.floor(module_count * logo_size));
 	const logo_offset = $derived(margin + Math.floor((module_count - logo_modules) / 2));
 
-	let is_downloading = $state(false);
+	let is_downloading = false;
 	// Seeded once from the initial prop — the effect below resets it whenever
 	// `logo` changes.
 	let logo_loaded = $state(untrack(() => !logo));

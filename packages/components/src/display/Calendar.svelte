@@ -479,18 +479,24 @@
 
 	let focused_date = $state<Date | null>(null);
 
-	function ensureFocusedDate(): Date {
-		if (focused_date) return focused_date;
-		if (mode === 'single' && value instanceof Date) return stripTime(value);
-		if (mode === 'range' && Array.isArray(value) && value.length > 0)
-			return stripTime((value as Date[])[0]);
-		if (mode === 'multiple' && Array.isArray(value) && value.length > 0)
-			return stripTime((value as Date[])[0]);
-		// Default to today if it's in the current month, otherwise first of month
-		if (today.getMonth() === view_month && today.getFullYear() === view_year)
-			return today;
+	const inView = (date: Date) =>
+		date.getMonth() === view_month && date.getFullYear() === view_year;
+
+	/**
+	 * The day that holds the grid's one tab stop, and where the arrow keys start:
+	 * the day last focused, the (earliest) selected day, today, or the 1st,
+	 * whichever is first in the shown month. The grid itself was a second tab
+	 * stop, beside the day.
+	 */
+	const active_date = $derived.by(() => {
+		if (focused_date && inView(focused_date)) return focused_date;
+		const selected = (value instanceof Date ? [value] : Array.isArray(value) ? value : [])
+			.filter((d): d is Date => d instanceof Date && inView(d))
+			.sort((a, b) => a.getTime() - b.getTime())[0];
+		if (selected) return stripTime(selected);
+		if (inView(today)) return today;
 		return new Date(view_year, view_month, 1);
-	}
+	});
 
 	function focusCell(date: Date) {
 		focused_date = stripTime(date);
@@ -511,7 +517,7 @@
 	}
 
 	function handleGridKeyDown(e: KeyboardEvent) {
-		const current = ensureFocusedDate();
+		const current = active_date;
 		let next: Date | null = null;
 
 		switch (e.key) {
@@ -659,7 +665,6 @@
 		<div
 			class="grid-wrap"
 			role="grid"
-			tabindex={skeleton ? -1 : 0}
 			aria-label="Calendar dates"
 			onkeydown={skeleton ? undefined : handleGridKeyDown}
 			onmouseleave={skeleton ? undefined : handleGridMouseLeave}>
@@ -713,15 +718,11 @@
 								aria-selected={!skeleton && day.is_selected}
 								aria-disabled={skeleton || day.is_disabled}
 								aria-label={`${day.date.getDate()}${day.is_today ? ', today' : ''}${aria_desc_parts ? `, ${aria_desc_parts}` : ''}`}
-								tabindex={skeleton
-									? -1
-									: focused_date
-										? sameDay(day.date, focused_date)
-											? 0
-											: -1
-										: day.is_today && day.is_current_month
-											? 0
-											: -1}
+								tabindex={!skeleton &&
+								day.is_current_month &&
+								sameDay(day.date, active_date)
+									? 0
+									: -1}
 								data-date={day.key}
 								disabled={skeleton}
 								onclick={skeleton ? undefined : () => selectDate(day.date)}
@@ -819,15 +820,25 @@
 			border: 1px solid var(--color-border);
 		}
 
-		/* Clip the side-by-side panels + their divider to the rounded corners. */
+		/* Clip the side-by-side panels + their divider to the rounded corners.
+		   Where the time slots don't fit beside the grid (a phone), they wrap
+		   below it instead of being cut off. */
 		&.has-time-slots {
 			overflow: hidden;
+			flex-wrap: wrap;
 		}
 	}
 
 	.main {
 		display: flex;
 		flex-direction: column;
+
+		/* Room for the slots' left border, which is pulled 1px left (see .slots).
+		   Fills the row when the slots wrap below it. */
+		.has-time-slots > & {
+			flex-grow: 1;
+			margin-right: 1px;
+		}
 	}
 
 	/* ========== Header ========== */
@@ -886,12 +897,14 @@
 			background 120ms ease,
 			transform 200ms ease;
 
-		&:hover {
-			background: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.06),
-				rgb(from var(--color-text, #fff) r g b / 0.08)
-			);
-			transition: transform 200ms ease;
+		@media (hover: hover) {
+			&:hover {
+				background: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.06),
+					rgb(from var(--color-text, #fff) r g b / 0.08)
+				);
+				transition: transform 200ms ease;
+			}
 		}
 		/* Per-button perspective so the press recedes toward this button's own
 		 * center, not the calendar's center. */
@@ -1012,12 +1025,14 @@
 			transform 200ms ease;
 		outline: none;
 
-		&:hover:not(.disabled) {
-			background: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.06),
-				rgb(from var(--color-text, #fff) r g b / 0.08)
-			);
-			transition: transform 200ms ease;
+		@media (hover: hover) {
+			&:hover:not(.disabled) {
+				background: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.06),
+					rgb(from var(--color-text, #fff) r g b / 0.08)
+				);
+				transition: transform 200ms ease;
+			}
 		}
 		/* Per-button perspective so the press recedes toward this cell's own
 		 * center, not the grid's center. */
@@ -1061,10 +1076,12 @@
 			background: var(--color-action, #3b82f6);
 			color: var(--color-action-text, #fff);
 
-			&:hover:not(.disabled) {
-				background: var(--color-action, #3b82f6);
-				filter: brightness(1.1);
-				transition: none;
+			@media (hover: hover) {
+				&:hover:not(.disabled) {
+					background: var(--color-action, #3b82f6);
+					filter: brightness(1.1);
+					transition: none;
+				}
 			}
 
 			&.today {
@@ -1167,26 +1184,34 @@
 	.slots {
 		display: flex;
 		flex-direction: column;
+		/* Fills the row when wrapped below the grid */
+		flex-grow: 1;
 		/* Hairline divider from the day grid; both panels stay transparent so the
-		   container's fill (when `filled`) shows through evenly. */
+		   container's fill (when `filled`) shows through evenly. A left and a top
+		   border, each pulled 1px out: beside the grid the top one falls outside
+		   the clipped container, wrapped below it the left one does, so only the
+		   divider between the two panels shows. */
 		border-left: 1px solid var(--color-border);
+		border-top: 1px solid var(--color-border);
+		margin: -1px 0 0 -1px;
 		overflow-y: auto;
 		overscroll-behavior: contain;
-		max-height: 320px;
+		/* 1px over the design's 320px for the top border */
+		max-height: 321px;
 		min-width: 6rem;
 		padding: 0.5rem;
 		gap: 3px;
 
 		.dense & {
 			min-width: 5rem;
-			max-height: 260px;
+			max-height: 261px;
 			padding: 0.375rem;
 			gap: 2px;
 		}
 
 		.comfortable & {
 			min-width: 7rem;
-			max-height: 400px;
+			max-height: 401px;
 			padding: 0.625rem;
 			gap: 4px;
 		}
@@ -1222,14 +1247,16 @@
 			color 200ms ease,
 			transform 200ms ease;
 
-		&:hover:not(.selected) {
-			background: light-dark(
-				rgb(from var(--color-text, #000) r g b / 0.06),
-				rgb(from var(--color-text, #fff) r g b / 0.08)
-			);
-			border-color: var(--color-border);
-			/* IN transition — omit the colors so they snap in; keep the press. */
-			transition: transform 200ms ease;
+		@media (hover: hover) {
+			&:hover:not(.selected) {
+				background: light-dark(
+					rgb(from var(--color-text, #000) r g b / 0.06),
+					rgb(from var(--color-text, #fff) r g b / 0.08)
+				);
+				border-color: var(--color-border);
+				/* IN transition — omit the colors so they snap in; keep the press. */
+				transition: transform 200ms ease;
+			}
 		}
 		/* Per-button perspective so the press recedes toward this slot's own
 		 * center, not the column's center. */
@@ -1250,8 +1277,10 @@
 			color: var(--color-action-text, #fff);
 			font-weight: 600;
 
-			&:hover {
-				filter: brightness(1.08);
+			@media (hover: hover) {
+				&:hover {
+					filter: brightness(1.08);
+				}
 			}
 		}
 

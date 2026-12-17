@@ -25,12 +25,13 @@ function mountEditor(
 	column: Column<Row>,
 	value: unknown,
 	oncommit?: (d: { value: unknown }) => void,
+	extra: { autoOpenMenu?: boolean; onexit?: () => void } = {},
 ) {
 	const target = document.createElement('div');
 	document.body.append(target);
 	component = mount(TableCellEditor<Row>, {
 		target,
-		props: { column, row: { n: value }, index: 0, value, oncommit },
+		props: { column, row: { n: value }, index: 0, value, oncommit, ...extra },
 	});
 	flushSync();
 	return target;
@@ -67,6 +68,69 @@ describe('TableCellEditor custom editors', () => {
 		await settle();
 		expect(commits).toEqual([]);
 	});
+
+	// Nothing focused a custom editor, so the keys stayed on the table and a
+	// commit that moved down left focus on the page.
+	it('focuses its control when it opens', async () => {
+		const editor = createRawSnippet(() => ({
+			render: () => '<div class="custom"><input class="own" /></div>',
+		}));
+		const target = mountEditor({ key: 'n', label: 'N', editor }, 1);
+		await settle();
+		expect(document.activeElement).toBe(target.querySelector('input.own'));
+	});
+});
+
+describe('TableCellEditor input', () => {
+	// Android showed "Next" on the keyboard, which moves focus without a keydown,
+	// so Enter never committed and moved down.
+	it('asks the phone keyboard for a done key', async () => {
+		const target = mountEditor({ key: 'n', label: 'N' }, 'a');
+		await settle();
+		expect(target.querySelector('input')!.getAttribute('enterkeyhint')).toBe('done');
+	});
+
+	// iOS's decimal pad (inputmode="decimal") has no minus key.
+	it('gives a number editor a keyboard that can type a minus', async () => {
+		const target = mountEditor({ key: 'n', label: 'N', editor: 'number' }, 3);
+		await settle();
+		expect(target.querySelector('input')!.getAttribute('inputmode')).toBe('text');
+	});
+
+	it('turns off browser autofill when the cell has its own suggestions', async () => {
+		const plain = mountEditor({ key: 'n', label: 'N' }, 'a');
+		await settle();
+		expect(plain.querySelector('input')!.hasAttribute('autocomplete')).toBe(false);
+		unmount(component!);
+		component = undefined;
+		const suggested = mountEditor({ key: 'n', label: 'N', options: ['x'] }, 'a');
+		await settle();
+		expect(suggested.querySelector('input')!.getAttribute('autocomplete')).toBe('off');
+	});
+});
+
+describe('TableCellEditor commits', () => {
+	it('commits a second edit when it stays mounted after the first', async () => {
+		// Enter on the last row "moves" to the same cell, so the editor stays mounted.
+		const commits: unknown[] = [];
+		const target = mountEditor({ key: 'n', label: 'N' }, 'a', ({ value }) =>
+			commits.push(value),
+		);
+		await settle();
+		const input = target.querySelector('input')!;
+		const typeAndEnter = async (text: string) => {
+			input.value = text;
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			flushSync();
+			input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+			await settle();
+		};
+		await typeAndEnter('b');
+		await typeAndEnter('c');
+		// Retyping the committed value commits nothing.
+		await typeAndEnter('c');
+		expect(commits).toEqual(['b', 'c']);
+	});
 });
 
 describe('TableCellEditor autocomplete', () => {
@@ -94,5 +158,53 @@ describe('TableCellEditor autocomplete', () => {
 		const active = input.getAttribute('aria-activedescendant');
 		expect(active).toBe(option_buttons[0].id);
 		expect(option_buttons[0].getAttribute('aria-selected')).toBe('true');
+	});
+
+	// A click on an option closed the edit, which unmounted the focused input and
+	// dropped focus on the page.
+	it('keeps focus in its input after an option is picked with the pointer', async () => {
+		const commits: unknown[] = [];
+		let exits = 0;
+		const target = mountEditor(
+			{ key: 'n', label: 'N', editor: 'select', options: ['Admin', 'Editor', 'Viewer'] },
+			'Editor',
+			({ value }) => commits.push(value),
+			{ onexit: () => exits++ },
+		);
+		await settle();
+		const input = target.querySelector('input')!;
+		expect(document.activeElement).toBe(input);
+		const viewer = Array.from(
+			document.querySelectorAll<HTMLElement>('[role="option"]'),
+		).find((el) => el.textContent?.trim() === 'Viewer')!;
+		viewer.click();
+		await settle();
+		expect(commits).toEqual(['Viewer']);
+		expect(exits).toBe(0);
+		expect(document.activeElement).toBe(input);
+		expect(input.getAttribute('aria-expanded')).toBe('false');
+	});
+
+	// Opening the menu parks the highlight on the current value, which ran after
+	// the type-ahead and replaced it.
+	it('highlights the typed option in a select whose menu opened by typing', async () => {
+		const commits: unknown[] = [];
+		const target = mountEditor(
+			{ key: 'n', label: 'N', editor: 'select', options: ['Admin', 'Editor', 'Viewer'] },
+			'Editor',
+			({ value }) => commits.push(value),
+			{ autoOpenMenu: false },
+		);
+		await settle();
+		const input = target.querySelector('input')!;
+		expect(input.getAttribute('aria-expanded')).toBe('false');
+		input.value = 'v';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await settle();
+		const active = input.getAttribute('aria-activedescendant');
+		expect(document.getElementById(active!)?.textContent?.trim()).toBe('Viewer');
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		await settle();
+		expect(commits).toEqual(['Viewer']);
 	});
 });

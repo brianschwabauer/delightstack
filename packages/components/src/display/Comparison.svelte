@@ -66,6 +66,9 @@
 	let pointer_moved = false;
 	let overshoot_px = $state(0);
 	let last_pointer_coord = 0;
+	let handle_el = $state<HTMLElement | undefined>(undefined);
+	/** A finger on the image, waiting to see whether it drags or scrolls the page */
+	let pending_touch: { id: number; x: number; y: number } | null = null;
 	let force_overflow = $state(false);
 	let overflow_timer: ReturnType<typeof setTimeout> | undefined;
 	let snapped_to: number | null = null;
@@ -218,15 +221,41 @@
 	function handlePointerDown(e: PointerEvent) {
 		if (skeleton) return;
 		e.preventDefault();
-		dragging = true;
 		pointer_moved = false;
+		// A finger on the image may be scrolling the page past it: the CSS leaves
+		// the cross-axis pan to the browser, which cancels the pointer once the
+		// swipe turns out to be a scroll. So the drag waits for a move along the
+		// drag axis, and a tap positions through the click. (Positioned on every
+		// press, the page could not be scrolled over the image at all.)
+		if (e.pointerType === 'touch' && !handle_el?.contains(e.target as Node)) {
+			pending_touch = { id: e.pointerId, x: e.clientX, y: e.clientY };
+			return;
+		}
+		startDrag(e);
+	}
+
+	function startDrag(e: PointerEvent) {
+		dragging = true;
 		last_pointer_coord = vertical ? e.clientY : e.clientX;
-		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+		container?.setPointerCapture(e.pointerId);
 		updatePosition(e.clientX, e.clientY);
 		updateOvershoot();
 	}
 
 	function handlePointerMove(e: PointerEvent) {
+		if (pending_touch?.id === e.pointerId) {
+			const along = Math.abs(
+				vertical ? e.clientY - pending_touch.y : e.clientX - pending_touch.x,
+			);
+			const across = Math.abs(
+				vertical ? e.clientX - pending_touch.x : e.clientY - pending_touch.y,
+			);
+			if (along <= across) return;
+			pending_touch = null;
+			pointer_moved = true;
+			startDrag(e);
+			return;
+		}
 		if (!dragging) return;
 		e.preventDefault();
 		pointer_moved = true;
@@ -234,6 +263,7 @@
 	}
 
 	function handlePointerUp(e: PointerEvent) {
+		if (pending_touch?.id === e.pointerId) pending_touch = null;
 		if (!dragging) return;
 		dragging = false;
 		snapped_to = null;
@@ -268,7 +298,15 @@
 		const step = e.shiftKey ? 10 : 1;
 		let newPosition = position;
 
-		switch (e.key) {
+		// Up raises a horizontal slider's value, as in every other slider; a
+		// vertical divider follows the arrow, since its value grows downward.
+		const key =
+			e.key === 'ArrowUp' && !vertical
+				? 'ArrowRight'
+				: e.key === 'ArrowDown' && !vertical
+					? 'ArrowLeft'
+					: e.key;
+		switch (key) {
 			case 'ArrowLeft':
 			case 'ArrowUp':
 				e.preventDefault();
@@ -368,6 +406,8 @@
 				class="handle"
 				role="slider"
 				tabindex="0"
+				aria-orientation={vertical ? 'vertical' : undefined}
+				bind:this={handle_el}
 				aria-valuenow={Math.round(clampedPosition)}
 				aria-valuemin={0}
 				aria-valuemax={100}
@@ -412,12 +452,15 @@
 			corner-shape: squircle;
 			border-radius: calc(var(--_radius) * var(--squircle-ratio, 2));
 		}
-		touch-action: none;
+		/* The browser keeps the cross-axis swipe, so the page still scrolls over
+		   the image; the handle itself takes every direction. */
+		touch-action: pan-y;
 		user-select: none;
 		-webkit-user-select: none;
 		cursor: ew-resize;
 
 		&.vertical {
+			touch-action: pan-x;
 			cursor: ns-resize;
 		}
 
@@ -650,6 +693,7 @@
 		align-items: center;
 		justify-content: center;
 		pointer-events: auto;
+		touch-action: none;
 		cursor: grab;
 		flex-shrink: 0;
 		z-index: 1;
@@ -661,10 +705,12 @@
 			box-shadow 150ms ease,
 			background 150ms ease;
 
-		&:hover {
-			background: color-mix(in oklch, var(--handle-color) 70%, transparent);
-			/* Snap the tint in on hover; the base rule eases it back out on leave. */
-			transition: box-shadow 150ms ease;
+		@media (hover: hover) {
+			&:hover {
+				background: color-mix(in oklch, var(--handle-color) 70%, transparent);
+				/* Snap the tint in on hover; the base rule eases it back out on leave. */
+				transition: box-shadow 150ms ease;
+			}
 		}
 
 		&:focus-visible {

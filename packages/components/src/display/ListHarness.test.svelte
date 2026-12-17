@@ -3,10 +3,13 @@
 	import List from './List.svelte';
 	import ListItem from './ListItem.svelte';
 
-	let { type = 'button' as 'button' | 'text' | 'checkbox' } = $props();
+	let {
+		type = 'button' as 'button' | 'text' | 'checkbox',
+		id = undefined as string | undefined,
+	} = $props();
 </script>
 
-<List {type}>
+<List {type} {id}>
 	<ListItem>One</ListItem>
 	<ListItem disabled>Two</ListItem>
 	<ListItem href="/three">Three</ListItem>

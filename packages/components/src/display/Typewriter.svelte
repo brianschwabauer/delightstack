@@ -1,4 +1,32 @@
+<script lang="ts" module>
+	// Steps go a character at a time as a reader counts them: an emoji, a flag or a
+	// letter with its accent spans several UTF-16 units, and typing those one unit at a
+	// time flashes a broken glyph or a different emoji on the way.
+	const CHARACTERS = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+	/** The character at UTF-16 offset `index` of `text`: where it starts and ends. */
+	function characterAt(text: string, index: number) {
+		const { index: start, segment } = CHARACTERS.segment(text).containing(index)!;
+		return { start, end: start + segment.length, character: segment };
+	}
+
+	/** How many UTF-16 units of whole characters `a` and `b` start with. */
+	function findCommonPrefixLength(a: string, b: string): number {
+		const left = CHARACTERS.segment(a)[Symbol.iterator]();
+		const right = CHARACTERS.segment(b)[Symbol.iterator]();
+		let length = 0;
+		for (;;) {
+			const x = left.next();
+			const y = right.next();
+			if (x.done || y.done || x.value.segment !== y.value.segment) return length;
+			length += x.value.segment.length;
+		}
+	}
+</script>
+
 <script lang="ts">
+	import { untrack } from 'svelte';
+
 	const propId = $props.id();
 	let {
 		/** The text to type. A single string or array of strings to cycle through */
@@ -108,14 +136,6 @@
 		return base_speed * multiplier;
 	}
 
-	function findCommonPrefixLength(a: string, b: string): number {
-		let i = 0;
-		while (i < a.length && i < b.length && a[i] === b[i]) {
-			i++;
-		}
-		return i;
-	}
-
 	function typeText(target: string, from_index: number, onDone: () => void) {
 		if (paused) {
 			// When paused, wait and retry
@@ -128,12 +148,12 @@
 			return;
 		}
 
-		const char = target[from_index];
-		const char_delay = getCharDelay(char, speed);
+		const { end, character } = characterAt(target, from_index);
+		const char_delay = getCharDelay(character, speed);
 
 		safeTimeout(() => {
-			displayed = target.slice(0, from_index + 1);
-			typeText(target, from_index + 1, onDone);
+			displayed = target.slice(0, end);
+			typeText(target, end, onDone);
 		}, char_delay);
 	}
 
@@ -151,7 +171,7 @@
 		const char_delay = delete_speed * (0.8 + Math.random() * 0.4);
 
 		safeTimeout(() => {
-			displayed = displayed.slice(0, -1);
+			displayed = displayed.slice(0, characterAt(displayed, displayed.length - 1).start);
 			deleteText(to_length, onDone);
 		}, char_delay);
 	}
@@ -213,8 +233,10 @@
 		is_typing = false;
 
 		if (prefers_reduced_motion) {
-			// Show full text immediately for reduced motion
+			// Show full text immediately for reduced motion. It still starts before it
+			// completes, so a handler pairing the two isn't left waiting for a start.
 			displayed = texts[0] || '';
+			onstart?.();
 			oncomplete?.();
 			return;
 		}
@@ -237,13 +259,17 @@
 		return () => mql.removeEventListener('change', handleChange);
 	});
 
-	// Start/restart animation when text changes or reduced motion changes
+	// Start/restart animation when the text, the start delay or reduced motion
+	// changes
 	$effect(() => {
 		// Subscribe to reactive dependencies
 		const _texts = texts;
 		const _reduced = prefers_reduced_motion;
+		const _delay = delay;
 
-		startAnimation();
+		// Untracked: under reduced motion it calls `oncomplete` right here, and a
+		// handler that reads state would otherwise make this effect rerun forever.
+		untrack(startAnimation);
 
 		return () => {
 			clearAllTimeouts();

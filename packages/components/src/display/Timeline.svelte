@@ -17,12 +17,35 @@
 		/** Registers a new item with the timeline and returns its index */
 		register: () => number;
 	}
+
+	const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+	/**
+	 * A string date is read only in the ISO format, the one every browser parses alike:
+	 * Chrome reads a looser string like "Jan 10" by inventing the year 2001 where Firefox
+	 * and Safari refuse it, so anything else is shown as given. A date-only ISO string
+	 * names a calendar day, so it is read in local time: `new Date('2024-03-15')` is UTC
+	 * midnight, the day before anywhere west of Greenwich.
+	 */
+	function parseDateString(value: string): Date | undefined {
+		const day = ISO_DAY.exec(value);
+		if (day) return new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3]));
+		if (/^\d{4}-\d{2}-\d{2}T/.test(value)) return new Date(value);
+		return undefined;
+	}
 </script>
 
 <script lang="ts">
 	import { intersectionObserver, ripple } from '@delightstack/utilities';
 	import { scrollbar } from '../actions/scrollbar.js';
-	import { getContext, setContext, untrack, type Component, type Snippet } from 'svelte';
+	import {
+		getContext,
+		setContext,
+		tick,
+		untrack,
+		type Component,
+		type Snippet,
+	} from 'svelte';
 	import { fade, type TransitionConfig } from 'svelte/transition';
 	import { backOut } from 'svelte/easing';
 	import Button from './../actions/Button.svelte';
@@ -282,11 +305,15 @@
 	/* ------------------------------------------------------------------ */
 	/*  Date formatting                                                    */
 	/* ------------------------------------------------------------------ */
+	const parsed_date = $derived(
+		!date ? undefined : typeof date === 'string' ? parseDateString(date) : date,
+	);
+
 	const formatted_date = $derived.by(() => {
-		if (!date) return '';
-		const d = typeof date === 'string' ? new Date(date) : date;
-		if (isNaN(d.getTime())) return typeof date === 'string' ? date : '';
-		return d.toLocaleDateString(undefined, {
+		if (!parsed_date || isNaN(parsed_date.getTime())) {
+			return typeof date === 'string' ? date : '';
+		}
+		return parsed_date.toLocaleDateString(undefined, {
 			year: 'numeric',
 			month: 'short',
 			day: 'numeric',
@@ -294,10 +321,10 @@
 	});
 
 	const iso_date = $derived.by(() => {
-		if (!date) return '';
-		const d = typeof date === 'string' ? new Date(date) : date;
-		if (isNaN(d.getTime())) return '';
-		return d.toISOString();
+		// A calendar day stays a day: the attribute takes the date-only string itself
+		if (typeof date === 'string' && ISO_DAY.test(date)) return date;
+		if (!parsed_date || isNaN(parsed_date.getTime())) return '';
+		return parsed_date.toISOString();
 	});
 
 	/* ------------------------------------------------------------------ */
@@ -339,14 +366,33 @@
 	/*  Horizontal scroll: chevron next/prev buttons                       */
 	/* ------------------------------------------------------------------ */
 	let scroll_el = $state<HTMLElement | undefined>(undefined);
+	let wrap_el = $state<HTMLDivElement | undefined>(undefined);
 	let can_scroll_prev = $state(false);
 	let can_scroll_next = $state(false);
 
+	/** The focusable button inside a nav Button (the class sits on its wrapper). */
+	function navButton(which: 'prev' | 'next') {
+		const host = wrap_el?.querySelector<HTMLElement>(`.timeline-nav-${which}`);
+		return host?.matches('button') ? host : host?.querySelector<HTMLElement>('button');
+	}
+
 	function updateScrollState() {
 		if (!scroll_el) return;
-		can_scroll_prev = scroll_el.scrollLeft > 4;
-		can_scroll_next =
-			scroll_el.scrollLeft + scroll_el.clientWidth < scroll_el.scrollWidth - 4;
+		const prev = scroll_el.scrollLeft > 4;
+		const next = scroll_el.scrollLeft + scroll_el.clientWidth < scroll_el.scrollWidth - 4;
+		// The button that can scroll no further goes away. Focused, it hands the focus to
+		// the other one, which the same scroll has just shown: removed with the focus, it
+		// dropped a keyboard user to <body>.
+		const active = document.activeElement;
+		const hand_over =
+			!next && active && navButton('next')?.contains(active)
+				? 'prev'
+				: !prev && active && navButton('prev')?.contains(active)
+					? 'next'
+					: null;
+		can_scroll_prev = prev;
+		can_scroll_next = next;
+		if (hand_over) tick().then(() => navButton(hand_over)?.focus());
 	}
 
 	function scrollNext() {
@@ -530,7 +576,7 @@
 	</ol>
 {:else if horizontal}
 	<!-- Horizontal timeline container with chevron next/prev controls -->
-	<div class={['wrap', class_name].filter(Boolean).join(' ')} {id}>
+	<div class={['wrap', class_name].filter(Boolean).join(' ')} {id} bind:this={wrap_el}>
 		{#if can_scroll_prev}
 			<Button
 				icon
@@ -1056,17 +1102,19 @@
 	}
 
 	/* Hovering the step leans its marker in and deepens its title. */
-	.lead.interactive:hover .node {
-		--node-scale: 1.1;
-		box-shadow: 0 0 0 6px rgb(from var(--accent) r g b / 0.18);
-		transition: scale 320ms var(--ease-spring, cubic-bezier(0.34, 1.56, 0.64, 1));
-	}
-	.item.active .lead.interactive:hover .node {
-		box-shadow: 0 0 0 6px rgb(from var(--accent) r g b / 0.34);
-	}
-	.lead.interactive:hover .title {
-		color: var(--color-text-active, var(--color-text, #1a1a1a));
-		transition: none;
+	@media (hover: hover) {
+		.lead.interactive:hover .node {
+			--node-scale: 1.1;
+			box-shadow: 0 0 0 6px rgb(from var(--accent) r g b / 0.18);
+			transition: scale 320ms var(--ease-spring, cubic-bezier(0.34, 1.56, 0.64, 1));
+		}
+		.item.active .lead.interactive:hover .node {
+			box-shadow: 0 0 0 6px rgb(from var(--accent) r g b / 0.34);
+		}
+		.lead.interactive:hover .title {
+			color: var(--color-text-active, var(--color-text, #1a1a1a));
+			transition: none;
+		}
 	}
 
 	/* Shown in place of the load-more sentinel after onloadmore rejects */
@@ -1114,9 +1162,11 @@
 	.item.horizontal .content::before {
 		inset: -0.3rem -0.7rem;
 	}
-	.lead.interactive:hover .content::before {
-		background: rgb(from var(--color-text, #333) r g b / 0.06);
-		transition: none;
+	@media (hover: hover) {
+		.lead.interactive:hover .content::before {
+			background: rgb(from var(--color-text, #333) r g b / 0.06);
+			transition: none;
+		}
 	}
 
 	/* The ripple panel — the same rounded footprint as the tint, sitting on top

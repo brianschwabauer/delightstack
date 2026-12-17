@@ -11,7 +11,8 @@
 	 * arrow/Enter/Escape keys, 300ms debounce for async results, and a loading row.
 	 */
 	import type { Column, CellOption, CellEditorContext } from './Table.svelte';
-	import { onMount, onDestroy, tick, untrack } from 'svelte';
+	import { flushSync, onMount, onDestroy, tick, untrack } from 'svelte';
+	import { ripple } from '@delightstack/utilities';
 	import List from './List.svelte';
 	import ListItem from './ListItem.svelte';
 
@@ -118,7 +119,16 @@
 	const initialValue = untrack(() => value);
 	let customDraft = $state<unknown>(initialValue);
 	let localError = $state<string | null>(null);
-	let committed = false; // synchronous guard against double-commit on exit/destroy
+	// The cell's value as far as this editor knows: the value it opened with, then
+	// each value it commits. A draft equal to it commits nothing, so a blur or
+	// teardown after Enter doesn't commit twice, and Escape returns to it. The
+	// editor stays mounted after a commit that doesn't move the active cell (Enter
+	// on the last row, ↑ on the first), and a later edit there must still commit.
+	let baseline_text = initialText;
+	let baseline_value = initialValue;
+	// A commit is waiting on (possibly async) validation: another commit (a blur or
+	// a second Enter meanwhile) must not run beside it.
+	let committing = false;
 	let inputEl = $state<HTMLInputElement | undefined>(undefined);
 	let boolEl = $state<HTMLButtonElement | undefined>(undefined);
 	let rootEl = $state<HTMLDivElement | undefined>(undefined);
@@ -192,7 +202,7 @@
 		if (!ac_open) return;
 		if (isSelect) {
 			const cur = opts.findIndex(
-				(o) => (o.label ?? o.value) === initialText || o.value === initialText,
+				(o) => (o.label ?? o.value) === baseline_text || o.value === baseline_text,
 			);
 			ac_highlighted = cur >= 0 ? cur : opts.findIndex((o) => !o.disabled);
 		} else {
@@ -294,48 +304,44 @@
 
 	// ---- Commit ----
 	async function tryCommit(): Promise<boolean> {
-		if (committed || isBoolean) return true;
+		if (committing) return false;
+		if (isBoolean) return true;
 		if (customEditor) return commitCustom();
 		const text = String(draft);
+		if (text === baseline_text) return true;
 		if (isSelect && !optionFor(text)) {
 			// Constrained: an unmatched value reverts rather than commits.
-			draft = initialText;
-			committed = true;
+			draft = baseline_text;
 			return true;
 		}
-		if (text === initialText) {
-			committed = true;
-			return true;
-		}
-		committed = true; // synchronous guard
+		committing = true; // synchronous guard
 		const parsed =
 			selectedOption && (selectedOption.label ?? selectedOption.value) === text
 				? selectedOption.value
 				: parseValue(text);
 		const err = await runValidate(parsed);
+		committing = false;
 		if (err) {
-			committed = false;
 			localError = err;
 			return false;
 		}
+		baseline_text = text;
 		oncommit?.({ value: parsed });
 		return true;
 	}
 
 	/** Commit for a custom editor: the draft goes to validate/onedit unchanged */
 	async function commitCustom(): Promise<boolean> {
-		if (Object.is(customDraft, initialValue)) {
-			committed = true;
-			return true;
-		}
-		committed = true; // synchronous guard
+		if (Object.is(customDraft, baseline_value)) return true;
+		committing = true; // synchronous guard
 		const parsed = customDraft;
 		const err = await runValidate(parsed);
+		committing = false;
 		if (err) {
-			committed = false;
 			localError = err;
 			return false;
 		}
+		baseline_value = parsed;
 		oncommit?.({ value: parsed });
 		return true;
 	}
@@ -356,20 +362,18 @@
 
 	// `via` distinguishes how the option was chosen. Keyboard (Enter on the
 	// highlight) keeps the spreadsheet flow: commit and advance to the cell below.
-	// Pointer (click/tap) commits and CLOSES the edit — no advance, and definitely
-	// no next-cell menu popping open under the cursor.
+	// Pointer (click/tap) commits and stays in this cell with the menu closed — no
+	// advance, and no next-cell menu popping open under the cursor. Focus stays on
+	// the cell's input (the panel never takes it), so the keys carry on from here.
 	function selectOption(opt: CellOption, via: 'keyboard' | 'pointer' = 'keyboard') {
 		if (opt.disabled) return;
 		selectedOption = opt;
 		draft = opt.label ?? opt.value;
 		localError = null;
 		closeAutocomplete();
-		committed = false;
 		if (via === 'pointer') {
-			void (async () => {
-				const ok = await tryCommit();
-				if (ok) onexit?.();
-			})();
+			inputEl?.focus();
+			void tryCommit();
 		} else {
 			void commitAndNavigate('down');
 		}
@@ -385,8 +389,8 @@
 			closeAutocomplete();
 			return;
 		}
-		draft = isBoolean ? initialBool : initialText;
-		customDraft = initialValue;
+		draft = isBoolean ? initialBool : baseline_text;
+		customDraft = baseline_value;
 		localError = null;
 		selectedOption = null;
 	}
@@ -529,6 +533,7 @@
 		selectedOption = null;
 		onliveinput?.({ value: isNumber ? parseValue(String(draft)) : draft });
 		if (!hasAutocomplete) return;
+		const was_open = ac_open;
 		ac_open = true;
 		if (isSelect) {
 			// Type-ahead: jump the highlight to the first option that starts with what
@@ -538,6 +543,9 @@
 				const i = ac_options.findIndex(
 					(o) => !o.disabled && (o.label ?? o.value).toLowerCase().startsWith(q),
 				);
+				// Opening parks the highlight on the current value (the effect above).
+				// Let that run first, or it would replace the type-ahead pick.
+				if (!was_open) flushSync();
 				if (i >= 0) ac_highlighted = i;
 			}
 			return;
@@ -565,6 +573,15 @@
 			await tick();
 			if (isBoolean) {
 				boolEl?.focus();
+			} else if (customEditor) {
+				// The custom editor's own control, as the built-in input is focused below:
+				// otherwise the keys stay on the table, and a commit that moves down
+				// leaves focus on the page.
+				rootEl
+					?.querySelector<HTMLElement>(
+						'input, select, textarea, button, [contenteditable], [tabindex]:not([tabindex="-1"])',
+					)
+					?.focus();
 			} else {
 				inputEl?.focus();
 				try {
@@ -579,7 +596,7 @@
 
 	onDestroy(() => {
 		clearTimeout(ac_debounce);
-		if (!committed && !isBoolean) void tryCommit();
+		if (!isBoolean) void tryCommit();
 	});
 
 	const editorCtx = $derived<CellEditorContext<T>>({
@@ -637,14 +654,19 @@
 				e.stopPropagation();
 				toggleBoolean();
 			}}
-			onkeydown={handleBooleanKeydown}>
+			onkeydown={handleBooleanKeydown}
+			{@attach ripple({ centered: true, opacity: 0.15 })}>
 			{@render checkmark(draft as boolean)}
 		</button>
 	{:else}
 		<input
 			class="cell-input"
 			type={isDate ? 'date' : 'text'}
-			inputmode={isNumber ? 'decimal' : undefined}
+			inputmode={/* A number column takes negatives, and iOS's decimal pad has no
+				minus key: the text keyboard, whose number row has one. */
+			isNumber ? 'text' : undefined}
+			enterkeyhint="done"
+			autocomplete={hasAutocomplete ? 'off' : undefined}
 			role={hasAutocomplete ? 'combobox' : undefined}
 			aria-expanded={hasAutocomplete ? ac_open : undefined}
 			aria-controls={hasAutocomplete ? `${uid}-cell-listbox` : undefined}
@@ -825,9 +847,36 @@
 		border: none;
 		background: transparent;
 		cursor: pointer;
+		-webkit-tap-highlight-color: transparent;
+		/* Keeps the ripple (z-index -1) inside the cell, under the box */
+		isolation: isolate;
 
 		&:focus-visible {
 			outline: none;
+		}
+
+		/* A round halo behind the box on hover, and a press, as on the Checkbox
+		   component (and Table's boolean cells) */
+		.checkmark {
+			padding: 6px;
+			margin: -6px;
+			border-radius: 50%;
+			transition:
+				transform 150ms ease,
+				background-color 200ms ease;
+		}
+		@media (hover: hover) {
+			&:hover .checkmark {
+				background: color-mix(in srgb, var(--color-text, currentColor) 12%, transparent);
+				transition: transform 150ms ease;
+			}
+			&:hover .checkmark.checked {
+				background: color-mix(in srgb, var(--color-action, #1976d2) 16%, transparent);
+			}
+		}
+		&:active .checkmark {
+			transform: translateY(3px) scale(0.9);
+			transition: transform 80ms ease;
 		}
 	}
 

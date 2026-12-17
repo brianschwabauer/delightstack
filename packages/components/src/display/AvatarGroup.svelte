@@ -10,8 +10,9 @@
 </script>
 
 <script lang="ts">
+	import { flushSync } from 'svelte';
 	import Avatar from './Avatar.svelte';
-	import { tooltip } from '@delightstack/utilities';
+	import { ripple, tooltip } from '@delightstack/utilities';
 	import { scale } from 'svelte/transition';
 	import { backOut, cubicOut } from 'svelte/easing';
 
@@ -82,6 +83,7 @@
 	};
 
 	let is_expanded = $state(false);
+	let group_el = $state<HTMLDivElement | undefined>(undefined);
 
 	const avatar_size = $derived(size_map[size] || 32);
 	const overlap_px = $derived(Math.round(avatar_size * overlap));
@@ -95,17 +97,40 @@
 		onclick?.({ avatar, index });
 	}
 
-	function handleOverflowClick() {
+	function handleOverflowClick(e: Event) {
+		const overflow_el = e.currentTarget as HTMLElement;
+		const shown = visible_avatars.length;
+		const had_focus = overflow_el === document.activeElement;
 		if (expandable) {
 			is_expanded = !is_expanded;
 		}
 		onoverflowclick?.({ remaining: remaining_avatars });
+		if (had_focus) keepFocus(overflow_el, shown);
+	}
+
+	/**
+	 * Revealing every avatar removes the "+N" button, and with it the focus, which
+	 * dropped on the page. Focus goes to the first revealed avatar when it can take
+	 * focus (a link or a button), else to the group itself.
+	 */
+	function keepFocus(overflow_el: HTMLElement, shown: number) {
+		flushSync();
+		if (!group_el || overflow_el.isConnected) return;
+		const active = document.activeElement;
+		if (active && active !== document.body) return;
+		const revealed = group_el.querySelectorAll(
+			':scope > .wrapper:not(.overflow-wrapper)',
+		)[shown];
+		const target = revealed?.querySelector<HTMLElement>('a[href], [tabindex="0"]');
+		if (target) return target.focus();
+		group_el.tabIndex = -1;
+		group_el.focus();
 	}
 
 	function handleOverflowKeyDown(e: KeyboardEvent) {
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
-			handleOverflowClick();
+			handleOverflowClick(e);
 		}
 	}
 </script>
@@ -118,7 +143,8 @@
 	style:--ring-color={ring_color}
 	style:--overflow-font={font_map[size] || '0.625rem'}
 	role="group"
-	aria-label="Avatar group">
+	aria-label="Avatar group"
+	bind:this={group_el}>
 	{#if skeleton}
 		{#each { length: skeleton_count } as _, i}
 			<!-- --shimmer-delay inherits down to the Avatar skeleton's animating
@@ -152,7 +178,7 @@
 					easing: cubicOut,
 				}}>
 				{#if avatar.href}
-					<a href={avatar.href} aria-label={avatar.name}>
+					<a href={avatar.href} aria-label={avatar.name} {@attach ripple({ zIndex: 1 })}>
 						<Avatar
 							src={avatar.src}
 							name={avatar.name}
@@ -188,7 +214,8 @@
 					tabindex={expandable || onoverflowclick ? 0 : undefined}
 					aria-label={`${overflow_count} more avatars`}
 					onclick={expandable || onoverflowclick ? handleOverflowClick : undefined}
-					onkeydown={expandable || onoverflowclick ? handleOverflowKeyDown : undefined}>
+					onkeydown={expandable || onoverflowclick ? handleOverflowKeyDown : undefined}
+					{@attach ripple({ enabled: expandable || !!onoverflowclick, zIndex: 1 })}>
 					<span class="count">+{overflow_count}</span>
 				</div>
 			</div>
@@ -238,19 +265,23 @@
 			--avatar-content-shift: calc(var(--overlap) / 2 + 1px);
 
 			/* Lifted on top: re-center in the full circle. */
-			&:hover {
-				--avatar-content-shift: 0px;
+			@media (hover: hover) {
+				&:hover {
+					--avatar-content-shift: 0px;
+				}
 			}
 		}
 
-		&:hover {
-			z-index: 100;
-			transform: translateY(-4px) scale(1.06);
-			filter: drop-shadow(0 6px 14px light-dark(rgb(0 0 0 / 0.18), transparent));
-			transition:
-				transform 250ms var(--ease-out-strong, cubic-bezier(0.22, 1, 0.36, 1)),
-				filter 250ms ease,
-				z-index 0s 0s;
+		@media (hover: hover) {
+			&:hover {
+				z-index: 100;
+				transform: translateY(-4px) scale(1.06);
+				filter: drop-shadow(0 6px 14px light-dark(rgb(0 0 0 / 0.18), transparent));
+				transition:
+					transform 250ms var(--ease-out-strong, cubic-bezier(0.22, 1, 0.36, 1)),
+					filter 250ms ease,
+					z-index 0s 0s;
+			}
 		}
 
 		&.interactive {
@@ -263,6 +294,13 @@
 		text-decoration: none;
 		border-radius: var(--radius-full, 9999px);
 		outline: none;
+		/* Holds the ripple */
+		position: relative;
+		transition: transform 150ms ease;
+
+		&:active {
+			transform: scale(0.97);
+		}
 
 		&:focus-visible {
 			box-shadow:
@@ -293,18 +331,29 @@
 			translate: var(--avatar-content-shift, 0px) 0;
 		}
 		outline: none;
-		transition: background 150ms ease;
+		/* Holds the ripple */
+		position: relative;
+		transition:
+			background 150ms ease,
+			transform 150ms ease;
 
 		&[role='button'] {
 			cursor: pointer;
 
-			&:hover {
-				background: light-dark(
-					var(--color-border, #c4c9d0),
-					var(--color-border, #5b6577)
-				);
-				/* Snap the tint in on hover; the base rule eases it back out on leave. */
-				transition: none;
+			&:active {
+				transform: scale(0.95);
+			}
+
+			@media (hover: hover) {
+				&:hover {
+					background: light-dark(
+						var(--color-border, #c4c9d0),
+						var(--color-border, #5b6577)
+					);
+					/* Snap the tint in on hover; the base rule eases it back out on leave.
+					   The press keeps its ease. */
+					transition: transform 150ms ease;
+				}
 			}
 
 			&:focus-visible {

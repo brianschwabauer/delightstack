@@ -13,6 +13,7 @@
 	 */
 
 	import { renderDiffHTML, type DiffOp } from '@delightstack/diff';
+	import { ripple } from '@delightstack/utilities';
 	import {
 		buildDiffModel,
 		hunksFromText,
@@ -380,7 +381,7 @@
 					{#if section.kind === 'collapsed' && !expanded.has(first)}
 						<tr class="gap">
 							<td colspan={columns}>
-								<button type="button" onclick={() => expand(first)}>
+								<button type="button" onclick={() => expand(first)} {@attach ripple()}>
 									Show {section.count} unchanged {section.count === 1 ? 'line' : 'lines'}
 								</button>
 							</td>
@@ -582,7 +583,10 @@
 
 		:global(.line) {
 			white-space: pre-wrap;
-			overflow-wrap: break-word;
+			/* anywhere, not break-word: the table sizes its columns by min-content,
+			   which break-word leaves at the longest token, so one long URL widened
+			   the whole table past the wrap. */
+			overflow-wrap: anywhere;
 		}
 	}
 
@@ -689,6 +693,9 @@
 		font-family: var(--font-sans, system-ui, sans-serif);
 		text-align: start;
 		cursor: pointer;
+		/* Holds the ripple above the row's fill */
+		position: relative;
+		isolation: isolate;
 
 		/* An unfold glyph, so the bar reads as something that opens. */
 		&::before {
@@ -708,8 +715,16 @@
 			background-color 250ms,
 			color 250ms;
 
-		&:hover {
-			background: var(--color-bg-active, transparent);
+		@media (hover: hover) {
+			&:hover {
+				background: var(--color-bg-active, transparent);
+				color: var(--color-text, currentcolor);
+				transition: none;
+			}
+		}
+
+		&:active {
+			background: color-mix(in oklch, currentcolor 10%, transparent);
 			color: var(--color-text, currentcolor);
 			transition: none;
 		}
