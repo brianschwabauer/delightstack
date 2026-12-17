@@ -12,6 +12,7 @@ const REQUIRED_EVENTS: Stripe.WebhookEndpointCreateParams.EnabledEvent[] = [
 	'invoice.payment_failed',
 	'invoice.finalized',
 	'checkout.session.completed',
+	'checkout.session.async_payment_succeeded',
 	'customer.created',
 	'customer.updated',
 	'payment_method.attached',

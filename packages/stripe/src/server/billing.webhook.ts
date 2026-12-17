@@ -197,6 +197,31 @@ export async function handleWebhook(
 	}
 
 	// Dispatch event
+
+	/**
+	 * One-time plan purchase: the checkout route stamped plan_id metadata. The
+	 * package can't know what the purchase grants; the app applies it in the
+	 * onOneTimePurchase hook (credit, timed pass, entitlement, ...).
+	 */
+	const grantOneTimePurchase = async (session: Stripe.Checkout.Session) => {
+		if (!session.customer) return;
+		const plan_id = session.metadata?.plan_id;
+		const plan = plan_id ? config.plans?.find((p) => p.id === plan_id) : undefined;
+		if (!plan || !config.hooks?.onOneTimePurchase) return;
+		const customer_id = extractCustomerId(session.customer);
+		const org_id = await resolveOrgIdFromCustomer(stripe, customer_id);
+		await config.hooks.onOneTimePurchase({
+			customer_id,
+			org_id: org_id ?? null,
+			plan_id: plan.id,
+			amount: session.amount_total ?? plan.amount,
+			currency: session.currency ?? plan.currency ?? 'usd',
+			checkout_session_id: session.id,
+			event_id: stripe_event.id,
+			event,
+		});
+	};
+
 	switch (stripe_event.type) {
 		case 'customer.subscription.created':
 		case 'customer.subscription.updated':
@@ -305,27 +330,21 @@ export async function handleWebhook(
 					},
 					{ event, event_id: stripe_event.id, known },
 				);
-			} else if (session.mode === 'payment' && session.customer) {
-				// One-time plan purchase — the checkout route stamped plan_id metadata.
-				// The package can't know what the purchase grants; the app applies it
-				// in the onOneTimePurchase hook (credit, timed pass, entitlement, ...).
-				const plan_id = session.metadata?.plan_id;
-				const plan = plan_id ? config.plans?.find((p) => p.id === plan_id) : undefined;
-				if (plan && config.hooks?.onOneTimePurchase) {
-					const customer_id = extractCustomerId(session.customer);
-					const org_id = await resolveOrgIdFromCustomer(stripe, customer_id);
-					await config.hooks.onOneTimePurchase({
-						customer_id,
-						org_id: org_id ?? null,
-						plan_id: plan.id,
-						amount: session.amount_total ?? plan.amount,
-						currency: session.currency ?? plan.currency ?? 'usd',
-						checkout_session_id: session.id,
-						event_id: stripe_event.id,
-						event,
-					});
-				}
+			} else if (
+				session.mode === 'payment' &&
+				(session.payment_status === 'paid' || session.payment_status === 'no_payment_required')
+			) {
+				// A delayed method (bank debit, ...) completes checkout before the money
+				// arrives: payment_status is 'unpaid' then, and the grant waits for
+				// checkout.session.async_payment_succeeded below.
+				await grantOneTimePurchase(session);
 			}
+			break;
+		}
+
+		case 'checkout.session.async_payment_succeeded': {
+			const session = stripe_event.data.object as Stripe.Checkout.Session;
+			if (session.mode === 'payment') await grantOneTimePurchase(session);
 			break;
 		}
 

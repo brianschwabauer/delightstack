@@ -137,6 +137,10 @@ Set `webhook_secret` to the endpoint's signing secret from the Stripe dashboard.
 registered on the first signed webhook, and each isolate keeps the secret it got. Signatures are
 checked with `constructEventAsync` and Web Crypto, which is what Cloudflare Workers supports.
 
+A production endpoint you register yourself needs `checkout.session.async_payment_succeeded`
+along with the subscription, invoice and checkout events: a one-time purchase paid by a delayed
+method (a bank debit) is granted from that event, once the money arrives.
+
 ## How plan bits are written
 
 A subscription sync writes the org's `plan` integer through the auth RPC. The package owns only

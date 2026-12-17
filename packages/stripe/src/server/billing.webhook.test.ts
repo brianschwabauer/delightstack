@@ -594,6 +594,7 @@ describe('one-time purchases (checkout.session.completed, mode payment)', () => 
 		const stripe_event = makeStripeEvent('checkout.session.completed', {
 			id: 'cs_1',
 			mode: 'payment',
+			payment_status: 'paid',
 			customer: 'cus_1',
 			metadata: { plan_id: 'lifetime' },
 			amount_total: 10000,
@@ -613,6 +614,41 @@ describe('one-time purchases (checkout.session.completed, mode payment)', () => 
 				checkout_session_id: 'cs_1',
 				event_id: stripe_event.id,
 			}),
+		);
+	});
+
+	it('waits for a delayed payment to clear before granting', async () => {
+		const onOneTimePurchase = vi.fn();
+		const config = makeConfig({
+			plans: [{ id: 'lifetime', name: 'Lifetime', lookup_key: 'lifetime_once', amount: 10000 }],
+			hooks: { onOneTimePurchase },
+		});
+		const session = {
+			id: 'cs_ach',
+			mode: 'payment',
+			customer: 'cus_1',
+			metadata: { plan_id: 'lifetime' },
+			amount_total: 10000,
+			currency: 'usd',
+		};
+		// A bank debit completes checkout before the money arrives.
+		signEvent(
+			makeStripeEvent('checkout.session.completed', { ...session, payment_status: 'unpaid' }),
+		);
+		await handleWebhook(makeRequestEvent(), config, {});
+		expect(onOneTimePurchase).not.toHaveBeenCalled();
+
+		// Stripe never sends a success event for a failed debit.
+		signEvent(
+			makeStripeEvent('checkout.session.async_payment_succeeded', {
+				...session,
+				payment_status: 'paid',
+			}),
+		);
+		await handleWebhook(makeRequestEvent(), config, {});
+		expect(onOneTimePurchase).toHaveBeenCalledOnce();
+		expect(onOneTimePurchase).toHaveBeenCalledWith(
+			expect.objectContaining({ plan_id: 'lifetime', checkout_session_id: 'cs_ach' }),
 		);
 	});
 
