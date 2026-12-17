@@ -1,5 +1,13 @@
 # @delightstack/ai
 
+## 1.2.4
+
+### Patch Changes
+
+- Updated dependencies [de45a71]
+  - @delightstack/database@3.2.3
+  - @delightstack/websocket@2.4.3
+
 ## 1.2.3
 
 ### Patch Changes

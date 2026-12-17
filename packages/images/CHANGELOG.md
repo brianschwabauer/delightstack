@@ -1,5 +1,12 @@
 # @delightstack/images
 
+## 1.2.7
+
+### Patch Changes
+
+- Updated dependencies [de45a71]
+  - @delightstack/database@3.2.3
+
 ## 1.2.6
 
 ### Patch Changes
