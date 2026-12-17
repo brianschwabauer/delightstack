@@ -21,6 +21,8 @@ const mounted: Array<Record<string, unknown>> = [];
 afterEach(() => {
 	for (const instance of mounted.splice(0)) unmount(instance);
 	document.body.innerHTML = '';
+	// A click stores the chosen theme, which the next toggle would start on
+	globalThis.localStorage?.clear();
 });
 
 function render(props: Record<string, unknown>) {
