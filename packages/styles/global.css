@@ -94,9 +94,9 @@
 	body {
 		background-color: var(--color-bg);
 		color: var(--color-text);
-		accent-color: var(--color-bg-active, var(--color-action));
+		accent-color: var(--color-action);
 		caret-color: currentColor;
-		font-family: var(--font-serif);
+		font-family: var(--font-sans);
 		font-size: var(--text-base);
 		font-weight: var(--font-weight-normal);
 		font-optical-sizing: auto;
@@ -128,6 +128,13 @@
 	strong {
 		font-weight: var(--font-weight-bold);
 	}
+	h1,
+	h2,
+	h3,
+	h4 {
+		font-family: var(--font-display, inherit);
+		text-wrap: balance;
+	}
 
 	h1 {
 		font-size: var(--text-3xl);
@@ -147,7 +154,7 @@
 	}
 	small {
 		font-size: 0.75em;
-		color: var(--color-text-disabled);
+		color: var(--color-text-muted);
 	}
 	a {
 		text-decoration: none;
@@ -158,11 +165,11 @@
 	   One pixel of --color-border measures 1.7:1 against the light page and 1.6:1
 	   against a warmer one, so the previous ring — outline: none plus a 1px
 	   box-shadow — was a suppression with a decoration in place of a
-	   replacement. --color-action is the ring every component that has an opinion
+	   replacement. --focus-ring-color is the ring every component that has an opinion
 	   already draws, and it clears 4.8:1 in both schemes. An outline rather than a
 	   box-shadow so it survives overflow: hidden and follows border-radius. */
 	*:focus-visible {
-		outline: 2px solid var(--color-action);
+		outline: 2px solid var(--focus-ring-color);
 		outline-offset: 1px;
 	}
 }
@@ -173,7 +180,8 @@
 	   squashed to --press-scale-y. Set either on the element to tune it. The
 	   width is measured against the nearest inline-size container (100cqi), so
 	   the parent needs container-type: inline-size with the element filling
-	   it; without one the window is used and the element barely narrows. An
+	   it; without one the window is used and the element barely narrows. For
+	   something taller than a row use Card, or raise --press-scale-y. An
 	   element with a `transition` of its own adds `translate 200ms ease, scale
 	   200ms ease` to it. */
 	.press {
@@ -184,36 +192,6 @@
 			translate: 0 2px;
 			scale: clamp(0.9, 1 - tan(atan2(var(--press-shrink, 20px), 100cqi)), 1)
 				var(--press-scale-y, 0.85);
-		}
-	}
-
-	*.loading {
-		position: relative;
-		pointer-events: none;
-		> * {
-			opacity: 0.5 !important;
-		}
-		&:after {
-			animation: spinAround 500ms infinite linear;
-			border: 2px solid var(--color-text);
-			border-radius: var(--radius-full);
-			border-right-color: transparent;
-			border-top-color: transparent;
-			content: '';
-			display: block;
-			height: 1em;
-			position: relative;
-			width: 1em;
-			position: absolute;
-			top: calc(50% - var(--loading-size, 5rem) / 2);
-			left: calc(50% - var(--loading-size, 5rem) / 2);
-			width: var(--loading-size, 5rem);
-			height: var(--loading-size, 5rem);
-			border-width: 0.2rem;
-			border-color: var(--loading-bg, var(--color-text));
-			border-right-color: transparent;
-			border-top-color: transparent;
-			z-index: 3;
 		}
 	}
 }
@@ -249,15 +227,5 @@
 .mobile-hidden {
 	@media (max-width: 767px) {
 		display: none !important;
-	}
-}
-
-@keyframes spinAround {
-	from {
-		transform: rotate(0deg);
-	}
-
-	to {
-		transform: rotate(359deg);
 	}
 }

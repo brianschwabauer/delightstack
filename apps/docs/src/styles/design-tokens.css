@@ -135,16 +135,6 @@ code {
 	-moz-tab-size: 2;
 }
 
-/* Keyframes needed by some components */
-@keyframes spinAround {
-	from {
-		transform: rotate(0deg);
-	}
-	to {
-		transform: rotate(359deg);
-	}
-}
-
 /*
  * Props / options tables: keep the first column readable.
  *

@@ -56,18 +56,6 @@ html {
 	--color-bg-4: light-dark(var(--color-250), var(--color-750));
 	--color-bg-5: light-dark(var(--color-300), var(--color-700));
 	--color-bg-6: light-dark(var(--color-350), var(--color-650));
-	--color-bg-7: light-dark(var(--color-400), var(--color-600));
-	--color-bg-8: light-dark(var(--color-450), var(--color-550));
-	--color-bg-9: light-dark(var(--color-500), var(--color-500));
-	--color-bg-10: light-dark(var(--color-550), var(--color-450));
-	--color-bg-11: light-dark(var(--color-600), var(--color-400));
-	--color-bg-12: light-dark(var(--color-650), var(--color-350));
-	--color-bg-13: light-dark(var(--color-700), var(--color-300));
-	--color-bg-14: light-dark(var(--color-750), var(--color-250));
-	--color-bg-15: light-dark(var(--color-800), var(--color-200));
-	--color-bg-16: light-dark(var(--color-850), var(--color-150));
-	--color-bg-17: light-dark(var(--color-900), var(--color-100));
-	--color-bg-18: light-dark(var(--color-950), var(--color-50));
 
 	/* ============================================================
 	 * TIER 2 — SEMANTIC TOKENS (public API)
@@ -76,30 +64,40 @@ html {
 
 	/* --- Background & surface --- */
 	--color-bg: var(--color-bg-1); /* page background */
-	--color-bg-muted: var(--color-bg-3); /* recessed: wells, code blocks, tracks */
-	--color-bg-active: var(--color-bg-2); /* hover / selected surface */
+	/* The four of these are different colours in both schemes, on the page and on a
+	   raised surface alike: a well inside a card and a hovered row inside a menu
+	   both have to show. Dark mode only ever gets lighter from the page up:
+	   page 18% < surface 22.5% < hover 26% < well 28.5%. */
+	--color-bg-muted: light-dark(
+		var(--color-200),
+		oklch(from var(--color-neutral) 28.5% c h)
+	); /* recessed: wells, code blocks, tracks */
+	--color-bg-active: light-dark(
+		var(--color-150),
+		oklch(from var(--color-neutral) 26% c h)
+	); /* hover / selected surface */
 	--color-bg-disabled: var(--color-bg-0);
 	--color-surface: light-dark(
-		var(--color-bg-00),
-		var(--color-bg-3)
+		white,
+		oklch(from var(--color-neutral) 22.5% calc(c * 1.1) h)
 	); /* elevated: cards, popovers, modals */
 
 	/* --- Text --- */
 	--color-text: light-dark(
-		oklch(from var(--color-neutral) 37% min(0.06, c) h),
-		oklch(from var(--color-neutral) 86% min(0.06, c) h)
+		oklch(from var(--color-neutral) 27% min(0.06, c) h),
+		oklch(from var(--color-neutral) 93% min(0.06, c) h)
 	);
 	--color-text-muted: light-dark(
 		oklch(from var(--color-neutral) 51% min(0.06, c) h),
 		oklch(from var(--color-neutral) 70% min(0.06, c) h)
 	);
 	--color-text-disabled: light-dark(
-		oklch(from currentColor calc(l + 0.2) c h),
-		oklch(from currentColor calc(l - 0.2) c h)
+		oklch(from currentColor calc(l + 0.3) c h),
+		oklch(from currentColor calc(l - 0.27) c h)
 	);
 	--color-text-active: light-dark(
-		oklch(from currentColor calc(l - 0.3) c h),
-		oklch(from currentColor calc(l + 0.2) c h)
+		oklch(from currentColor calc(l - 0.2) c h),
+		oklch(from currentColor calc(l + 0.13) c h)
 	);
 
 	/* --- Border --- */
@@ -124,10 +122,24 @@ html {
 		oklch(from currentColor 60% min(c, 0.12) h)
 	);
 
-	/* --- Action (primary interactive) --- */
+	/* --- Action (primary interactive) ---
+	   A filled button is the brand colour with a label that clears 4.5:1 on it. Most
+	   seeds get there by coming down to 50% lightness under a light label. A bright
+	   one (72% and up: amber, lime, gold, mint) can't, because at 50% it is a
+	   different colour, a brown or an olive, so it keeps its lightness and takes
+	   DARK ink instead. `clamp(0, (l - 0.72) * 1000, 1)` is that switch: 1 for a
+	   bright seed, 0 for the rest. */
 	--color-action: light-dark(
-		oklch(from var(--color-primary) clamp(0.3, l, 0.5) min(0.3, c) h),
-		oklch(from var(--color-primary) clamp(0.4, l, 0.5) min(0.3, c) h)
+		oklch(
+			from var(--color-primary)
+				calc(max(0.3, min(l, 0.5)) + clamp(0, (l - 0.72) * 1000, 1) * (min(l, 0.9) - 0.5))
+				min(0.3, c) h
+		),
+		oklch(
+			from var(--color-primary)
+				calc(max(0.4, min(l, 0.5)) + clamp(0, (l - 0.72) * 1000, 1) * (min(l, 0.9) - 0.5))
+				min(0.3, c) h
+		)
 	);
 	/* Disabled fills drain toward the page (low chroma, low contrast with it)
 	   — a brighter, still-saturated fill read as MORE active than the enabled
@@ -143,25 +155,23 @@ html {
 		oklch(from var(--color-action) calc(l - 0.06) calc(c + 0.02) h),
 		oklch(from var(--color-action) calc(l + 0.04) calc(c + 0.02) h)
 	);
-	--color-action-text: light-dark(
-		oklch(from var(--color-primary) 96% min(0.05, c) h),
-		oklch(from var(--color-primary) 96% min(0.05, c) h)
+	--color-action-text: oklch(
+		from var(--color-primary) calc(0.96 - clamp(0, (l - 0.72) * 1000, 1) * 0.74)
+			min(0.05, c) h
 	);
 	--color-action-text-disabled: light-dark(
 		oklch(from var(--color-action) 0.52 min(calc(c * 0.35), 0.06) h),
 		oklch(from var(--color-action) 0.64 min(calc(c * 0.35), 0.06) h)
 	);
-	--color-action-text-active: light-dark(
-		oklch(from var(--color-primary) 100% min(0.03, c) h),
-		oklch(from var(--color-primary) 100% min(0.03, c) h)
+	--color-action-text-active: oklch(
+		from var(--color-primary) calc(1 - clamp(0, (l - 0.72) * 1000, 1) * 0.84) min(0.03, c)
+			h
 	);
 	/* Foreground variant — action used as TEXT or an ICON on a neutral surface
 	   (page/card), NOT as the paired background under --color-action-text.
-	   --color-action is a *surface* color: its lightness is clamped to a mid
-	   band (0.3–0.5 light, 0.4–0.5 dark — the ceiling keeps the light label on
-	   a filled button above 4.5:1), which reads fine as a fill under light
-	   text but can fall below the 4.5:1 text-contrast floor against the page
-	   background when the brand seed is dark. This lifts lightness into a legible
+	   --color-action is a *surface* color, picked to carry a label: against the
+	   page itself a dark one is too dim in dark mode and a bright one too pale in
+	   light mode. This moves lightness into a legible
 	   band — the same move the outline Button already applies to its own text —
 	   so action text/icons stay readable regardless of how dark --color-primary
 	   is. Use for text/icons and focus indicators (Input/Select focus borders);
@@ -171,7 +181,7 @@ html {
 		oklch(from var(--color-action) max(l, 0.65) c h)
 	);
 	/* The one colour every component's :focus-visible ring uses. */
-	--focus-ring-color: var(--color-action);
+	--focus-ring-color: var(--color-action-fg);
 
 	/* --- Accent (secondary interactive) ---
 	   An "ink" voice: near-black in light mode, near-white in dark, carrying
@@ -201,11 +211,6 @@ html {
 	--color-accent-text-active: light-dark(
 		oklch(from var(--color-secondary) 100% 0 h),
 		oklch(from var(--color-secondary) 12% min(0.02, c) h)
-	);
-	/* Foreground variant of accent — see --color-action-fg. */
-	--color-accent-fg: light-dark(
-		oklch(from var(--color-accent) min(l, 0.5) c h),
-		oklch(from var(--color-accent) max(l, 0.65) c h)
 	);
 
 	/* --- Feedback --- */
@@ -263,6 +268,16 @@ html {
 	);
 	--color-warning-text-active: oklch(from var(--color-warning) 0.16 0.04 h);
 
+	/* Information that is neither good nor bad news, and nothing to click: a note, a
+	   "new" badge, a moved line in a diff. A blue of its own, so it never reads as
+	   the brand's action colour. */
+	--color-info: light-dark(oklch(0.5 0.13 250), oklch(0.5 0.12 250));
+	--color-info-text: oklch(from var(--color-info) 97% 0.02 h);
+	--color-info-fg: light-dark(
+		oklch(from var(--color-info) min(l, 0.5) c h),
+		oklch(from var(--color-info) max(l, 0.7) c h)
+	);
+
 	/* Foreground variants of the three feedback colours — see --color-action-fg.
 	   The base tokens above are *surface* colours: as small text on the page they
 	   measure 3.8:1 (error), 2.1:1 (warning) and 3.4:1 (success) in light, under
@@ -287,13 +302,12 @@ html {
 	   Input). Mixed over --color-surface (white in light, the raised gray in
 	   dark) so in dark mode they lift ABOVE the page instead of sinking toward
 	   black. Mixed in OKLab, not OKLCH: OKLCH interpolates HUE, so a 16% amber
-	   over the brand-tinted dark surface came out teal.
-	   Informational surfaces use the brand action color — there is no
-	   separate "info" hue. */
+	   over the brand-tinted dark surface came out teal. */
 	--color-action-bg: color-mix(in oklab, var(--color-action) 14%, var(--color-surface));
 	--color-success-bg: color-mix(in oklab, var(--color-success) 14%, var(--color-surface));
 	--color-warning-bg: color-mix(in oklab, var(--color-warning) 16%, var(--color-surface));
 	--color-error-bg: color-mix(in oklab, var(--color-error) 14%, var(--color-surface));
+	--color-info-bg: color-mix(in oklab, var(--color-info) 14%, var(--color-surface));
 
 	/* --- Selected ---
 	   The one that's chosen: the option set in a ButtonGroup, an `active`
@@ -374,28 +388,25 @@ html {
 	 * ============================================================ */
 
 	/* Z-index layers */
-	--layer-base: 0;
-	--layer-dropdown: 100;
 	--layer-sticky: 200;
 	--layer-drawer: 300;
 	--layer-modal: 400;
 	--layer-popover: 500;
 	--layer-toast: 600;
 	--layer-tooltip: 700;
-	--layer-max: 2147483647;
 
 	/* Press depth — total width (in px) an element gives up while :active.
 	   Large pressables (table rows, list items, options…) convert this into an
 	   x-scale factor with `1 - tan(atan2(var(--press-shrink), 100cqi))`
 	   (tan∘atan2 is how CSS divides two lengths), so a full-page row's edges
 	   pull in by the same number of pixels as a small button's instead of by a
-	   fixed percentage of its own width. 12px ≈ the edge travel of a pressed
-	   Button. */
+	   fixed percentage of its own width. */
 	--press-shrink: 20px;
 	/* Vertical press ratio for those same large pressables. Heights are
 	   similar across rows/options/headers, so a fixed ratio IS consistent
 	   vertically — and it's the vertical squash that makes a press read as a
-	   press. 0.92 matches Button's press ratio (perspective 100px, z≈-8.8). */
+	   press. It is a ratio for things a row tall: 15% of a tall card is a lurch,
+	   so press a card by --press-shrink both ways instead. */
 	--press-scale-y: 0.85;
 
 	/* Border radius */
@@ -417,7 +428,9 @@ html {
 	/* Typography — families */
 	--font-sans:
 		system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, sans-serif;
-	--font-serif: 'Playfair Display', ui-serif, serif;
+	--font-serif: ui-serif, Georgia, Cambria, 'Times New Roman', serif;
+	/* --font-display is yours to set: h1–h4 use it when it exists, and the body
+	   font otherwise. */
 	--font-mono:
 		Dank Mono, Operator Mono, Inconsolata, Fira Mono, ui-monospace, SF Mono, Monaco,
 		Droid Sans Mono, Source Code Pro, monospace;
@@ -464,9 +477,6 @@ html {
 
 	/* Typography — letter spacing */
 	--tracking-tight: -0.02em;
-	--tracking-normal: 0;
-	--tracking-wide: 0.05em;
-	--tracking-wider: 0.15em;
 
 	/* Spacing */
 	--space-1: 0.25rem;
@@ -534,7 +544,6 @@ html {
 	--duration-fast: 100ms;
 	--duration-normal: 200ms;
 	--duration-slow: 300ms;
-	--duration-slower: 500ms;
 	/* One shimmer cycle for loading skeletons: the beam sweeps during the
 	   first ~55% of the cycle, then the skeleton rests until the next pass. */
 	--skeleton-duration: 2.4s;
@@ -552,12 +561,6 @@ html {
 	--ease-settle: cubic-bezier(0.2, 0.9, 0.25, 1); /* drag-and-drop settle */
 	--ease-in-out: cubic-bezier(0.76, 0, 0.24, 1);
 	--ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-
-	/* Breakpoints (page-level layout; components prefer container queries) */
-	--breakpoint-sm: 640px;
-	--breakpoint-md: 768px;
-	--breakpoint-lg: 1024px;
-	--breakpoint-xl: 1280px;
 
 	/* Shadows. Light mode only: tinted drop shadows. In dark mode every layer
 	   resolves to transparent — a dark shadow on a dark page blurs the edge
@@ -672,6 +675,33 @@ html {
 
 	@media (pointer: fine) {
 		scrollbar-gutter: stable;
+	}
+
+	/* 44px under a finger, whatever the size, the density or the `dense` prop:
+	   each ratio becomes "the ratio, or whatever makes 44px". `tan(atan2(44px,
+	   1em))` is 44px divided by the em, a plain number, and a control substitutes
+	   the variable on itself, so the em is its own font size. */
+	@media (pointer: coarse) {
+		--control-height-ratio: max(3, tan(atan2(44px, 1em)));
+		--control-height-ratio-dense: max(2.5, tan(atan2(44px, 1em)));
+	}
+}
+
+/* Density. `data-density="compact"` on <html>, or on any part of a page, makes
+ * every control in it smaller at once: 36px tall with 14px text (32px `dense`)
+ * instead of 48px with 16px. For tools people work in all day. */
+[data-density='compact'] {
+	--control-font-0: 0.75rem;
+	--control-font-1: 0.875rem;
+	--control-font-2: 1rem;
+	--control-font-3: 1.125rem;
+	--control-height-ratio: calc(18 / 7);
+	--control-height-ratio-dense: calc(16 / 7);
+	--control-height-ratio-comfortable: calc(20 / 7);
+	@media (pointer: coarse) {
+		--control-height-ratio: max(18 / 7, tan(atan2(44px, 1em)));
+		--control-height-ratio-dense: max(16 / 7, tan(atan2(44px, 1em)));
+		--control-height-ratio-comfortable: max(20 / 7, tan(atan2(44px, 1em)));
 	}
 }
 
