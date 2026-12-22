@@ -13,7 +13,6 @@ import {
 	capturesBeforeImage,
 	changeTriggerStatements,
 } from './schema.sql.js';
-import { prepareSql, SqlQueryFn } from './sql.helper.js';
 import { deepEqual } from 'fast-equals';
 import type { Database } from '../schema/schema.js';
 import type { CreateInput } from '../schema/table.js';
@@ -39,7 +38,12 @@ import {
 } from '../search/server/table_config.js';
 import { SEARCH_INDEX_FORMAT } from '../search/server/sqlite_store.js';
 import { fieldTokenLimit } from '../search/core/tokenizer.js';
-import { generateTimestampID, DelightError } from '@delightstack/utilities';
+import {
+	DelightError,
+	generateTimestampID,
+	prepareSql,
+	type SqlQueryFn,
+} from '@delightstack/utilities';
 
 interface Env {
 	DEV: boolean;

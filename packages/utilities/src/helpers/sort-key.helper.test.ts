@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { DelightError } from './error.helper.js';
-import { randomNumberGenerator } from './random.helper.js';
 import { generateSortKey } from './sort-key.helper.js';
 
 /** Asserts that every key is strictly greater than the one before it */
@@ -108,10 +107,11 @@ describe('generateSortKey', () => {
 	});
 
 	it('should stay ordered over 10,000 random insertions', () => {
-		let random = randomNumberGenerator();
+		// A seeded generator, so a failure is the same failure every run
+		let seed = 1;
 		const nextRandom = () => {
-			random = random.next();
-			return random.value;
+			seed = (seed * 48271) % 2147483647;
+			return seed / 2147483647;
 		};
 		const keys: string[] = [generateSortKey()];
 		for (let i = 0; i < 10_000; i++) {

@@ -1,6 +1,5 @@
 export * from './database.handler.js';
 export type * from '../contract.js';
-export * from './sql.helper.js';
 export { schemaSql } from './schema.sql.js';
 
 // Note: DatabaseServer is intentionally NOT re-exported from this barrel.

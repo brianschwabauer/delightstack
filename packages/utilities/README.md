@@ -112,6 +112,35 @@ is fine when a unique constraint or a tiebreaker (such as the row ID) settles th
 you need concurrent inserts to land in a stable distinct order, append your own jitter or fall back
 to comparing IDs.
 
+## Formatting
+
+```ts
+import { formatDate, relativeTime, formatBytes, plural } from '@delightstack/utilities';
+
+formatDate(invoice.due_at); // 'Nov 3, 2026'
+formatDate('2026-11-03', { month: 'long', day: 'numeric' }); // 'November 3', in every time zone
+relativeTime(message.sent_at); // 'just now', '5 minutes ago', 'yesterday', then the date
+relativeTime(message.sent_at, { style: 'narrow' }); // '5m ago'
+formatDuration(8_040_000); // '2h 14m', or '2:14:00' with { clock: true }
+formatBytes(1_572_864); // '1.5 MB'
+formatMoney(19.5); // '$19.50'; whole amounts drop the cents
+plural(3, 'file'); // '3 files'
+```
+
+`nowDate()` is a reactive date for keeping relative times fresh: `relativeTime(at, { now })`.
+Also here: `slugify`, `clamp`, `escapeHtml`.
+
+## Drag to reorder
+
+```svelte
+<ul {@attach sortable({ handle: '.grip', onsort: ({ from, to }) => move(from, to) })}>
+	{#each items as item (item.id)}<li>…</li>{/each}
+</ul>
+```
+
+Works for lists of uneven rows, rows of tiles and grids. Style the lifted item with
+`[data-dragging]`. It never moves elements itself: change your data in `onsort`.
+
 ## Documentation
 
 Full docs: <https://docs.thedelight.co>

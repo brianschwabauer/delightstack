@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { formatBytes } from '@delightstack/utilities';
 	import type { BlockProps } from '../../types/index.js';
 	import { icons } from '../../core/icons.js';
 	import MediaUploadFrame from './MediaUploadFrame.svelte';
@@ -17,18 +18,6 @@
 	};
 
 	let { attrs, editable, editor, delete_node }: BlockProps<FileAttrs> = $props();
-
-	function formatSize(bytes: number | null): string {
-		if (!bytes) return '';
-		const units = ['B', 'KB', 'MB', 'GB'];
-		let value = bytes;
-		let unit = 0;
-		while (value >= 1024 && unit < units.length - 1) {
-			value /= 1024;
-			unit++;
-		}
-		return `${value < 10 && unit > 0 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
-	}
 </script>
 
 <div class="file">
@@ -52,7 +41,7 @@
 			<span class="meta">
 				<span class="name">{attrs.name}</span>
 				{#if attrs.size}
-					<span class="size">{formatSize(attrs.size)}</span>
+					<span class="size">{formatBytes(attrs.size)}</span>
 				{/if}
 			</span>
 		</a>

@@ -6,7 +6,6 @@ export * from './on-drag-drop-file.attachment.svelte.js';
 export * from './on-focus-within.attachment.svelte.js';
 export * from './resize-observer.attachment.svelte.js';
 export * from './ripple.attachment.svelte.js';
-export * from './selectable.attachment.svelte.js';
 export * from './sortable.attachment.svelte.js';
 export * from './tooltip.attachment.svelte.js';
 export * from './truncate-text.attachment.svelte.js';

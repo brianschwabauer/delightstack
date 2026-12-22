@@ -112,8 +112,8 @@ username: schema.string().min(1).check((v) => (v.includes(' ') ? 'No spaces' : u
 - The sync endpoint is POST-only, and `DatabaseSyncRequest` drops the top-level `start_updated_at` / `end_updated_at` / `limit` — ranges and limits are **per-entity** in the `entity` map (one request still syncs any number of entity types; `config_version` is now optional).
 - The batch array overload of `DatabaseServer.get()` is removed — call `get()` per id.
 - The never-populated `event.user_id` fields on transaction operations are removed, as is `EntityChangedMessage.user_id` in `@delightstack/websocket` (`entityChanged` is now `(action, entity_type, id, data?, sparse?)`).
-- **`SqlServer` moved to `@delightstack/auth`** (it was auth-private in practice), and **`prepareSql` / `SqlTaggedTemplate` moved to `@delightstack/utilities`** (still re-exported from `@delightstack/database/server` for compatibility).
-- **The root entry is now schema + types only.** It no longer re-exports `/server`, so `createDatabaseHandle` (and `prepareSql`) must be imported from `@delightstack/database/server`. The unused `./schema` export is removed. This keeps a schema-only import from dragging the SvelteKit handler into worker/client bundles.
+- **`SqlServer` moved to `@delightstack/auth`** (it was auth-private in practice), and **`prepareSql` / `SqlTaggedTemplate` moved to `@delightstack/utilities`**.
+- **The root entry is now schema + types only.** It no longer re-exports `/server`, so `createDatabaseHandle` must be imported from `@delightstack/database/server`. The unused `./schema` export is removed. This keeps a schema-only import from dragging the SvelteKit handler into worker/client bundles.
 - New: **`DatabaseStub<Config>`** — the typed async RPC projection of `DatabaseServer` for typing DO stubs (see [Typed stubs](#typed-stubs-databasestub)).
 - New: **alarm registry + `instanceName`** — `registerAlarm(name, fn)` and a base `alarm()` with per-handler error isolation (integrations self-register); `DatabaseServer.instanceName(ctx)` / `this.instance_name` recover the `idFromName()` key without the `ctx.id` cast.
 - New: **the database ↔ websocket contract is typed** — `DatabaseBroadcast` / `DatabaseClientHooks` / `DatabaseEntityChange` are exported from the root; `@delightstack/websocket` implements them, so drift between the packages is a compile error.
@@ -2138,7 +2138,6 @@ The root entry never drags server code into a client or worker bundle: the Svelt
 | --------------------------------------------- | --------------------------------------------------------------------------- |
 | `createDatabaseHandle`                        | SvelteKit Handle factory for auto-generated CRUD + sync routes              |
 | `DatabaseHandleOptions`, `DatabaseRouteHooks` | Types for the handler config and per-entity hooks                           |
-| `prepareSql`, `SqlTaggedTemplate`, `SqlPreparedQuery`, `SqlQueryFn` | Safe SQL tagged-template API — canonical home is `@delightstack/utilities`; re-exported here for compatibility |
 | `DatabaseServer`, `DatabaseStub`, sync/transaction types *(types)* | Same type-only exports as the root entry             |
 
 ### `@delightstack/database/worker`
