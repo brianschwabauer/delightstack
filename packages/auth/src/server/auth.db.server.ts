@@ -1370,8 +1370,17 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		});
 	}
 
-	/** Changes the password for the user auth of the given user session. Returns new session information */
-	async updateSignInMethodPassword(user_session_id: string, password: string) {
+	/**
+	 * Changes the password for the user auth of the given user session. Returns new session information.
+	 * A sign-in that already has a password needs `current_password`, so an unlocked device or a
+	 * stolen session can't lock its owner out. One without (it signs in by code or link) needs a
+	 * session created in the last 24 hours instead.
+	 */
+	async updateSignInMethodPassword(
+		user_session_id: string,
+		password: string,
+		options: { current_password?: string } = {},
+	) {
 		if (!user_session_id) {
 			throw new DelightError({ message: 'User session ID is required', status: 400 });
 		}
@@ -1398,8 +1407,38 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				status: 400,
 			});
 		}
-		const signedInToday = user_session.created_at > Date.now() - 1000 * 60 * 60 * 24;
-		if (!signedInToday) {
+		if (user_auth.password_hash) {
+			if (!options.current_password) {
+				throw new DelightError({
+					message: 'Enter your current password',
+					status: 400,
+					code: 'current_password_required',
+				});
+			}
+			// Per sign-in, not per address: whoever holds the session can change networks
+			const is_allowed = this.rateLimit(user_auth.id, 'change_password', {
+				max_tokens: 5,
+				refill_every_seconds: 10,
+			});
+			if (!is_allowed) {
+				throw new DelightError({
+					message: 'Too many password checks. Please try again later',
+					status: 429,
+				});
+			}
+			// 400 rather than 401: the session is fine, only the typed password is wrong
+			const matches = await argon2Verify({
+				hash: user_auth.password_hash,
+				password: options.current_password,
+			});
+			if (!matches) {
+				throw new DelightError({
+					message: 'Your current password is incorrect',
+					status: 400,
+					code: 'current_password_wrong',
+				});
+			}
+		} else if (user_session.created_at <= Date.now() - 1000 * 60 * 60 * 24) {
 			throw new DelightError({
 				message: 'For security reasons, you must sign in again to change your password',
 				status: 400,

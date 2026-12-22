@@ -529,13 +529,15 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			this.startAutoRefresh();
 			return result;
 		},
+		/** `current_password` is required when this sign-in already has a password */
 		change: async (
 			password: string,
+			current_password?: string,
 		): Promise<{ jwt: string; decoded_jwt: SessionToken<'auth'> }> => {
 			const result = await this.patch<{
 				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
-			}>('/password', { password });
+			}>('/password', { password, current_password });
 			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
 			this.startAutoRefresh();

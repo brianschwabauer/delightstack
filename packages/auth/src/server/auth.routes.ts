@@ -943,12 +943,16 @@ const passwordChange: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
 		const body = parseSchema(
-			z.object({ password: z.string() }),
+			z.object({
+				password: z.string(),
+				current_password: z.string().max(256).optional(),
+			}),
 			await ctx.event.request.json(),
 		);
 		const result = await ctx.auth.updateSignInMethodPassword(
 			ctx.locals.session!.jti,
 			body.password,
+			{ current_password: body.current_password },
 		);
 		return json({ jwt: result.jwt, decoded_jwt: result.decoded_jwt });
 	});

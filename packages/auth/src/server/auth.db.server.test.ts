@@ -524,8 +524,56 @@ describe('sessions', () => {
 		await server.updateSignInMethodPassword(
 			second.user_session_id,
 			'a brand new password 4',
+			{ current_password: PASSWORD },
 		);
 		expect(sessions(first.user_id).map((s) => s.id)).toEqual([second.user_session_id]);
+	});
+
+	it('a password change needs the current password', async () => {
+		const me = await signUp('me@example.com');
+		const change = (current_password?: string) =>
+			server.updateSignInMethodPassword(me.user_session_id, 'a brand new password 4', {
+				current_password,
+			});
+		await expect(change()).rejects.toMatchObject({
+			status: 400,
+			code: 'current_password_required',
+		});
+		await expect(change('not it')).rejects.toMatchObject({
+			status: 400,
+			code: 'current_password_wrong',
+		});
+		// Neither attempt changed anything: the old password still signs in
+		const again = { email: 'me@example.com', password: PASSWORD };
+		await expect(server.signInWithEmail(again, meta())).resolves.toBeTruthy();
+		await expect(change(PASSWORD)).resolves.toMatchObject({ type: 'password-change' });
+		await expect(server.signInWithEmail(again, meta())).rejects.toMatchObject({
+			status: 401,
+		});
+	});
+
+	it('guesses at the current password are rate limited', async () => {
+		const me = await signUp('me@example.com');
+		const guess = () =>
+			server.updateSignInMethodPassword(me.user_session_id, 'a brand new password 4', {
+				current_password: 'not it',
+			});
+		for (let i = 0; i < 5; i++)
+			await expect(guess()).rejects.toMatchObject({ status: 400 });
+		await expect(guess()).rejects.toMatchObject({ status: 429 });
+	});
+
+	it('a sign-in without a password sets its first one from a recent session only', async () => {
+		const me = await signUp('me@example.com');
+		addOtherMethodSession(me.user_id);
+		const set = () =>
+			server.updateSignInMethodPassword('us_other_method', 'a brand new password 4');
+		// Its session was created at 0
+		await expect(set()).rejects.toMatchObject({ status: 400 });
+		db.prepare("UPDATE user_session SET created_at = ? WHERE id = 'us_other_method'").run(
+			Date.now(),
+		);
+		await expect(set()).resolves.toMatchObject({ type: 'password-change' });
 	});
 
 	it('a password reset signs out every sign-in session of the user', async () => {

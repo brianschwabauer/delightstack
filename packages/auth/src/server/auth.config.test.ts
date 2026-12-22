@@ -36,7 +36,6 @@ describe('defineAuthConfig', () => {
 	it('fills in default session settings', () => {
 		const config = defineAuthConfig(minimal);
 		expect(config.session).toEqual({
-			expires_in: 3600,
 			refresh_threshold: 600,
 			max_age: 60 * 60 * 24 * 400,
 		});
@@ -57,7 +56,7 @@ describe('defineAuthConfig', () => {
 				path: '/app',
 			},
 			session: {
-				expires_in: 7200,
+				max_age: 7200,
 			},
 		});
 
@@ -68,7 +67,7 @@ describe('defineAuthConfig', () => {
 		// Defaults still filled for non-overridden values
 		expect(config.cookies.http_only).toBe(true);
 		expect(config.cookies.secure).toBe(true);
-		expect(config.session.expires_in).toBe(7200);
+		expect(config.session.max_age).toBe(7200);
 		expect(config.session.refresh_threshold).toBe(600); // default
 	});
 

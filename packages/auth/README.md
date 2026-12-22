@@ -193,7 +193,6 @@ export const load = ({ data }) => ({
 | `cookies.secure`            | `boolean`                                           | `!dev`                             | HTTPS-only cookies                                                       |
 | `cookies.http_only`         | `boolean`                                           | `true`                             | Prevents JavaScript access                                               |
 | `cookies.same_site`         | `'strict' \| 'lax' \| 'none'`                       | `'lax'`                            | SameSite policy                                                          |
-| `session.expires_in`        | `number`                                            | `3600`                             | Session duration in seconds                                              |
 | `session.refresh_threshold` | `number`                                            | `600`                              | Auto-refresh threshold in seconds                                        |
 | `resolveOrgId`              | `(event, session) => string \| null`                | URL params > query > header > auto | Custom org_id resolver                                                   |
 | `oauth`                     | `Record<vendor, { client_id, client_secret, ... }>` | —                                  | OAuth provider credentials                                               |
@@ -260,7 +259,7 @@ verified method can't be removed).
 | `PATCH` | `/password`               | Change password (authenticated)   |
 | `POST`  | `/password/check`         | Check password strength           |
 
-`POST /password/reset` answers 204 whether or not the address has an account, so the form can't be used to find out who has one. Changing or resetting a password signs out every other session of the user, whichever method it signed in with.
+`POST /password/reset` answers 204 whether or not the address has an account, so the form can't be used to find out who has one. `PATCH /password` takes `{ password, current_password }`. `current_password` is required when the sign-in already has a password (`400` with code `current_password_required` or `current_password_wrong`); one that signs in by code or link needs a session from the last 24 hours instead. Changing or resetting a password signs out every other session of the user, whichever method it signed in with.
 
 The first time an account's address is proven (an emailed sign-in link or code, a password reset, or an OAuth provider with a verified matching email), and nothing on the account was verified before, anything set up on it so far is removed: its password, any passkey or other unconfirmed sign-in method, and every session. Anyone could have signed up with that address before its owner did, so none of it is trusted.
 
@@ -431,7 +430,7 @@ await auth.revokeSession(session_id);
 // Password
 await auth.password.reset(email);
 await auth.password.confirmReset(token, new_password);
-await auth.password.change(new_password);
+await auth.password.change(new_password, current_password);
 const strength = await auth.password.checkStrength(password);
 
 // Email verification & availability

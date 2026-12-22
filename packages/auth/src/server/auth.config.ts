@@ -104,11 +104,6 @@ export interface AuthConfig<
 	/** Session configuration */
 	session?: {
 		/**
-		 * @deprecated Ignored. The session JWT's lifetime is decided by the
-		 * `AuthDatabaseServer` that issues it — set `session_expires_in` on its options.
-		 */
-		expires_in?: number;
-		/**
 		 * How long, in seconds, the browser keeps the session (and preference) cookies.
 		 * Re-issued on every JWT refresh, so it rolls: a user who visits at least once in
 		 * this window stays signed in indefinitely. Keep it in step with the
@@ -387,7 +382,6 @@ export function defineAuthConfig<
 			...config.cookies,
 		},
 		session: {
-			expires_in: 3600,
 			refresh_threshold: 600,
 			max_age: SESSION_MAX_AGE_SECONDS,
 			...config.session,
