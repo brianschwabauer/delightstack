@@ -26,7 +26,7 @@ const tabs: TabItem[] = [
 function render(props: Record<string, unknown>) {
 	const target = document.createElement('div');
 	document.body.append(target);
-	mounted.push(mount(Tabs, { target, props: { tabs, ...props } }));
+	mounted.push(mount(Tabs<string | number>, { target, props: { tabs, ...props } }));
 	flushSync();
 	const tab = (label: string) =>
 		Array.from(target.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(

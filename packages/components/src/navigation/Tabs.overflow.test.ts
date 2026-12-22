@@ -76,7 +76,7 @@ function render(props: Record<string, unknown> = {}) {
 		.mockImplementation(() => {});
 	const target = document.createElement('div');
 	document.body.append(target);
-	mounted.push(mount(Tabs, { target, props: { tabs, ...props } }));
+	mounted.push(mount(Tabs<string | number>, { target, props: { tabs, ...props } }));
 	flushSync();
 	const list = target.querySelector<HTMLElement>('[role="tablist"]')!;
 	const buttons = Array.from(target.querySelectorAll<HTMLButtonElement>('[role="tab"]'));

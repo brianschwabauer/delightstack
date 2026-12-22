@@ -20,7 +20,7 @@ const selected = () =>
 
 it('follows the id, not the position', () => {
 	const props = $state({ tabs: [profile, team], tab: 'team' as string | number });
-	component = mount(Tabs, { target: document.body, props });
+	component = mount(Tabs<string | number>, { target: document.body, props });
 	flushSync();
 	expect(selected()).toBe('Team');
 	props.tabs = [profile, billing, team];

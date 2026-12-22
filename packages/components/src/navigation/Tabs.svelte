@@ -2,10 +2,10 @@
 	import type { Snippet } from 'svelte';
 
 	/** A single tab descriptor in the `tabs` array. */
-	export interface TabItem {
+	export interface TabItem<T extends string | number = string | number> {
 		/** What `tab` is while this tab is active. Without one it is the tab's index,
 		    which points at another tab once the list changes. */
-		id?: string | number;
+		id?: T;
 		/** The label text shown in the tab button. */
 		label: string;
 		/** An optional badge (count or short string) shown after the label. */
@@ -22,7 +22,7 @@
 	export type TabsTransition = 'none' | 'fade' | 'slide';
 </script>
 
-<script lang="ts">
+<script lang="ts" generics="T extends string | number = number">
 	import { untrack } from 'svelte';
 	import { ripple } from '@delightstack/utilities';
 
@@ -30,10 +30,10 @@
 
 	let {
 		/** The active tab (bindable): its `id`, or its index when it has none. */
-		tab = $bindable(0) as string | number,
+		tab = $bindable(0 as T) as T,
 
 		/** The tabs to render, in order. */
-		tabs = [] as TabItem[],
+		tabs = [] as TabItem<T>[],
 
 		/** Use pill-shaped tab buttons. */
 		pills = false,
@@ -70,7 +70,7 @@
 		skeleton_count = 3,
 
 		/** Called when the active tab changes. */
-		onchange = undefined as ((detail: { tab: string | number }) => void) | undefined,
+		onchange = undefined as ((detail: { tab: T }) => void) | undefined,
 
 		/** The ID of the element. */
 		id = propId,
@@ -80,9 +80,7 @@
 
 		/** Panel content used when a tab has no `content` snippet. Receives the
 		    active tab (as `tab`) and a `select` helper. */
-		children = undefined as
-			| undefined
-			| Snippet<[{ tab: string | number; select: (tab: string | number) => void }]>,
+		children = undefined as undefined | Snippet<[{ tab: T; select: (tab: T) => void }]>,
 	} = $props();
 
 	/* ------------------------------------------------------------------ */
@@ -99,11 +97,11 @@
 	function selectIndex(i: number) {
 		const item = tabs[i];
 		if (disabled || !item || item.disabled || i === active) return;
-		tab = item.id ?? i;
+		tab = item.id ?? (i as T);
 		onchange?.({ tab });
 	}
 
-	function select(target: string | number) {
+	function select(target: T) {
 		selectIndex(tabs.findIndex((t, i) => (t.id ?? i) === target));
 	}
 
