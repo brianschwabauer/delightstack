@@ -1,4 +1,5 @@
 <script lang="ts" module>
+	import { untrack } from 'svelte';
 	import { DelightError, ripple } from '@delightstack/utilities';
 
 	type Position =
@@ -77,6 +78,16 @@
 	}
 
 	function addToast(message: string, variant: Variant, options?: ToastOptions): string {
+		// Untracked: looking for an existing toast reads the list, so a toast() called from
+		// an $effect would subscribe that effect to the list it is about to push to
+		return untrack(() => upsertToast(message, variant, options));
+	}
+
+	function upsertToast(
+		message: string,
+		variant: Variant,
+		options?: ToastOptions,
+	): string {
 		const id = options?.id ?? generateId();
 		const base_duration = options?.duration ?? default_duration;
 		const effective_duration = options?.action ? base_duration + 2000 : base_duration;
@@ -116,15 +127,17 @@
 	}
 
 	function removeToast(id: string): void {
-		const index = toasts.findIndex((t) => t.id === id);
-		if (index !== -1) {
-			toasts[index].dismissed = true;
-		}
+		untrack(() => {
+			const index = toasts.findIndex((t) => t.id === id);
+			if (index !== -1) toasts[index].dismissed = true;
+		});
 	}
 
 	/** Remove a toast immediately, skipping the standard exit animation. */
 	function destroyToast(id: string): void {
-		toasts = toasts.filter((t) => t.id !== id);
+		untrack(() => {
+			toasts = toasts.filter((t) => t.id !== id);
+		});
 	}
 
 	/** Show a toast notification. Returns the toast ID for later dismissal. */
@@ -186,7 +199,9 @@
 		if (id) {
 			removeToast(id);
 		} else {
-			for (const t of toasts) t.dismissed = true;
+			untrack(() => {
+				for (const t of toasts) t.dismissed = true;
+			});
 		}
 	};
 </script>

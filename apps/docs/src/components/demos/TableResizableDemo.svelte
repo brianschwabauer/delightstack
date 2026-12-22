@@ -15,10 +15,10 @@
 	];
 
 	const columns = [
-		{ key: 'sku', label: 'SKU', minWidth: '90px' },
-		{ key: 'name', label: 'Product', minWidth: '140px' },
-		{ key: 'category', label: 'Category', minWidth: '110px' },
-		{ key: 'price', label: 'Price', align: 'right', minWidth: '80px' },
+		{ key: 'sku', label: 'SKU', min_width: '90px' },
+		{ key: 'name', label: 'Product', min_width: '140px' },
+		{ key: 'category', label: 'Category', min_width: '110px' },
+		{ key: 'price', label: 'Price', align: 'right', min_width: '80px' },
 	];
 
 	let last = $state('drag any column border (header or rows) · double-click to auto-fit');

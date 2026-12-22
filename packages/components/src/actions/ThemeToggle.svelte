@@ -66,7 +66,9 @@
 		class: class_name = '',
 
 		/** Called when the theme changes */
-		onchange = undefined as ((theme: 'light' | 'dark' | 'auto') => void) | undefined,
+		onchange = undefined as
+			| ((detail: { theme: 'light' | 'dark' | 'auto' }) => void)
+			| undefined,
 	} = $props();
 
 	const SIZE_MAP = { '0': 18, '1': 22, '2': 28, '3': 34 } as const;
@@ -170,7 +172,7 @@
 		}
 		persistTheme(theme);
 		if (apply_theme) shared_theme = theme;
-		onchange?.(theme);
+		onchange?.({ theme });
 	}
 
 	function handleKeyDown(e: KeyboardEvent) {

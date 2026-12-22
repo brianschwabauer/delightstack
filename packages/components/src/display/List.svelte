@@ -2,14 +2,16 @@
 	export interface ListContext {
 		/** How items in the list behave (plain text, buttons, or selection controls) */
 		type: 'button' | 'text' | 'radio' | 'checkbox' | 'toggle';
-		/** Indices of the currently selected items */
-		value: number[];
+		/** The `value` of each selected item (its index, for an item without one) */
+		value: (string | number)[];
 		/** Whether the list uses dense (compact) spacing */
 		dense: boolean;
 		/** Whether the list uses comfortable (roomy) spacing */
 		comfortable: boolean;
 		/** Whether the whole list is disabled */
 		disabled: boolean;
+		/** Tells the list which `value` a row's element stands for */
+		register: (row: HTMLElement, value: string | number) => () => void;
 		/** The nesting depth of this list (drives indentation of nested lists) */
 		level: number;
 		/** Unique ID of the list element */
@@ -55,8 +57,12 @@
 		 */
 		type = 'button' as 'button' | 'text' | 'radio' | 'checkbox' | 'toggle',
 
-		/** The list of indexes that have been selected (can be multiple for checkbox and only one for radio)*/
-		value = $bindable([]) as number[],
+		/**
+		 * The `value` of each selected ListItem (several for checkbox and toggle, one for radio).
+		 * An item without a `value` goes by its index, which only holds while the rows stay put:
+		 * give items a `value` when they can be sorted, filtered or reordered.
+		 */
+		value = $bindable([]) as (string | number)[],
 
 		/** The css amount (@example '16px') to pad the list items in the X direction */
 		padding_x = undefined as string | undefined,
@@ -93,7 +99,9 @@
 		ontouch = undefined as (() => void) | undefined,
 
 		/** Called when the value changes */
-		onchange = undefined as ((val: number[]) => void) | undefined,
+		onchange = undefined as
+			| ((detail: { value: (string | number)[] }) => void)
+			| undefined,
 	} = $props();
 
 	let element = $state<HTMLElement | undefined>(undefined);
@@ -103,6 +111,9 @@
 	$effect(() => {
 		if (touched) ontouch?.();
 	});
+
+	/** The rows that carry a `value` of their own, by element (see ListItem) */
+	const item_values = new Map<Element, string | number>();
 
 	// Getters keep the context live — a parent list's context (when nested)
 	// wins, otherwise the current prop values flow through reactively.
@@ -128,6 +139,11 @@
 		get level() {
 			return (parentContext?.level || 0) + 1;
 		},
+		register(row, item_value) {
+			if (parentContext) return parentContext.register(row, item_value);
+			item_values.set(row, item_value);
+			return () => item_values.delete(row);
+		},
 	};
 	setContext<ListContext>('list', context);
 
@@ -139,14 +155,13 @@
 			hostChild = hostChild.parentElement;
 		}
 		if (!hostChild || !element) return;
-		const index = Array.from(element.children).indexOf(hostChild);
-		let tempSelected = type === 'radio' ? [index] : [...value].filter((i) => i !== index);
-		if (type !== 'radio' && target.checked) {
-			tempSelected = [...tempSelected, index];
-		}
-		if (JSON.stringify(tempSelected) === JSON.stringify(value)) return;
-		value = tempSelected;
-		if (onchange) onchange(value);
+		const item =
+			item_values.get(hostChild) ?? Array.from(element.children).indexOf(hostChild);
+		let selected = type === 'radio' ? [item] : value.filter((v) => v !== item);
+		if (type !== 'radio' && target.checked) selected = [...selected, item];
+		if (JSON.stringify(selected) === JSON.stringify(value)) return;
+		value = selected;
+		onchange?.({ value });
 	}
 
 	/** Each row's own control: its button, link, or checkbox/toggle input. */

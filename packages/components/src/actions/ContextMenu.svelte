@@ -11,7 +11,7 @@
 	import Popover from './Popover.svelte';
 	import List from './../display/List.svelte';
 	import ListItem from './../display/ListItem.svelte';
-	import Shortcut from './Shortcut.svelte';
+	import Kbd from './Kbd.svelte';
 
 	export interface ContextMenuOptions {
 		/** The list of action menu items to show in the context menu */
@@ -217,7 +217,7 @@
 							<span class="label" class:danger={action.danger}>{action.label}</span>
 							{#if action.shortcut?.length}
 								<span class="shortcut">
-									<Shortcut keys={action.shortcut} />
+									<Kbd keys={action.shortcut} />
 								</span>
 							{/if}
 						{/if}

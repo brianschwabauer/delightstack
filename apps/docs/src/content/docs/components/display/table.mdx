@@ -389,10 +389,10 @@ ${'  '}];
 <Table
 ${'  '}data={products}
 ${'  '}columns={[
-${'  '}${'  '}{ key: 'sku', label: 'SKU', minWidth: '90px' },
-${'  '}${'  '}{ key: 'name', label: 'Product', minWidth: '140px' },
-${'  '}${'  '}{ key: 'category', label: 'Category', minWidth: '110px' },
-${'  '}${'  '}{ key: 'price', label: 'Price', align: 'right', minWidth: '80px' },
+${'  '}${'  '}{ key: 'sku', label: 'SKU', min_width: '90px' },
+${'  '}${'  '}{ key: 'name', label: 'Product', min_width: '140px' },
+${'  '}${'  '}{ key: 'category', label: 'Category', min_width: '110px' },
+${'  '}${'  '}{ key: 'price', label: 'Price', align: 'right', min_width: '80px' },
 ${'  '}]}
 ${'  '}resizable
 ${'  '}oncolumnresize={(e) => console.log(e.column, e.width)}
@@ -449,7 +449,7 @@ ${'  '}row_key="id"
 ${'  '}editable
 ${'  '}columns={[
 ${'  '}${'  '}{
-${'  '}${'  '}${'  '}key: 'name', label: 'Name', minWidth: '180px',
+${'  '}${'  '}${'  '}key: 'name', label: 'Name', min_width: '180px',
 ${'  '}${'  '}${'  '}options: ['Bob Smith', 'Bob Smithsonian', 'Bob Schmidt'],
 ${'  '}${'  '}${'  '}// async save → in-cell spinner, then a success check
 ${'  '}${'  '}${'  '}onedit: ({ row, value }) =>
@@ -548,7 +548,7 @@ interface Column<T> {
   sortable?: boolean;
   sort?: (a: T, b: T) => number; // custom ascending comparator for the client-side sort
   width?: string;
-  minWidth?: string;
+  min_width?: string;
   align?: 'left' | 'center' | 'right';
   cell?: Snippet<[{ value: unknown; row: T; index: number }]>;
   header?: Snippet<[{ column: Column<T> }]>;

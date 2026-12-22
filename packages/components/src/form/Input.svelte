@@ -181,6 +181,10 @@
 		/** Additional CSS classes */
 		class: class_name = '',
 
+		/** The css width (@example '16rem') of the field, which otherwise fills its container.
+		 * In a flex row it still shrinks when there is less room */
+		width = undefined as string | undefined,
+
 		/* ---- Autocomplete ---- */
 		/** Suggestion options for autocomplete */
 		options = undefined as InputOption[] | undefined,
@@ -601,7 +605,7 @@
 
 	/** Size config */
 	const size_config = $derived.by(() => {
-		/* The font drives the whole control's scale (see CSS --_height). The
+		/* The font drives the whole control's scale (see CSS --_field-height). The
 		   per-size font comes from the shared --control-font-* tokens so Input,
 		   Select and Button line up at the same height for a given size. */
 		const configs: Record<string, { font: string; icon_size: number }> = {
@@ -1516,6 +1520,7 @@
 
 <div
 	class={['input', `size-${size}`, class_name].filter(Boolean).join(' ')}
+	style:width
 	class:focused
 	class:disabled={effectively_disabled}
 	class:readonly
@@ -2217,6 +2222,15 @@
 {/snippet}
 
 <style>
+	/* A real length, worked out once on the root: the ratio can hold an `em` (the touch
+	   floor in tokens.css), which would come out different on the smaller label.
+	   Registering is document-wide, so no other component may use this name. */
+	@property --_field-height {
+		syntax: '<length>';
+		inherits: true;
+		initial-value: 0px;
+	}
+
 	/* ================================================================== */
 	/*  ROOT                                                               */
 	/* ================================================================== */
@@ -2228,7 +2242,7 @@
 		   number. The ratio is the SHARED --control-height-ratio (tokens.css),
 		   so a row of controls — Input, Select, Button — lands on the same
 		   height. --_font is a length the floated-label maths can divide by. */
-		--_height: calc(var(--_font) * var(--control-height-ratio, 3));
+		--_field-height: calc(var(--_font) * var(--control-height-ratio, 3));
 		--_radius: var(--radius-lg, 10px);
 		/* The control boundary must reach 3:1 against the page (WCAG 1.4.11);
 		   the decorative --color-border is for dividers and doesn't. */
@@ -2268,10 +2282,10 @@
 	/* Density modifiers swap the shared height ratio (see tokens.css), so a
 	   dense Input/Select/Button row also lands on a single height. */
 	.input.dense {
-		--_height: calc(var(--_font) * var(--control-height-ratio-dense, 2.5));
+		--_field-height: calc(var(--_font) * var(--control-height-ratio-dense, 2.5));
 	}
 	.input.comfortable {
-		--_height: calc(var(--_font) * var(--control-height-ratio-comfortable, 3.5));
+		--_field-height: calc(var(--_font) * var(--control-height-ratio-comfortable, 3.5));
 	}
 
 	/* ================================================================== */
@@ -2337,7 +2351,7 @@
 		display: flex;
 		align-items: center;
 		gap: 0.5em;
-		min-height: var(--_height);
+		min-height: var(--_field-height);
 		/* No top margin: the bordered box IS the control's layout height, so a
 		   row of Input/Select/Button top-aligns. The floating label is
 		   absolutely positioned and straddles the top border out of flow — it
@@ -2455,8 +2469,8 @@
 		font-size: var(--_font);
 		color: var(--_text);
 		padding: 0;
-		height: var(--_height);
-		line-height: var(--_height);
+		height: var(--_field-height);
+		line-height: var(--_field-height);
 	}
 
 	.field::placeholder {
@@ -2483,7 +2497,7 @@
 	   pushes ~4px in from the wrapper's actual corner. */
 	textarea.field {
 		height: auto;
-		min-height: var(--_height);
+		min-height: var(--_field-height);
 		line-height: 1.5;
 		resize: none;
 		padding: 0.9em 0;
@@ -2644,7 +2658,7 @@
 		align-items: center;
 		/* Fixed to the field's base height so the notch stays pinned to the
 		   top edge even when the wrapper grows (wrapping chips, textarea). */
-		height: var(--_height);
+		height: var(--_field-height);
 		margin: 0;
 		padding: 0;
 		box-sizing: border-box;
@@ -2752,11 +2766,11 @@
 		border-top-color: var(--_border);
 	}
 	/* Glide from the vertically-centred resting spot up onto the top edge.
-	   --_height is a plain length, so half of it lands the text exactly on
+	   --_field-height is a plain length, so half of it lands the text exactly on
 	   the outline — and transform + font-size both animate smoothly. */
 	label.floated .label-text {
 		font-size: calc(var(--_font) * 0.8);
-		transform: translateY(calc(var(--_height) / -2));
+		transform: translateY(calc(var(--_field-height) / -2));
 		@supports (corner-shape: squircle) {
 			/* The floated left shoulder is widened to the 1em label offset below, so
 			   drop the text's own gap to keep it landing at the same spot (the
@@ -3153,16 +3167,16 @@
 		gap: 0.4em;
 		flex: 1;
 		min-width: 0;
-		/* A one-row field is exactly --_height in every density, with the row
+		/* A one-row field is exactly --_field-height in every density, with the row
 		   centered in it, so the resting label, a leading icon and the typed
 		   text share one center line (and a dense Input/Select/Button row still
 		   lands on one height). The padding centers the 1.9em .chip-input row;
 		   the floor keeps some air at very small height ratios. */
 		box-sizing: border-box;
-		min-height: var(--_height);
+		min-height: var(--_field-height);
 		padding-block: max(
 			calc(var(--_font) * 0.25),
-			calc((var(--_height) - var(--_font) * 1.9) / 2)
+			calc((var(--_field-height) - var(--_font) * 1.9) / 2)
 		);
 	}
 

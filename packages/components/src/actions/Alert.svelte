@@ -202,7 +202,8 @@
 <style>
 	.alert {
 		text-align: center;
-		padding: 0.5rem 0;
+		/* None below: the buttons keep the same space under them as beside them */
+		padding-top: 0.5rem;
 	}
 
 	.icon {

@@ -76,6 +76,10 @@
 		/** Additional CSS classes */
 		class: class_name = '',
 
+		/** The css width (@example '16rem') of the field, which otherwise fills its container.
+		 * In a flex row it still shrinks when there is less room */
+		width = undefined as string | undefined,
+
 		/** Called when a date (or a whole range) is picked, or the date is cleared */
 		onchange = undefined as ((detail: { value: DateValue }) => void) | undefined,
 	} = $props();
@@ -265,6 +269,7 @@
 <div
 	bind:this={root_element}
 	class={['date-picker', class_name].filter(Boolean).join(' ')}
+	style:width
 	class:dense
 	class:comfortable
 	class:filled
@@ -394,9 +399,18 @@
 </div>
 
 <style>
+	/* A real length, worked out once on the root: the ratio can hold an `em` (the touch
+	   floor in tokens.css), which would come out different on the smaller label.
+	   Registering is document-wide, so no other component may use this name. */
+	@property --_field-height {
+		syntax: '<length>';
+		inherits: true;
+		initial-value: 0px;
+	}
+
 	.date-picker {
 		--_font: var(--control-font-1, 1rem);
-		--_height: calc(var(--_font) * var(--control-height-ratio, 3));
+		--_field-height: calc(var(--_font) * var(--control-height-ratio, 3));
 		--_radius: var(--radius-lg, 10px);
 		--_border: var(
 			--color-border-control,
@@ -420,10 +434,10 @@
 		text-align: left;
 
 		&.dense {
-			--_height: calc(var(--_font) * var(--control-height-ratio-dense, 2.5));
+			--_field-height: calc(var(--_font) * var(--control-height-ratio-dense, 2.5));
 		}
 		&.comfortable {
-			--_height: calc(var(--_font) * var(--control-height-ratio-comfortable, 3.5));
+			--_field-height: calc(var(--_font) * var(--control-height-ratio-comfortable, 3.5));
 		}
 		&.disabled {
 			opacity: 0.55;
@@ -438,7 +452,7 @@
 		align-items: center;
 		gap: 0.5em;
 		box-sizing: border-box;
-		min-height: var(--_height);
+		min-height: var(--_field-height);
 		padding: 0.5em var(--control-pad-x, 1em);
 		border-radius: var(--_radius);
 		@supports (corner-shape: squircle) {
@@ -550,7 +564,7 @@
 		inset: 0 0 auto 0;
 		display: flex;
 		align-items: center;
-		height: var(--_height);
+		height: var(--_field-height);
 		box-sizing: border-box;
 		border-top: 1px solid var(--_border);
 		border-bottom: 1px solid transparent;
@@ -611,7 +625,7 @@
 			}
 			.label-text {
 				font-size: calc(var(--_font) * 0.8);
-				transform: translateY(calc(var(--_height) / -2));
+				transform: translateY(calc(var(--_field-height) / -2));
 				@supports (corner-shape: squircle) {
 					margin-left: 0;
 				}

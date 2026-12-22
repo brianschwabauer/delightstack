@@ -1,11 +1,11 @@
 <script lang="ts">
 	import { List, ListItem } from '@delightstack/components/display';
 
-	let selected: number[] = $state([]);
+	let selected: string[] = $state([]);
 </script>
 
 <List type="radio" bind:value={selected}>
-	<ListItem>Small</ListItem>
-	<ListItem>Medium</ListItem>
-	<ListItem>Large</ListItem>
+	<ListItem value="small">Small</ListItem>
+	<ListItem value="medium">Medium</ListItem>
+	<ListItem value="large">Large</ListItem>
 </List>

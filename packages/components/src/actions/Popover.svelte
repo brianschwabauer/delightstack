@@ -84,6 +84,9 @@
 		/** Whether the popover should have more padding */
 		comfortable = false,
 
+		/** The css amount (@example '0') of padding around the content, for content that runs to the edges */
+		padding = undefined as string | undefined,
+
 		/** The border radius of the popover */
 		radius = undefined as string | undefined,
 
@@ -1202,6 +1205,8 @@
 			class:transparent
 			class:dense
 			class:comfortable
+			class:padded={padding !== undefined}
+			style:--_padding={padding}
 			bind:this={popoverElement}
 			style="{style}; {positionStyle}"
 			style:--popover-radius={radius}
@@ -1420,6 +1425,9 @@
 		}
 		&.comfortable .content {
 			padding: 1.5rem 2rem;
+		}
+		&.padded .content {
+			padding: var(--_padding);
 		}
 		/* When the popover hosts a top-level list, drop the inner padding so its
 		 * items run edge-to-edge (a list reads as the menu, not content inside a

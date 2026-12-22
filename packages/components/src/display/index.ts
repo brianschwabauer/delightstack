@@ -2,6 +2,7 @@ export { default as Accordion, AccordionItem } from './Accordion.svelte';
 export { default as Avatar } from './Avatar.svelte';
 export { default as AvatarGroup } from './AvatarGroup.svelte';
 export type { AvatarData } from './AvatarGroup.svelte';
+export { default as Badge } from './Badge.svelte';
 export { default as Calendar } from './Calendar.svelte';
 export { default as Chart } from './Chart.svelte';
 export type { ChartData, Dataset as ChartDataset } from './Chart.svelte';

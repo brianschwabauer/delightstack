@@ -1,0 +1,36 @@
+---
+title: HelpTip
+description: "A small question mark that explains a label when it is hovered, focused or tapped."
+---
+
+import HelpTipDemo from '../../../../components/demos/HelpTipDemo.svelte';
+import ComponentPreview from '../../../../components/ComponentPreview.astro';
+
+## Import
+
+```svelte
+import { HelpTip } from '@delightstack/components';
+```
+
+## Basic Usage
+
+<ComponentPreview code={`Billing address
+<HelpTip
+${'  '}label="About the billing address"
+${'  '}text="It has to match the address your bank has for the card." />`}>
+	<HelpTipDemo client:load />
+</ComponentPreview>
+
+Reach for it when a clear label isn't enough on its own. What someone must know before they act (a cost, something that can't be undone) stays visible on the page instead.
+
+
+## Props
+
+| Prop | Type | Default | Description |
+|------|------|---------|-------------|
+| `label` | `string` | required | What the explanation is about, for screen readers |
+| `text` | `string` | - | The explanation |
+| `children` | `Snippet` | - | The explanation, when it needs markup |
+| `placement` | `Placement` | `'bottom-start'` | Where it opens |
+| `id` | `string` | auto | Element ID |
+| `class` | `string` | `''` | Additional CSS classes |

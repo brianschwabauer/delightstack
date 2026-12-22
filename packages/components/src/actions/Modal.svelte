@@ -262,10 +262,16 @@
 					class:no-close={!closable || disable_close_icon}>
 					{#if closable && !disable_close_icon}
 						<div class="close">
-							<Button transparent icon onclick={close} size="0" aria-label="Close">
-								<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+							<Button transparent accent icon onclick={close} size="0" aria-label="Close">
+								<svg
+									viewBox="0 0 24 24"
+									fill="none"
+									stroke="currentColor"
+									aria-hidden="true">
 									<path
-										d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+										d="M6 6l12 12M18 6L6 18"
+										stroke-width="2"
+										stroke-linecap="round" />
 								</svg>
 							</Button>
 						</div>
@@ -280,8 +286,8 @@
 					{/if}
 				</header>
 			{/if}
-			{#if children}{@render children()}{/if}
 			{#if footer || footer_start || footer_end}
+				<div class="content">{@render children?.()}</div>
 				<footer>
 					{#if footer}
 						{@render footer()}
@@ -291,6 +297,8 @@
 						{#if footer_end}{@render footer_end()}{/if}
 					{/if}
 				</footer>
+			{:else}
+				{@render children?.()}
 			{/if}
 		</div>
 		<div class="modal-fg"></div>
@@ -334,6 +342,7 @@
 	.modal {
 		/* panel sits one above the backdrop, which is at --layer-modal */
 		--layer: calc(var(--layer-modal) + 1);
+		--color-bg: var(--color-surface);
 		/* Private tokens: the panel wants a bigger radius/shadow than the shared
 		   defaults, but redefining --radius-lg/--shadow-md here would leak into
 		   every component rendered inside the modal. The radius is clamped so an
@@ -367,6 +376,36 @@
 			grid-template-rows: max-content;
 			grid-template-columns: max-content;
 		}
+		/* An alert is a question, not a page: on a phone it stays a small card
+		   over the page it is asking about. */
+		&:global(.alert-modal) {
+			grid-template-rows: max-content;
+			grid-template-columns: max-content;
+			.body {
+				width: var(--_width, auto);
+				height: auto;
+				max-width: var(--_max-width, none);
+				max-height: var(--_max-height, none);
+				@media (max-width: 767px) {
+					padding: 1.5rem;
+				}
+			}
+			.body,
+			.modal-fg {
+				border-radius: var(--_radius);
+				@supports (corner-shape: squircle) {
+					border-radius: calc(var(--_radius) * var(--squircle-ratio, 2));
+				}
+			}
+			.modal-fg {
+				box-shadow:
+					var(--_shadow),
+					0 0 0 1px light-dark(transparent, var(--color-border));
+				@supports (corner-shape: squircle) {
+					corner-shape: squircle;
+				}
+			}
+		}
 		/* Focus lands on the dialog itself as it opens; the whole dialog is not a
 		   control, so it takes no ring */
 		&:focus {
@@ -394,6 +433,8 @@
 					font-size: 1.15rem;
 				}
 				&.bar {
+					/* What .body's bottom padding reserves for it */
+					height: calc(4rem + env(safe-area-inset-bottom));
 					padding-bottom: calc(0.5rem + env(safe-area-inset-bottom));
 				}
 			}
@@ -480,6 +521,11 @@
 			padding-top: max(1rem, env(safe-area-inset-top));
 			/* Clears the title bar pinned to the bottom edge */
 			padding-bottom: calc(4rem + env(safe-area-inset-bottom));
+			/* The actions dock on the title bar, wherever the content ends */
+			&.has-footer {
+				display: flex;
+				flex-direction: column;
+			}
 		}
 		@media (min-width: 768px) {
 			width: var(--_width, auto);
@@ -509,6 +555,14 @@
 		/* Corner inset for the styled-native fallback (pre-JS / no overlay) */
 		--scrollbar-track-inset: calc(var(--_radius, 10px) / 2);
 	}
+	/* Only there for the phone layout, where it pushes the footer down */
+	.content {
+		display: contents;
+		@media (max-width: 767px) {
+			display: block;
+			flex: 1 0 auto;
+		}
+	}
 	footer {
 		display: flex;
 		align-items: center;
@@ -522,6 +576,9 @@
 		padding: 0.75rem 1rem;
 		@media (max-width: 767px) {
 			margin-inline: -1rem;
+			position: sticky;
+			bottom: 0;
+			z-index: 2;
 		}
 		@media (min-width: 768px) {
 			/* The body drops its bottom padding when a footer is present (see
@@ -537,9 +594,6 @@
 			   the same distance from the bottom and side edges. */
 			padding: 1.5rem;
 		}
-		/* On mobile the footer stays in flow: the header bar is pinned to the
-		   bottom of the screen there, and the body's 4rem bottom padding keeps
-		   the footer clear of it. */
 	}
 	.modal-fg {
 		view-transition-name: modal-fg;

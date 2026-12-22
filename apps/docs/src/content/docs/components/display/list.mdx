@@ -56,36 +56,36 @@ ${'  '}<ListItem>Sign out</ListItem>
 
 ### Radio Selection
 
-Single-select mode using radio buttons. Bind `value` to track the selected index.
+Single-select mode using radio buttons. Give each item a `value` and bind the list's `value` to track what is selected. An item without one goes by its index, which only holds while the rows stay in place.
 
 <ComponentPreview code={`<script>
 ${'  '}import { List, ListItem } from '@delightstack/components';
 
-${'  '}let selected = $state<number[]>([]);
+${'  '}let selected = $state<string[]>([]);
 </script>
 
 <List type="radio" bind:value={selected}>
-${'  '}<ListItem>Small</ListItem>
-${'  '}<ListItem>Medium</ListItem>
-${'  '}<ListItem>Large</ListItem>
+${'  '}<ListItem value="small">Small</ListItem>
+${'  '}<ListItem value="medium">Medium</ListItem>
+${'  '}<ListItem value="large">Large</ListItem>
 </List>`}>
   <ListRadioDemo client:load />
 </ComponentPreview>
 
 ### Checkbox Multi-Select
 
-Multiple-select mode using checkboxes. The `value` array contains all selected indices.
+Multiple-select mode using checkboxes. The `value` array holds the `value` of each selected item.
 
 <ComponentPreview code={`<script>
 ${'  '}import { List, ListItem } from '@delightstack/components';
 
-${'  '}let selected = $state<number[]>([]);
+${'  '}let selected = $state<string[]>([]);
 </script>
 
 <List type="checkbox" bind:value={selected}>
-${'  '}<ListItem>Notifications</ListItem>
-${'  '}<ListItem>Email updates</ListItem>
-${'  '}<ListItem>SMS Alerts</ListItem>
+${'  '}<ListItem value="notifications">Notifications</ListItem>
+${'  '}<ListItem value="email">Email updates</ListItem>
+${'  '}<ListItem value="sms">SMS Alerts</ListItem>
 </List>`}>
   <ListCheckboxDemo client:load />
 </ComponentPreview>
@@ -98,7 +98,7 @@ a natural fit for settings lists.
 <ComponentPreview code={`<script>
 ${'  '}import { List, ListItem } from '@delightstack/components';
 
-${'  '}let selected = $state<number[]>([]);
+${'  '}let selected = $state<string[]>([]);
 </script>
 
 <List type="toggle" bind:value={selected}>
@@ -151,7 +151,7 @@ ${'  '}<ListItem>Another item</ListItem>
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
 | `type` | `'button' \| 'text' \| 'radio' \| 'checkbox' \| 'toggle'` | `'button'` | Interaction mode for items |
-| `value` | `number[]` | `[]` | Selected item indices (bindable) |
+| `value` | `(string \| number)[]` | `[]` | The `value` of each selected item, or its index when it has none (bindable) |
 | `dense` | `boolean` | `false` | Compact spacing |
 | `comfortable` | `boolean` | `false` | Relaxed spacing |
 | `filled` | `boolean` | `false` | Render on a subtle filled surface with rounded corners |
@@ -173,7 +173,7 @@ ${'  '}<ListItem>Another item</ListItem>
 | Event | Detail | Description |
 |-------|--------|-------------|
 | `ontouch` | `() => void` | Called when the first interaction occurs |
-| `onchange` | `(value: number[]) => void` | Called when selection changes |
+| `onchange` | `(detail: { value }) => void` | Called when selection changes |
 
 ## Types
 

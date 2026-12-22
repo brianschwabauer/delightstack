@@ -187,7 +187,7 @@ ${'  '}<Button value="month">Month</Button>
 | `stretch` | `boolean` | `false` | Fill the parent's width, the buttons sharing it equally |
 | `value` | `string \| number` | `undefined` | Bindable selected value. Setting it turns the group into a segmented control |
 | `selectable` | `boolean` | `false` | Make the group a segmented control while `value` is still undefined (nothing picked yet). Passing `onchange` does the same |
-| `onchange` | `(value) => void` | `undefined` | Called when the user picks an option |
+| `onchange` | `(detail: { value }) => void` | `undefined` | Called when the user picks an option |
 | `id` | `string` | auto-generated | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
 | `children` | `Snippet` | `undefined` | Child Button components |

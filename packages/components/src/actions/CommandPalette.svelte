@@ -272,7 +272,7 @@
 	import { focusTrap, preloadFocusTrap, ripple } from '@delightstack/utilities';
 	import { portal } from './Portal.svelte';
 	import { scrollbar } from './scrollbar.js';
-	import Shortcut from './Shortcut.svelte';
+	import Kbd from './Kbd.svelte';
 	import { matchesShortcut, parseShortcut } from './shortcut-keys.js';
 	import { registerOverlay } from './overlay-stack.js';
 
@@ -761,7 +761,7 @@
 								{/if}
 							</div>
 							{#if command.shortcut && command.shortcut.length > 0}
-								<Shortcut keys={command.shortcut} />
+								<Kbd keys={command.shortcut} />
 							{/if}
 						</div>
 					{/each}
@@ -800,6 +800,7 @@
 	.palette {
 		/* Clamp so an over-rounded --radius-xl can't blob this large panel — see --radius-cap. */
 		--_radius: min(var(--radius-xl), var(--radius-cap, 40px));
+		--color-bg: var(--color-surface);
 		position: fixed;
 		top: 20vh;
 		left: 50%;

@@ -2,7 +2,7 @@
 	import { flushSync, getContext, tick, untrack, type Snippet } from 'svelte';
 	import type { FieldsetContext } from './Fieldset.svelte';
 	import { onFormReset } from './form-reset.js';
-	import { ripple } from '@delightstack/utilities';
+	import { formatBytes, ripple } from '@delightstack/utilities';
 	import Button from '../actions/Button.svelte';
 
 	function humanizeAccept(accept_str: string): string {
@@ -192,12 +192,6 @@
 		return file.type.startsWith('image/');
 	}
 
-	function formatSize(bytes: number): string {
-		if (bytes < 1024) return `${bytes} B`;
-		if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-		return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-	}
-
 	function matchesAccept(file: File, accept_str: string): boolean {
 		const tokens = accept_str.split(',').map((t) => t.trim().toLowerCase());
 		const file_type = file.type.toLowerCase();
@@ -234,7 +228,7 @@
 
 			// Size validation
 			if (max_size && file.size > max_size) {
-				reject(file, `File exceeds maximum size of ${formatSize(max_size)}`);
+				reject(file, `File exceeds maximum size of ${formatBytes(max_size)}`);
 				continue;
 			}
 
@@ -524,7 +518,7 @@
 						{/if}
 						<div class="file-info">
 							<span class="file-name">{file.name}</span>
-							<span class="file-size">{formatSize(file.size)}</span>
+							<span class="file-size">{formatBytes(file.size)}</span>
 						</div>
 						<button
 							type="button"

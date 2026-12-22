@@ -25,6 +25,7 @@ function mountItem(type: ListContext['type'], props: Record<string, unknown>) {
 		disabled: false,
 		level: 1,
 		id: 'list',
+		register: () => () => {},
 	};
 	const target = document.createElement('ul');
 	document.body.append(target);
@@ -37,7 +38,9 @@ describe('ListItem onchange', () => {
 	for (const type of ['checkbox', 'toggle'] as const) {
 		it(`reports the new state of a ${type} row`, () => {
 			const calls: boolean[] = [];
-			const target = mountItem(type, { onchange: (value: boolean) => calls.push(value) });
+			const target = mountItem(type, {
+				onchange: (detail: { checked: boolean }) => calls.push(detail.checked),
+			});
 			const input = target.querySelector('input')!;
 			input.click();
 			flushSync();
@@ -50,7 +53,7 @@ describe('ListItem onchange', () => {
 	it('reports true when a radio row is chosen', () => {
 		const calls: boolean[] = [];
 		const target = mountItem('radio', {
-			onchange: (value: boolean) => calls.push(value),
+			onchange: (detail: { checked: boolean }) => calls.push(detail.checked),
 		});
 		target.querySelector('input')!.click();
 		flushSync();

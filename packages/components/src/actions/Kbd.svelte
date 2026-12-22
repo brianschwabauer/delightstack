@@ -8,18 +8,25 @@
 </script>
 
 <script lang="ts">
-	// Internal: the keycaps ContextMenu and CommandPalette draw for a shortcut, so the
-	// two can never drift apart. Not exported from the package.
+	// ContextMenu and CommandPalette draw their shortcuts with this too, so keycaps look
+	// the same everywhere.
 	let {
-		/** The shortcut's keys in order, e.g. `['Shift', 'Mod', 'G']` (see `shortcutKeyCap`) */
-		keys = [] as string[],
-	} = $props();
+		/**
+		 * The shortcut: a string like `'mod+k'` (`'g t'` for keys pressed one after the other)
+		 * or its keys in order, e.g. `['Shift', 'Mod', 'G']`. `Mod` prints ⌘ on Apple platforms
+		 * and Ctrl elsewhere
+		 */
+		keys,
+	}: { keys: string | string[] } = $props();
 
-	const caps = $derived(keys.map((key) => shortcutKeyCap(key, IS_APPLE)));
+	const parts = $derived(typeof keys === 'string' ? keys.split(/\s+|\+(?!$|\s)/) : keys);
+	const caps = $derived(
+		parts.filter(Boolean).map((key) => shortcutKeyCap(key, IS_APPLE)),
+	);
 </script>
 
 <span class="keys">
-	{#each caps as cap}
+	{#each caps as cap, i (i)}
 		<!-- One-character caps (letters and glyphs) share one square width, so a column of
 		     single-key shortcuts lines up -->
 		<kbd class:single={[...cap.text].length === 1} title={cap.name}>
@@ -50,7 +57,7 @@
 		/* the font's caps sit above the line box's center: a little top padding centers them */
 		padding: 0.1em 0.35em 0;
 		font-family: inherit;
-		font-size: 0.7rem;
+		font-size: max(0.75rem, 0.8em);
 		font-weight: 500;
 		color: var(--color-text-muted);
 		background-color: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08));

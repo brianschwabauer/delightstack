@@ -29,7 +29,7 @@
 		{
 			key: 'name',
 			label: 'Name',
-			minWidth: '180px',
+			min_width: '180px',
 			options: NAMES,
 			// Async commit → the cell shows a spinner, then a success check.
 			onedit: ({ row, value }) =>
@@ -59,7 +59,7 @@
 		{
 			key: 'role',
 			label: 'Role',
-			minWidth: '120px',
+			min_width: '120px',
 			editor: 'select',
 			options: ['Admin', 'Editor', 'Viewer'],
 			onedit: ({ row, value }) => {

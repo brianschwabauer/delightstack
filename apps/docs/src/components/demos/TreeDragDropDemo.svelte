@@ -5,7 +5,7 @@
 		{
 			id: 'documents',
 			label: 'Documents',
-			allowChildren: true,
+			allow_children: true,
 			children: [
 				{ id: 'report', label: 'report.pdf' },
 				{ id: 'notes', label: 'notes.txt' },
@@ -14,7 +14,7 @@
 		{
 			id: 'images',
 			label: 'Images',
-			allowChildren: true,
+			allow_children: true,
 			children: [
 				{ id: 'photo1', label: 'photo1.png' },
 				{ id: 'photo2', label: 'photo2.jpg' },

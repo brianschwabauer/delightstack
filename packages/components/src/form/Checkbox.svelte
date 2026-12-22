@@ -296,6 +296,8 @@
 
 <style>
 	.checkbox {
+		/* The same color as the fill, until the brand is too pale to see on the page */
+		--_edge: light-dark(var(--color-action-fg), var(--color-action));
 		display: flex;
 		flex-wrap: wrap;
 		align-items: flex-start;
@@ -431,7 +433,7 @@
 
 		&.checked {
 			.box {
-				stroke: var(--color-action, #1976d2);
+				stroke: var(--_edge);
 				fill: var(--color-action, #1976d2);
 			}
 			.check {
@@ -442,7 +444,7 @@
 
 		&.indeterminate {
 			.box {
-				stroke: var(--color-action, #1976d2);
+				stroke: var(--_edge);
 				fill: var(--color-action, #1976d2);
 			}
 			.dash {
@@ -469,7 +471,7 @@
 				transition: stroke-dashoffset 50ms cubic-bezier(0.4, 0, 0.2, 1);
 			}
 			.box {
-				stroke: var(--color-action, #1976d2);
+				stroke: var(--_edge);
 				fill: var(--color-action, #1976d2);
 			}
 		}

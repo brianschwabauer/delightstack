@@ -81,7 +81,7 @@ count-up starts the moment it arrives.
 | `value` | `number` | - | Target number to display; may arrive late (pair with `skeleton`) |
 | `duration` | `number` | `1500` | Animation duration in milliseconds |
 | `delay` | `number` | `0` | Delay before animation starts (ms) |
-| `decimals` | `number` | `0` | Number of decimal places |
+| `decimals` | `number` | as many as `value` has, up to 3 | Number of decimal places |
 | `prefix` | `string` | - | Text before the number (rendered small + top) |
 | `suffix` | `string` | - | Text after the number (rendered small + top) |
 | `format` | `(n: number) => string` | - | Custom formatter (overrides Intl.NumberFormat) |
@@ -112,4 +112,4 @@ count-up starts the moment it arrives.
 - `prefers-reduced-motion` disables all animation — the final value is shown immediately
 - `font-variant-numeric: tabular-nums` prevents layout shift during animation
 - Animation is triggered by `IntersectionObserver` — starts only when the element scrolls into view
-- On the server (SSR) the counter renders at `0`, matching the initial client render so hydration is seamless; it then counts up once visible (with JS disabled it stays at `0`, but the real value remains in `aria-label`)
+- The server renders the real number. If that number is already on screen when the page hydrates it stays put; one further down the page counts up when it scrolls into view

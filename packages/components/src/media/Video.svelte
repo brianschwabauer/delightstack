@@ -213,7 +213,7 @@
 
 		/** Time updated */
 		ontimeupdate = undefined as
-			| ((detail: { currentTime: number; duration: number }) => void)
+			| ((detail: { current_time: number; duration: number }) => void)
 			| undefined,
 
 		/** Error occurred */
@@ -255,7 +255,7 @@
 		onplay?: () => void;
 		onpause?: () => void;
 		onended?: () => void;
-		ontimeupdate?: (detail: { currentTime: number; duration: number }) => void;
+		ontimeupdate?: (detail: { current_time: number; duration: number }) => void;
 		onerror?: (detail: { error: MediaError }) => void;
 		onenterfullscreen?: () => void;
 		onexitfullscreen?: () => void;
@@ -1052,7 +1052,7 @@
 		if (!is_scrubbing && !pending_seek && duration > 0) {
 			current_time = player.currentTime;
 		}
-		ontimeupdate?.({ currentTime: player.currentTime, duration: player.duration });
+		ontimeupdate?.({ current_time: player.currentTime, duration: player.duration });
 	}
 
 	function handleVideoDurationChange() {

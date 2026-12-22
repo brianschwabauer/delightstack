@@ -49,6 +49,18 @@ describe('Breadcrumbs list', () => {
 		expect(entries[3].querySelector('.sep')).not.toBeNull();
 	});
 
+	it('takes two crumbs with the same address', () => {
+		const nav = render({
+			items: [
+				{ label: 'Files', href: '/files' },
+				{ label: 'Shared', href: '/files' },
+				{ label: 'Plan' },
+			],
+		});
+		expect(nav.textContent).toContain('Files');
+		expect(nav.textContent).toContain('Shared');
+	});
+
 	it('keeps the separators out of the list when the middle collapses', () => {
 		const nav = render({ items: [...items, { label: 'Billing' }], max_items: 3 });
 		for (const entry of Array.from(nav.querySelectorAll('ol > li'))) {

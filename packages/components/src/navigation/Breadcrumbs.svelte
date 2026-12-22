@@ -452,7 +452,7 @@
 						{#snippet children()}…{/snippet}
 						{#snippet menu({ close })}
 							<List>
-								{#each collapsedEntries as c (c.item.href ?? c.index)}
+								{#each collapsedEntries as c (c.index)}
 									<ListItem
 										href={c.item.href}
 										onclick={() => {
@@ -468,7 +468,7 @@
 				</li>
 
 				<!-- Middle items: collapse from the tail side inward as space shrinks -->
-				{#each middleEntries as m (m.item.href ?? m.index)}
+				{#each middleEntries as m (m.index)}
 					<li
 						class="collapse"
 						class:previous={m.index === n - 2}
@@ -482,7 +482,7 @@
 				{/each}
 
 				<!-- Tail: always visible -->
-				{#each tailEntries as t (t.item.href ?? t.index)}
+				{#each tailEntries as t (t.index)}
 					<li
 						class:current={t.isLast}
 						class:previous={t.index === n - 2}

@@ -1,0 +1,74 @@
+---
+title: Badge
+description: "A short label for a status, a count or a tag."
+---
+
+import { Badge } from '@delightstack/components/display';
+import BadgeRemovableDemo from '../../../../components/demos/BadgeRemovableDemo.svelte';
+import ComponentPreview from '../../../../components/ComponentPreview.astro';
+
+## Import
+
+```svelte
+import { Badge } from '@delightstack/components';
+```
+
+## Basic Usage
+
+<ComponentPreview code={`<Badge success>Paid</Badge>`}>
+	<Badge client:load success>Paid</Badge>
+</ComponentPreview>
+
+## Examples
+
+### Colors
+
+Plain by default. The color says what the text means, so the same status has the same color everywhere in an app.
+
+<ComponentPreview code={`<Badge>Draft</Badge>
+<Badge action>New</Badge>
+<Badge success>Paid</Badge>
+<Badge warning>Due soon</Badge>
+<Badge error>Overdue</Badge>
+<Badge info>In review</Badge>`}>
+	<Badge client:load>Draft</Badge>
+	<Badge client:load action>New</Badge>
+	<Badge client:load success>Paid</Badge>
+	<Badge client:load warning>Due soon</Badge>
+	<Badge client:load error>Overdue</Badge>
+	<Badge client:load info>In review</Badge>
+</ComponentPreview>
+
+### Filled and outline
+
+`filled` is for the one badge that has to be seen first. `outline` suits tags and categories.
+
+<ComponentPreview code={`<Badge error filled>3 overdue</Badge>
+<Badge outline>Archived</Badge>`}>
+	<Badge client:load error filled>3 overdue</Badge>
+	<Badge client:load outline>Archived</Badge>
+</ComponentPreview>
+
+### Removable
+
+<ComponentPreview code={`{#each tags as tag (tag)}
+${'  '}<Badge remove_label="Remove {tag}" onremove={() => remove(tag)}>{tag}</Badge>
+{/each}`}>
+	<BadgeRemovableDemo client:load />
+</ComponentPreview>
+
+
+## Props
+
+| Prop | Type | Default | Description |
+|------|------|---------|-------------|
+| `size` | `'00' \| '0' \| '1'` | `'0'` | Text size. Match the text beside it |
+| `action` `success` `warning` `error` `info` | `boolean` | `false` | Color |
+| `filled` | `boolean` | `false` | Solid fill instead of a tint |
+| `outline` | `boolean` | `false` | Border with no fill |
+| `icon` | `Component` | - | Icon before the text |
+| `onremove` | `() => void` | - | Shows a remove button and is called when it is pressed |
+| `remove_label` | `string` | `'Remove'` | The remove button's accessible name. Name the thing it removes |
+| `children` | `Snippet` | - | The text |
+| `id` | `string` | auto | Element ID |
+| `class` | `string` | `''` | Additional CSS classes |

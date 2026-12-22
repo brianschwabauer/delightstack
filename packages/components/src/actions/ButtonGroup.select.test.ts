@@ -46,7 +46,7 @@ describe('ButtonGroup selection without a starting value', () => {
 		const { option } = render({ onchange });
 		option('Month').click();
 		flushSync();
-		expect(onchange).toHaveBeenCalledWith('month');
+		expect(onchange).toHaveBeenCalledWith({ value: 'month' });
 		expect(option('Month').getAttribute('aria-pressed')).toBe('true');
 	});
 

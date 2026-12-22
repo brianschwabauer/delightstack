@@ -1,0 +1,34 @@
+---
+title: Kbd
+description: "Keycaps for a keyboard shortcut, printed the way the reader's keyboard has them."
+---
+
+import { Kbd } from '@delightstack/components/actions';
+import ComponentPreview from '../../../../components/ComponentPreview.astro';
+
+## Import
+
+```svelte
+import { Kbd } from '@delightstack/components';
+```
+
+## Basic Usage
+
+<ComponentPreview code={`<Kbd keys="mod+k" />`}>
+	<Kbd client:load keys="mod+k" />
+</ComponentPreview>
+
+`mod` prints ⌘ on Apple platforms and Ctrl elsewhere. Keys pressed one after the other are separated by a space:
+
+<ComponentPreview code={`<Kbd keys="g t" />`}>
+	<Kbd client:load keys="g t" />
+</ComponentPreview>
+
+At the end of a menu row, put it in a ListItem's `end` snippet.
+
+
+## Props
+
+| Prop | Type | Default | Description |
+|------|------|---------|-------------|
+| `keys` | `string \| string[]` | required | The shortcut (`'mod+shift+p'`), or its keys in order |

@@ -6,7 +6,7 @@
 	let {
 		selectable = false,
 		value = undefined as string | undefined,
-		onchange = undefined as undefined | ((value: string | number) => void),
+		onchange = undefined as undefined | ((detail: { value: string | number }) => void),
 		label = undefined as string | undefined,
 	} = $props();
 </script>

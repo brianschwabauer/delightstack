@@ -106,6 +106,10 @@
 		/** Custom class name */
 		class: class_name = '',
 
+		/** The css width (@example '16rem') of the field, which otherwise fills its container.
+		 * In a flex row it still shrinks when there is less room */
+		width = undefined as string | undefined,
+
 		/** Called when the value changes */
 		/**
 		 * Called when the selection changes. Return a promise to save on change:
@@ -915,6 +919,7 @@
 
 <div
 	class={['select', `size-${size}`, class_name].filter(Boolean).join(' ')}
+	style:width
 	class:dense
 	class:comfortable
 	class:filled
@@ -1293,6 +1298,15 @@
 </div>
 
 <style>
+	/* A real length, worked out once on the root: the ratio can hold an `em` (the touch
+	   floor in tokens.css), which would come out different on the smaller label.
+	   Registering is document-wide, so no other component may use this name. */
+	@property --_field-height {
+		syntax: '<length>';
+		inherits: true;
+		initial-value: 0px;
+	}
+
 	/* ================================================================== */
 	/*  ROOT                                                               */
 	/* ================================================================== */
@@ -1302,7 +1316,7 @@
 		/* Height scales off the font so the whole control scales from one
 		   number. The ratio is the SHARED --control-height-ratio (tokens.css),
 		   so Input, Select and Button land on the same height. */
-		--_height: calc(var(--_font) * var(--control-height-ratio, 3));
+		--_field-height: calc(var(--_font) * var(--control-height-ratio, 3));
 		--_radius: var(--radius-lg, 10px);
 		/* The control boundary must reach 3:1 against the page (WCAG 1.4.11);
 		   the decorative --color-border is for dividers and doesn't. */
@@ -1351,10 +1365,10 @@
 	}
 
 	.select.dense {
-		--_height: calc(var(--_font) * var(--control-height-ratio-dense, 2.5));
+		--_field-height: calc(var(--_font) * var(--control-height-ratio-dense, 2.5));
 	}
 	.select.comfortable {
-		--_height: calc(var(--_font) * var(--control-height-ratio-comfortable, 3.5));
+		--_field-height: calc(var(--_font) * var(--control-height-ratio-comfortable, 3.5));
 	}
 
 	.select.disabled {
@@ -1429,7 +1443,7 @@
 		align-items: center;
 		gap: 0.5em;
 		box-sizing: border-box;
-		min-height: var(--_height);
+		min-height: var(--_field-height);
 		/* No top margin: the bordered box IS the control's layout height, so a
 		   row of Input/Select/Button top-aligns. The floating label is
 		   absolutely positioned and straddles the top border out of flow — it
@@ -1541,7 +1555,7 @@
 		inset: 0 0 auto 0;
 		display: flex;
 		align-items: center;
-		height: var(--_height);
+		height: var(--_field-height);
 		margin: 0;
 		padding: 0;
 		box-sizing: border-box;
@@ -1640,7 +1654,7 @@
 	}
 	label.floated .label-text {
 		font-size: calc(var(--_font) * 0.8);
-		transform: translateY(calc(var(--_height) / -2));
+		transform: translateY(calc(var(--_field-height) / -2));
 		@supports (corner-shape: squircle) {
 			/* The floated left shoulder is widened to the 1em label offset below, so
 			   drop the text's own gap to keep it landing at the same spot (the
@@ -2238,7 +2252,7 @@
 		inset: 0;
 		z-index: -1;
 		width: 100%;
-		height: var(--_height);
+		height: var(--_field-height);
 		margin: 0;
 		padding: 0;
 		border: 0;

@@ -72,6 +72,9 @@
 		/** Whether to lock body scroll while the sheet is open */
 		blocking = true,
 
+		/** Heading at the top of the sheet, which also names it. For anything more, use `header` */
+		title = '',
+
 		/** Maximum width of the sheet in pixels (it stays centered when wider) */
 		max_width = 500,
 
@@ -683,7 +686,7 @@
 			role="dialog"
 			aria-modal={blocking ? 'true' : undefined}
 			aria-label={aria_label}
-			aria-labelledby={!aria_label && header ? `${id}-header` : undefined}
+			aria-labelledby={!aria_label && (header || title) ? `${id}-header` : undefined}
 			{@attach focusTrap({
 				// Only a blocking sheet keeps focus inside
 				enabled: open && blocking,
@@ -701,6 +704,10 @@
 			{#if header}
 				<div class="header" id="{id}-header">
 					{@render header(morph)}
+				</div>
+			{:else if title}
+				<div class="header">
+					<h2 id="{id}-header">{title}</h2>
 				</div>
 			{/if}
 
@@ -762,6 +769,7 @@
 		max-height: min(100svh, var(--top-snap, 100svh));
 		display: flex;
 		flex-direction: column;
+		--color-bg: var(--color-surface);
 		background-color: var(--color-surface, light-dark(#fff, #1c1c1f));
 		/* Clamp so an over-rounded --radius-2xl can't blob this large sheet — see --radius-cap. */
 		--_radius: min(var(--radius-2xl, 28px), var(--radius-cap, 40px));
@@ -813,6 +821,14 @@
 	.header {
 		flex-shrink: 0;
 		touch-action: none;
+		h2 {
+			margin: 0;
+			padding: 0.25rem 1.25rem 0.75rem;
+			font-size: var(--text-xl, 1.25rem);
+			font-weight: var(--font-weight-semibold, 600);
+			line-height: 1.25;
+			color: var(--color-text);
+		}
 	}
 
 	.content {

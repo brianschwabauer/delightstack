@@ -700,6 +700,8 @@
 		--inactive-height: 4px;
 		--gap: 7px;
 		--fill-color: var(--color-action, hsl(220 70% 55%));
+		/* The same color as the fill, until the brand is too pale to see on the page */
+		--_edge: inset 0 0 0 1px light-dark(var(--color-action-fg), var(--color-action));
 		/* Ink at low alpha rather than a ramp step, so the unfilled track stays
 		   visible on any surface in both schemes (bg-muted vanished in dark). */
 		--track-bg: color-mix(in oklch, var(--color-text, currentColor) 16%, transparent);
@@ -788,6 +790,7 @@
 	.track-segment.active {
 		height: var(--active-height);
 		background: var(--fill-color);
+		box-shadow: var(--_edge);
 		transition:
 			left 100ms ease,
 			width 100ms ease,
@@ -912,6 +915,7 @@
 		height: var(--handle-height);
 		border-radius: calc(var(--handle-width) / 2);
 		background: var(--fill-color);
+		box-shadow: var(--_edge);
 		transform: translate(-50%, -50%);
 		pointer-events: none;
 		z-index: 2;
@@ -926,14 +930,18 @@
 	/* Handle hover: widen + grow taller + halo */
 	.range-container:not(.disabled) .handle.hovering {
 		transform: translate(-50%, -50%) scale(1.5, 1.3);
-		box-shadow: 0 0 0 8px rgb(from var(--fill-color) r g b / 0.12);
+		box-shadow:
+			var(--_edge),
+			0 0 0 8px rgb(from var(--fill-color) r g b / 0.12);
 	}
 
 	/* During drag: bigger scale + larger halo, and instant position tracking
 	   (no `left`/`transform` easing) so it stays pinned under the pointer. */
 	.range-container:not(.disabled) .handle.dragging {
 		transform: translate(-50%, -50%) scale(1.5, 1.15);
-		box-shadow: 0 0 0 12px rgb(from var(--fill-color) r g b / 0.18);
+		box-shadow:
+			var(--_edge),
+			0 0 0 12px rgb(from var(--fill-color) r g b / 0.18);
 	}
 	.handle.dragging {
 		transition: box-shadow 150ms ease;
@@ -941,6 +949,7 @@
 
 	.disabled .handle {
 		background: var(--color-action-disabled, hsl(0 0% 70%));
+		box-shadow: none;
 	}
 
 	.disabled {

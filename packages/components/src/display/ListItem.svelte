@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { ripple } from '@delightstack/utilities';
-	import { getContext, type Snippet } from 'svelte';
+	import { getContext, untrack, type Component, type Snippet } from 'svelte';
 	import { type ListContext } from './List.svelte';
 	import { fade, type TransitionConfig } from 'svelte/transition';
 	import { backOut, quartOut } from 'svelte/easing';
@@ -14,6 +14,24 @@
 
 	const propId = $props.id();
 	let {
+		/**
+		 * What this row stands for in the List's `value` (radio, checkbox and toggle lists).
+		 * @default the row's index
+		 */
+		value = undefined as string | number | undefined,
+
+		/** Icon component shown before the label */
+		icon: Icon = undefined as Component<Record<string, never>> | undefined,
+
+		/** Anything else that goes before the label: an avatar, a thumbnail */
+		start = undefined as undefined | Snippet,
+
+		/** A second line under the label */
+		description = undefined as string | undefined,
+
+		/** Shown at the end of the row: a count, a badge, a shortcut. Not for buttons: use `menu` */
+		end = undefined as undefined | Snippet,
+
 		/** Whether this button/checkbox/radio should be disabled */
 		disabled = false,
 
@@ -67,7 +85,7 @@
 		children = undefined as undefined | Snippet,
 
 		/** Emits when the list item is selected/deselected */
-		onchange = undefined as ((value: boolean) => void) | undefined,
+		onchange = undefined as ((detail: { checked: boolean }) => void) | undefined,
 
 		/**
 		 * ARIA role for the row's own control (the `<button>`/`<a>` of a
@@ -87,7 +105,7 @@
 		 * If it returns a promise, the row manages its own loading feedback:
 		 * - A spinner appears only if the promise is still pending after ~100ms
 		 *   (faster resolves are treated as instant — no spinner flash).
-		 * - Once shown, the spinner stays for at least ~1s so it can't blink away.
+		 * - Once shown, the spinner stays for at least ~400ms so it can't blink away.
 		 * - On resolve, a brief success checkmark confirms the action; on reject,
 		 *   no checkmark is shown.
 		 */
@@ -98,14 +116,22 @@
 	} = $props();
 
 	let element = $state<HTMLElement | undefined>(undefined);
-	let checked = $state(false);
 	const context = getContext<ListContext | undefined>('list');
+	// A row with a `value` is right from the server render on; one that goes by its
+	// index only knows it once it's in the page
+	let checked = $state(
+		untrack(() => value !== undefined && !!context?.value?.includes(value)),
+	);
 
 	$effect(() => {
 		if (!context?.value) return;
 		if (!element?.parentElement?.children) return;
-		const index = Array.from(element.parentElement.children).indexOf(element);
-		checked = context.value.includes(index);
+		const item = value ?? Array.from(element.parentElement.children).indexOf(element);
+		checked = context.value.includes(item);
+	});
+	$effect(() => {
+		if (value === undefined || !element) return;
+		return context?.register(element, value);
 	});
 
 	/* Promise-aware loading timing (mirrors Button).
@@ -117,7 +143,7 @@
 	     transition) so the success check can slot in right after it clears.
 	   - CHECK_HOLD: how long the success checkmark lingers before easing out. */
 	const SHOW_DELAY = 100;
-	const MIN_VISIBLE = 1000;
+	const MIN_VISIBLE = 400;
 	const SPINNER_OUT = 150;
 	const CHECK_HOLD = 1000;
 
@@ -287,7 +313,7 @@
 		style:--level={context.level}>
 		{#if context.type === 'checkbox'}
 			<label for="checkbox-{id}" {@attach ripple(ripple_options)}>
-				{#if children}{@render children()}{/if}
+				{@render row()}
 				<div class="spacer"></div>
 				<input
 					type="checkbox"
@@ -295,7 +321,7 @@
 					name={id}
 					disabled={context.disabled || disabled}
 					{checked}
-					onchange={(e) => onchange?.(e.currentTarget.checked)} />
+					onchange={(e) => onchange?.({ checked: e.currentTarget.checked })} />
 				<!-- Presentational only: the hidden native input above owns
 				     interaction, focus and a11y. `inert` keeps the Checkbox from
 				     becoming a second focusable/clickable control. -->
@@ -308,7 +334,7 @@
 			</label>
 		{:else if context.type === 'toggle'}
 			<label for="toggle-{id}" {@attach ripple(ripple_options)}>
-				{#if children}{@render children()}{/if}
+				{@render row()}
 				<div class="spacer"></div>
 				<input
 					type="checkbox"
@@ -316,7 +342,7 @@
 					name={id}
 					disabled={context.disabled || disabled}
 					{checked}
-					onchange={(e) => onchange?.(e.currentTarget.checked)} />
+					onchange={(e) => onchange?.({ checked: e.currentTarget.checked })} />
 				<!-- Presentational only: the hidden native input above owns
 				     interaction, focus and a11y (List's change delegation treats it
 				     like a checkbox). `inert` keeps the Toggle from becoming a
@@ -330,14 +356,14 @@
 			</label>
 		{:else if context.type === 'radio'}
 			<label for="radio-{id}" {@attach ripple(ripple_options)}>
-				{#if children}{@render children()}{/if}
+				{@render row()}
 				<div class="spacer"></div>
 				<input
 					type="radio"
 					disabled={context.disabled || disabled}
 					id="radio-{id}"
 					name={context.id}
-					onchange={(e) => onchange?.(e.currentTarget.checked)}
+					onchange={(e) => onchange?.({ checked: e.currentTarget.checked })}
 					{checked} />
 				<span class="control" inert>
 					<Radio
@@ -365,7 +391,7 @@
 						handleClick(e);
 					}}
 					{@attach ripple(ripple_options)}>
-					{#if children}{@render children()}{/if}
+					{@render row()}
 				</a>
 			{:else}
 				<button
@@ -404,12 +430,12 @@
 							{/if}
 						</div>
 					{/if}
-					{#if children}{@render children()}{/if}
+					{@render row()}
 				</button>
 			{/if}
 		{:else if context.type === 'text'}
 			<span class="text-content">
-				{#if children}{@render children()}{/if}
+				{@render row()}
 			</span>
 		{/if}
 		{#if menu}
@@ -431,6 +457,23 @@
 	</li>
 {/if}
 
+{#snippet row()}
+	{#if Icon}
+		<span class="icon"><Icon /></span>
+	{:else if start}
+		<span class="start">{@render start()}</span>
+	{/if}
+	{#if Icon || start || end || description}
+		<span class="label">
+			{@render children?.()}
+			{#if description}<span class="description">{description}</span>{/if}
+		</span>
+	{:else}
+		{@render children?.()}
+	{/if}
+	{#if end}<span class="end">{@render end()}</span>{/if}
+{/snippet}
+
 {#snippet resetMenu()}
 	<ListContextReset>
 		{#if menu}{@render menu()}{/if}
@@ -439,6 +482,7 @@
 
 <style>
 	li {
+		--_pad-y: calc(0.25rem + var(--list-pad-y, 0px));
 		min-height: 3rem;
 		padding: 0;
 		margin: 0;
@@ -486,12 +530,16 @@
 		&.disabled .text-content {
 			color: var(--color-text-disabled);
 		}
+		/* A selected row is its own shape: no hairline along either edge of it */
+		&.active::after,
+		&.active + :global(li)::after {
+			opacity: 0;
+		}
 		&::after {
 			content: '';
 			position: absolute;
 			top: 0px;
-			right: 1rem;
-			left: 1rem;
+			inset-inline: 1rem;
 			/* --list-separator lets a host turn the hairlines off (menus do). */
 			border-top: solid 1px
 				var(--list-separator, color-mix(in oklch, transparent, var(--color-text) 6%));
@@ -503,7 +551,7 @@
 			a,
 			button,
 			label {
-				padding-top: calc(var(--border-inset, 0px) + 0.25rem);
+				padding-top: calc(var(--border-inset, 0px) + var(--_pad-y));
 				--_hl-top: var(--border-inset);
 			}
 		}
@@ -511,18 +559,19 @@
 			a,
 			button,
 			label {
-				padding-bottom: calc(var(--border-inset, 0px) + 0.25rem);
+				padding-bottom: calc(var(--border-inset, 0px) + var(--_pad-y));
 				--_hl-bottom: var(--border-inset);
 			}
 		}
 		&.dense {
 			--_radius: var(--radius-lg);
+			--_pad-y: var(--list-pad-y, 0px);
 			min-height: 2.5rem;
 			a,
 			button,
 			label {
-				padding-top: 0;
-				padding-bottom: 0;
+				padding-top: var(--_pad-y);
+				padding-bottom: var(--_pad-y);
 				padding-right: 1rem;
 				padding-left: calc(1rem + ((var(--level) - 1) * 1rem));
 			}
@@ -530,42 +579,41 @@
 				a,
 				button,
 				label {
-					padding-top: calc(var(--border-inset, 0px));
+					padding-top: calc(var(--border-inset, 0px) + var(--_pad-y));
 				}
 			}
 			&:last-child {
 				a,
 				button,
 				label {
-					padding-bottom: calc(var(--border-inset, 0px));
+					padding-bottom: calc(var(--border-inset, 0px) + var(--_pad-y));
 				}
 			}
 		}
 		&.comfortable {
 			--_radius: var(--radius-xl);
+			--_pad-y: calc(0.5rem + var(--list-pad-y, 0px));
 			min-height: 3.5rem;
 			a,
 			button,
 			label {
-				padding-top: 0.5rem;
-				padding-bottom: 0.5rem;
-				padding-left: calc(2rem + var(--list-pad-x, 0px));
-				padding-right: calc(
-					2rem + var(--list-pad-x, 0px) + ((var(--level) - 1) * 1.5rem)
-				);
+				padding-top: var(--_pad-y);
+				padding-bottom: var(--_pad-y);
+				padding-right: calc(2rem + var(--list-pad-x, 0px));
+				padding-left: calc(2rem + var(--list-pad-x, 0px) + ((var(--level) - 1) * 1.5rem));
 			}
 			&:first-child {
 				a,
 				button,
 				label {
-					padding-top: calc(var(--border-inset, 0px) + 0.5rem);
+					padding-top: calc(var(--border-inset, 0px) + var(--_pad-y));
 				}
 			}
 			&:last-child {
 				a,
 				button,
 				label {
-					padding-bottom: calc(var(--border-inset, 0px) + 0.5rem);
+					padding-bottom: calc(var(--border-inset, 0px) + var(--_pad-y));
 				}
 			}
 		}
@@ -650,6 +698,53 @@
 		}
 	}
 
+	.icon,
+	.start {
+		display: inline-flex;
+		align-items: center;
+		flex-shrink: 0;
+		margin-inline-end: 0.75rem;
+	}
+	.icon {
+		font-size: 1.25em;
+		color: var(--color-text-muted);
+		:global(svg) {
+			width: 1em;
+			height: 1em;
+		}
+		li:is(.active, .disabled) & {
+			color: inherit;
+		}
+	}
+	.label {
+		flex: 1;
+		min-width: 0;
+		overflow-wrap: break-word;
+	}
+	.description {
+		display: block;
+		margin-top: 0.125rem;
+		font-size: 0.875em;
+		line-height: 1.35;
+		color: var(--color-text-muted);
+	}
+	/* A second line needs air above and below it that one line gets from the row's height */
+	li:has(.description) {
+		--_pad-y: calc(0.625rem + var(--list-pad-y, 0px));
+		&.dense {
+			--_pad-y: calc(0.375rem + var(--list-pad-y, 0px));
+		}
+	}
+	.end {
+		display: inline-flex;
+		align-items: center;
+		flex-shrink: 0;
+		gap: 0.5rem;
+		margin-inline-start: 0.75rem;
+		font-size: 0.875em;
+		font-variant-numeric: tabular-nums;
+		color: var(--color-text-muted);
+	}
 	.spacer {
 		flex: 1;
 		min-width: 1.5rem;
@@ -688,8 +783,8 @@
 		/* Match the row's full height so the active background fills it (see the
 		 * align-self note on a/button/label). */
 		align-self: stretch;
-		padding-top: 0.25rem;
-		padding-bottom: 0.25rem;
+		padding-top: var(--_pad-y);
+		padding-bottom: var(--_pad-y);
 		padding-right: calc(1.5rem + var(--list-pad-x, 0px));
 		padding-left: calc(1.5rem + var(--list-pad-x, 0px) + ((var(--level) - 1) * 1rem));
 		display: flex;
@@ -729,10 +824,10 @@
 			padding-left: calc(1rem + ((var(--level) - 1) * 1rem));
 		}
 		li:first-child & {
-			padding-top: calc(var(--border-inset, 0px) + 0.25rem);
+			padding-top: calc(var(--border-inset, 0px) + var(--_pad-y));
 		}
 		li:last-child & {
-			padding-bottom: calc(var(--border-inset, 0px) + 0.25rem);
+			padding-bottom: calc(var(--border-inset, 0px) + var(--_pad-y));
 		}
 	}
 
@@ -740,8 +835,8 @@
 	button,
 	label {
 		flex: 1;
-		padding-top: 0.25rem;
-		padding-bottom: 0.25rem;
+		padding-top: var(--_pad-y);
+		padding-bottom: var(--_pad-y);
 		padding-right: calc(1.5rem + var(--list-pad-x, 0px));
 		padding-left: calc(1.5rem + var(--list-pad-x, 0px) + ((var(--level) - 1) * 1rem));
 		margin: 0;

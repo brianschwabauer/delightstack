@@ -97,8 +97,8 @@ Use the `onchange` callback to run logic when the theme changes.
 
 ```svelte
 <ThemeToggle
-  onchange={(newTheme) => {
-    console.log('Theme changed to:', newTheme);
+  onchange={({ theme }) => {
+    console.log('Theme changed to:', theme);
   }}
 />
 ```
@@ -125,13 +125,13 @@ Override the default tooltip text.
 | `tooltip` | `string` | `''` | Override the default tooltip text. Defaults to the `aria-label` value. |
 | `id` | `string` | `undefined` | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
-| `onchange` | `(theme: 'light' \| 'dark' \| 'auto') => void` | `undefined` | Called when the theme changes |
+| `onchange` | `(detail: { theme: 'light' \| 'dark' \| 'auto' }) => void` | `undefined` | Called when the theme changes |
 
 ## Events
 
 | Event | Detail | Description |
 |-------|--------|-------------|
-| `onchange` | `'light' \| 'dark' \| 'auto'` | Fires after cycling to a new theme state |
+| `onchange` | `{ theme: 'light' \| 'dark' \| 'auto' }` | Fires after cycling to a new theme state |
 
 ## Theme Cycle Order
 

@@ -43,8 +43,8 @@
 		/** Suffix shown smaller and top-aligned alongside the value (e.g. "%") */
 		suffix = undefined as string | undefined,
 
-		/** Number of decimal places for numeric values */
-		decimals = 0,
+		/** Number of decimal places for numeric values. By default as many as `value` has (up to 3) */
+		decimals = undefined as number | undefined,
 
 		/** Show loading skeleton */
 		skeleton = false,
@@ -80,6 +80,14 @@
 	}
 
 	const is_numeric = $derived(typeof value === 'number');
+	/** The value as text when it isn't counting up: the same digits Counter shows */
+	const value_text = $derived.by(() => {
+		if (typeof value !== 'number') return value;
+		return new Intl.NumberFormat(undefined, {
+			minimumFractionDigits: decimals,
+			maximumFractionDigits: decimals ?? 3,
+		}).format(value);
+	});
 
 	const resolved_trend = $derived.by<'up' | 'down' | 'neutral'>(() => {
 		if (trend) return trend;
@@ -155,7 +163,7 @@
 						{decimals} />
 				{:else}
 					{#if prefix}<span class="affix prefix">{prefix}</span>{/if}
-					{value}
+					{value_text}
 					{#if suffix}<span class="affix suffix">{suffix}</span>{/if}
 				{/if}
 			</div>

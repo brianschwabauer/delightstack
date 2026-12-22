@@ -143,16 +143,16 @@ ${'  '}let expanded = $state(['fruits', 'vegetables']);
 
 ### Flat Data with Parent IDs
 
-The component automatically detects flat data (arrays with `parentId` properties) and builds the tree structure internally.
+The component automatically detects flat data (arrays with `parent_id` properties) and builds the tree structure internally.
 
 <ComponentPreview code={`<Tree
 ${'  '}data={[
-${'  '}${'  '}{ id: '1', parentId: null, label: 'Root' },
-${'  '}${'  '}{ id: '2', parentId: '1', label: 'Child 1' },
-${'  '}${'  '}{ id: '3', parentId: '1', label: 'Child 2' },
-${'  '}${'  '}{ id: '4', parentId: '2', label: 'Grandchild 1' },
-${'  '}${'  '}{ id: '5', parentId: '2', label: 'Grandchild 2' },
-${'  '}${'  '}{ id: '6', parentId: '3', label: 'Grandchild 3' },
+${'  '}${'  '}{ id: '1', parent_id: null, label: 'Root' },
+${'  '}${'  '}{ id: '2', parent_id: '1', label: 'Child 1' },
+${'  '}${'  '}{ id: '3', parent_id: '1', label: 'Child 2' },
+${'  '}${'  '}{ id: '4', parent_id: '2', label: 'Grandchild 1' },
+${'  '}${'  '}{ id: '5', parent_id: '2', label: 'Grandchild 2' },
+${'  '}${'  '}{ id: '6', parent_id: '3', label: 'Grandchild 3' },
 ${'  '}]}
 ${'  '}selectable
 />`}>
@@ -293,7 +293,7 @@ The flat data format with parent references:
 ```typescript
 interface FlatTreeNode {
   id: string;
-  parentId: string | null;
+  parent_id: string | null;
   label: string;
   icon?: Component;
   disabled?: boolean;

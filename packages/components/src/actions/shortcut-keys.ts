@@ -1,5 +1,5 @@
 /**
- * What a shortcut's key prints on its keycap, for `Shortcut` (the keycaps that
+ * What a shortcut's key prints on its keycap, for `Kbd` (the keycaps that
  * `ContextMenu` and `CommandPalette` draw), and matching a shortcut string such as
  * `'mod+k'` against a keydown (CommandPalette's `shortcut` prop).
  *

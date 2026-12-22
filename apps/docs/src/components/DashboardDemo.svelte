@@ -190,7 +190,7 @@
 			{
 				label: 'Expenses',
 				data: [22000, 24000, 21000, 26000, 25000, 28000, 30000, 27000],
-				color: 'var(--color-bg-8)',
+				color: 'var(--color-text-muted)',
 			},
 		],
 	};

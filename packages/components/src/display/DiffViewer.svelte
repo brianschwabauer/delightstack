@@ -436,20 +436,13 @@
 		 * The third thing this component says, after the insertion green and the
 		 * deletion red.
 		 *
-		 * `@delightstack/styles` has no info hue, so this is derived from the
-		 * brand's action colour — but *rotated*, not borrowed. Used raw, a move
-		 * is drawn in the same colour as the focus ring, the links and every
-		 * other interactive affordance on the page, and a marked-up region of a
-		 * document reads as something you can click. Forty degrees is enough to
-		 * separate the two at a glance and little enough that the move still
-		 * belongs to the brand rather than arriving as a fourth accent. Filed as
-		 * DS-16: the styles package should carry a semantic `--color-info` and
-		 * components should stop deriving one each.
+		 * `--color-info` is its own hue: in the brand's action colour a move would be
+		 * drawn like the focus ring, the links and everything else you can click.
 		 *
 		 * Never the only signal: both ends carry the `⇅` glyph and an arrow
 		 * pointing at the other end.
 		 */
-		--moved: oklch(from var(--color-action, oklch(0.55 0.16 255)) l c calc(h + 40));
+		--moved: var(--color-info, oklch(0.5 0.13 250));
 		/*
 		 * The marker's *text*, lifted the way `--color-action-fg` lifts
 		 * `--color-action`: `--moved` is a surface colour — a rule, a ground, a

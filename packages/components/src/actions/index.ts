@@ -13,4 +13,6 @@ export { default as Portal, portal } from './Portal.svelte';
 export { scrollbar, type ScrollbarOptions } from './scrollbar.js';
 export { default as CommandPalette } from './CommandPalette.svelte';
 export type { CommandOption } from './CommandPalette.svelte';
+export { default as HelpTip } from './HelpTip.svelte';
+export { default as Kbd } from './Kbd.svelte';
 export { default as ThemeToggle } from './ThemeToggle.svelte';

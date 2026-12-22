@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { Button, confetti, toast } from '@delightstack/components';
 	import Badge from '$lib/Badge.svelte';
-	import { formatToString } from '@delightstack/utilities';
+	import { formatMoney } from '@delightstack/utilities';
 	import { invalidate } from '$app/navigation';
 	import { plans } from '$lib/plans';
 
@@ -48,7 +48,7 @@
 	}
 
 	function formatPrice(amount: number) {
-		return formatToString(amount / 100, { type: 'currency', currency: 'USD' });
+		return formatMoney(amount / 100);
 	}
 
 	function isCurrent(plan_id: string) {

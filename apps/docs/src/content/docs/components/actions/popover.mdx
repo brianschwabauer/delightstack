@@ -1,6 +1,6 @@
 ---
 title: Popover
-description: A floating content container with smart Floating UI positioning, multiple trigger modes, focus trapping, and hover trapezoid for safe diagonal mouse movement.
+description: A floating content container with automatic positioning, multiple trigger modes, focus trapping, and hover trapezoid for safe diagonal mouse movement.
 ---
 
 import ComponentPreview from '../../../../components/ComponentPreview.astro';
@@ -28,7 +28,7 @@ ${'  '}${'  '}let ref_element = $state(undefined);
 <Button bind:button_element={ref_element}>Toggle popover</Button>
 <Popover {ref_element} open_on_click>
 ${'  '}${'  '}<h2>Popover title</h2>
-${'  '}${'  '}<p>Positioned automatically using Floating UI.</p>
+${'  '}${'  '}<p>Flips and shifts to stay on screen.</p>
 ${'  '}${'  '}<p>Click outside to dismiss.</p>
 </Popover>
 `}>
@@ -189,7 +189,7 @@ ${'  '}${'  '}<p style="width: 240px">Stays inside the window.</p>
 | --------------------- | ----------------------- | -------------- | ------------------------------------------------------------------- |
 | `ref_element`          | `HTMLElement`           | `undefined`    | Element to position relative to                                     |
 | `opened`              | `boolean`               | `false`        | Controls visibility (`$bindable()`)                                 |
-| `placement`           | `Placement`             | `'bottom'`     | Preferred Floating UI placement                                     |
+| `placement`           | `Placement`             | `'bottom'`     | Preferred side and alignment; flips when there is no room            |
 | `strategy`            | `'absolute' \| 'fixed'` | `'fixed'`      | CSS positioning strategy. `'fixed'` renders through a Portal.       |
 | `arrow`               | `boolean`               | `true`         | Show arrow pointer toward the trigger                               |
 | `x`                   | `number`                | `undefined`    | X coordinate for virtual positioning (used instead of `ref_element`) |
@@ -204,6 +204,7 @@ ${'  '}${'  '}<p style="width: 240px">Stays inside the window.</p>
 | `hover_delay`          | `number`                | `100`          | Delay in ms before opening on hover                                 |
 | `dense`               | `boolean`               | `false`        | Reduced padding (`0.5rem 0.75rem`)                                  |
 | `comfortable`         | `boolean`               | `false`        | Increased padding (`1.5rem 2rem`)                                   |
+| `padding`             | `string`                | `undefined`    | Padding override: `'0'` for a menu or anything that runs to the edges |
 | `radius`              | `string`                | `undefined`    | Border radius override via `--popover-radius`                       |
 | `children`            | `Snippet`               | `undefined`    | Popover content                                                     |
 | `id`                  | `string`                | auto-generated | Element ID                                                          |

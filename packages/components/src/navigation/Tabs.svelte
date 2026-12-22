@@ -3,6 +3,9 @@
 
 	/** A single tab descriptor in the `tabs` array. */
 	export interface TabItem {
+		/** What `tab` is while this tab is active. Without one it is the tab's index,
+		    which points at another tab once the list changes. */
+		id?: string | number;
 		/** The label text shown in the tab button. */
 		label: string;
 		/** An optional badge (count or short string) shown after the label. */
@@ -11,7 +14,7 @@
 		disabled?: boolean;
 		/** The panel content for this tab. When omitted, the component's
 		    children are used as the panel instead (gate them yourself with the
-		    bound `tab` index). */
+		    bound `tab`). */
 		content?: Snippet;
 	}
 
@@ -26,10 +29,10 @@
 	const propId = $props.id();
 
 	let {
-		/** The index of the active tab (bindable). */
-		tab = $bindable(0),
+		/** The active tab (bindable): its `id`, or its index when it has none. */
+		tab = $bindable(0) as string | number,
 
-		/** The tabs to render, in order. The array index is the tab's value. */
+		/** The tabs to render, in order. */
 		tabs = [] as TabItem[],
 
 		/** Use pill-shaped tab buttons. */
@@ -67,7 +70,7 @@
 		skeleton_count = 3,
 
 		/** Called when the active tab changes. */
-		onchange = undefined as ((detail: { tab: number }) => void) | undefined,
+		onchange = undefined as ((detail: { tab: string | number }) => void) | undefined,
 
 		/** The ID of the element. */
 		id = propId,
@@ -76,27 +79,39 @@
 		class: class_name = '',
 
 		/** Panel content used when a tab has no `content` snippet. Receives the
-		    active tab index and a `select` helper. */
+		    active tab (as `tab`) and a `select` helper. */
 		children = undefined as
 			| undefined
-			| Snippet<[{ tab: number; select: (i: number) => void }]>,
+			| Snippet<[{ tab: string | number; select: (tab: string | number) => void }]>,
 	} = $props();
 
 	/* ------------------------------------------------------------------ */
 	/*  Active tab + selection                                            */
 	/* ------------------------------------------------------------------ */
-	function select(i: number) {
+	/** The active tab's index. A `tab` that matches none shows the first. */
+	const active = $derived(
+		Math.max(
+			0,
+			tabs.findIndex((t, i) => (t.id ?? i) === tab),
+		),
+	);
+
+	function selectIndex(i: number) {
 		const item = tabs[i];
-		if (disabled || !item || item.disabled || i === tab) return;
-		tab = i;
-		onchange?.({ tab: i });
+		if (disabled || !item || item.disabled || i === active) return;
+		tab = item.id ?? i;
+		onchange?.({ tab });
+	}
+
+	function select(target: string | number) {
+		selectIndex(tabs.findIndex((t, i) => (t.id ?? i) === target));
 	}
 
 	/** Track navigation direction (for the slide transition). */
-	let prevTab = tab;
+	let prevTab = untrack(() => active);
 	let direction = $state(1);
 	$effect(() => {
-		const next = tab;
+		const next = active;
 		untrack(() => {
 			if (next !== prevTab) {
 				direction = next > prevTab ? 1 : -1;
@@ -105,7 +120,7 @@
 		});
 	});
 
-	const activeContent = $derived(tabs[tab]?.content);
+	const activeContent = $derived(tabs[active]?.content);
 
 	/* ------------------------------------------------------------------ */
 	/*  Sliding indicator                                                 */
@@ -129,7 +144,7 @@
 	let settled = $state(false);
 
 	function measure() {
-		const el = tabEls[tab];
+		const el = tabEls[active];
 		if (!listEl || !el) {
 			indicatorStyle = 'opacity: 0;';
 			return;
@@ -212,7 +227,7 @@
 		void _deps;
 		if (skeleton) return;
 		measure();
-		const current = tab;
+		const current = active;
 		untrack(() => {
 			if (current !== revealed) reveal(current);
 		});
@@ -266,13 +281,13 @@
 		// scroll would stop with the tab at the edge, under the fade.
 		if (el) el.focus({ preventScroll: orientation !== 'vertical' });
 		reveal(i, true);
-		select(i);
+		selectIndex(i);
 	}
 
 	function onKeyDown(e: KeyboardEvent, i: number) {
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
-			select(i);
+			selectIndex(i);
 			return;
 		}
 		const vertical = orientation === 'vertical';
@@ -357,7 +372,7 @@
 	/** keep_mounted: the tabs whose panels have been shown, so they stay mounted */
 	let shown_tabs = $state<number[]>([]);
 	$effect(() => {
-		const current = tab;
+		const current = active;
 		if (!keep_mounted) return;
 		untrack(() => {
 			if (!shown_tabs.includes(current)) shown_tabs = [...shown_tabs, current];
@@ -367,7 +382,7 @@
 	function controlsId(i: number) {
 		if (!keep_mounted) return hasPanel ? panelId : undefined;
 		if (tabs[i]?.content) {
-			return i === tab || shown_tabs.includes(i) ? `${panelId}-${i}` : undefined;
+			return i === active || shown_tabs.includes(i) ? `${panelId}-${i}` : undefined;
 		}
 		// Tabs without their own `content` share the children panel, rendered only
 		// while the active tab has no `content`
@@ -411,15 +426,15 @@
 					type="button"
 					role="tab"
 					class="tab"
-					class:active={tab === i}
+					class:active={active === i}
 					class:disabled={isDisabled}
-					aria-selected={tab === i}
+					aria-selected={active === i}
 					aria-disabled={isDisabled || undefined}
 					aria-controls={controlsId(i)}
 					id="tab-{id}-{i}"
-					tabindex={tab === i ? 0 : -1}
+					tabindex={active === i ? 0 : -1}
 					bind:this={tabEls[i]}
-					onclick={() => select(i)}
+					onclick={() => selectIndex(i)}
 					onkeydown={(e) => onKeyDown(e, i)}
 					{@attach ripple({ enabled: !isDisabled, zIndex: 0 })}>
 					<span class="label">{t.label}</span>
@@ -434,15 +449,15 @@
 			<div class="panels" class:animated={effTransition !== 'none' && !keep_mounted}>
 				{#if keep_mounted}
 					{#each tabs as t, i (i)}
-						{#if t.content && (i === tab || shown_tabs.includes(i))}
+						{#if t.content && (i === active || shown_tabs.includes(i))}
 							<div
 								class="panel"
 								role="tabpanel"
 								id="{panelId}-{i}"
 								aria-labelledby="tab-{id}-{i}"
 								tabindex="0"
-								hidden={i !== tab}
-								inert={i !== tab}>
+								hidden={i !== active}
+								inert={i !== active}>
 								{@render t.content()}
 							</div>
 						{/if}
@@ -452,7 +467,7 @@
 							class="panel"
 							role="tabpanel"
 							id={panelId}
-							aria-labelledby="tab-{id}-{tab}"
+							aria-labelledby="tab-{id}-{active}"
 							tabindex="0">
 							{@render children({ tab, select })}
 						</div>
@@ -462,7 +477,7 @@
 						class="panel"
 						role="tabpanel"
 						id={panelId}
-						aria-labelledby="tab-{id}-{tab}"
+						aria-labelledby="tab-{id}-{active}"
 						tabindex="0">
 						{#if activeContent}
 							{@render activeContent()}
@@ -471,12 +486,12 @@
 						{/if}
 					</div>
 				{:else}
-					{#key tab}
+					{#key active}
 						<div
 							class="panel"
 							role="tabpanel"
 							id={panelId}
-							aria-labelledby="tab-{id}-{tab}"
+							aria-labelledby="tab-{id}-{active}"
 							tabindex="0"
 							in:panelIn
 							out:panelOut>

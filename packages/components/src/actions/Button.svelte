@@ -175,10 +175,11 @@
 		/** Whether the dropdown menu should close when the user clicks a button like element inside of it */
 		popover_close_on_inside_click = false,
 
-		/** The placement of the popover (used when either "menu" or "dropdown" is provided) */
-		popover_placement = 'bottom-end' as PopoverPlacement,
+		/** The placement of the popover (used when either "menu" or "dropdown" is provided).
+		 * By default under the button, lined up with whichever edge leaves it more room */
+		popover_placement = undefined as PopoverPlacement | undefined,
 
-		/** The placement of the popover (used when either "menu" or "dropdown" is provided) */
+		/** The CSS position of the popover (used when either "menu" or "dropdown" is provided) */
 		popover_strategy = 'fixed' as PopoverStrategy,
 
 		/** Whether the intial focus should not be set automatically when opening the popover */
@@ -206,7 +207,7 @@
 		 * If it returns a promise, the button manages its own loading feedback:
 		 * - A spinner appears only if the promise is still pending after ~100ms
 		 *   (faster resolves are treated as instant — no spinner flash).
-		 * - Once shown, the spinner stays for at least ~1s so it can't blink away.
+		 * - Once shown, the spinner stays for at least ~400ms so it can't blink away.
 		 * - On resolve, a brief success checkmark confirms the action; on reject,
 		 *   no checkmark is shown.
 		 */
@@ -295,7 +296,7 @@
 	     right after the spinner clears.
 	   - CHECK_HOLD: how long the success checkmark lingers before easing out. */
 	const SHOW_DELAY = 100;
-	const MIN_VISIBLE = 1000;
+	const MIN_VISIBLE = 400;
 	const SPINNER_OUT = 150;
 	const CHECK_HOLD = 1000;
 
@@ -473,6 +474,17 @@
 			rest['aria-expanded'] === 'true',
 	);
 
+	/** Without a `popover_placement` a menu lines up with the edge of the button that
+	 *  leaves it the most room: the start on the left half of the window, the end on
+	 *  the right half. */
+	const menu_placement = $derived.by((): PopoverPlacement => {
+		if (popover_placement) return popover_placement;
+		const trigger = dropdownActive ? dropdownTrigger : menuActive ? button_element : null;
+		if (!trigger) return 'bottom-end';
+		const { left, width } = trigger.getBoundingClientRect();
+		return left + width / 2 < window.innerWidth / 2 ? 'bottom-start' : 'bottom-end';
+	});
+
 	function closeMenu() {
 		if (menuActive) menuActive = false;
 		if (dropdownActive) dropdownActive = false;
@@ -610,7 +622,7 @@
 		strategy={popover_strategy}
 		close_on_inside_click={popover_close_on_inside_click}
 		disable_initial_focus={popover_disable_initial_focus}
-		placement={popover_placement}
+		placement={menu_placement}
 		radius="calc(var(--radius-lg, 10px) * 1.5)">
 		{@render menu({ close: closeMenu })}
 	</Popover>
@@ -624,7 +636,7 @@
 		strategy={popover_strategy}
 		close_on_inside_click={popover_close_on_inside_click}
 		disable_initial_focus={popover_disable_initial_focus}
-		placement={popover_placement}
+		placement={menu_placement}
 		radius="calc(var(--radius-lg, 10px) * 1.5)">
 		{@render dropdown({ close: closeMenu })}
 	</Popover>
@@ -1193,7 +1205,7 @@
 			background-color: var(--color-bg);
 			color: var(--color-text);
 			cursor: pointer;
-			padding: 0.75em 1.5em;
+			padding: var(--_pad-y, 0.5em) calc(var(--control-pad-x, 1em) * 1.5);
 			/* Set an explicit line-height so the label centers symmetrically
 			 * regardless of the host page's inherited line-height. Inheriting a
 			 * loose prose line-height (e.g. 1.75) leaves fractional half-leading
@@ -1414,7 +1426,7 @@
 			button:not(.dropdown-trigger),
 			a {
 				line-height: 1em;
-				padding: 0.5em 1em;
+				padding: 0.5em calc(var(--control-pad-x-dense, 0.75em) * 4 / 3);
 				gap: 0.3em;
 			}
 			&.has-dropdown-trigger {
@@ -1435,7 +1447,7 @@
 		&.comfortable {
 			button:not(.dropdown-trigger),
 			a {
-				padding: 1em 2em;
+				padding: 0.5em calc(var(--control-pad-x-comfortable, 1.25em) * 1.6);
 				gap: 0.65em;
 			}
 			&.has-dropdown-trigger {

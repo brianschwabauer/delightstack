@@ -82,7 +82,7 @@
 		 */
 		selectable = false,
 		/** Called with the new value when the user picks an option */
-		onchange = undefined as undefined | ((value: string | number) => void),
+		onchange = undefined as undefined | ((detail: { value: string | number }) => void),
 
 		/** The ID of the element. @defaults to a random ID */
 		id = propId,
@@ -141,7 +141,7 @@
 		select(next) {
 			if (next === value) return;
 			value = next;
-			onchange?.(next);
+			onchange?.({ value: next });
 		},
 	};
 	setContext<ButtonGroupContext>('button-group', context);
@@ -175,6 +175,16 @@
 		padding: var(--_inset);
 		gap: 2px !important;
 		border: 1px solid var(--color-border-control, var(--color-border));
+		/* The frame is one control tall, like the Input or Select beside it, so
+		   the options inside give up its inset and border. Their ratio is worked
+		   out on each of them (`1em` is theirs) from the ratio the group got. */
+		--_ratio: var(--control-height-ratio, 3);
+		--_frame: calc(2 * var(--_inset) + 2px);
+		& > :global(.button) {
+			--control-height-ratio: calc(var(--_ratio) - tan(atan2(var(--_frame), 1em)));
+			/* Room for two lines of a wrapped label, without holding a compact one open */
+			--_pad-y: 0.25em;
+		}
 		border-radius: calc(var(--action-radius, var(--radius-lg, 10px)) + var(--_inset));
 		@supports (corner-shape: squircle) {
 			corner-shape: squircle;

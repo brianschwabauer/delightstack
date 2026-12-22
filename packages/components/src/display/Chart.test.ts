@@ -48,6 +48,38 @@ function mountChart(props: Record<string, unknown>) {
 }
 
 describe('Chart', () => {
+	it('keeps a curved line between the points it joins', () => {
+		// A flat run at zero before a spike: a curve that overshoots dips below zero
+		const target = mountChart({
+			type: 'line',
+			curve: true,
+			data: {
+				labels: ['a', 'b', 'c', 'd', 'e'],
+				datasets: [{ label: 'Orders', data: [0, 0, 0, 40, 3] }],
+			},
+		});
+		const path = Array.from(
+			target.querySelectorAll('path'),
+			(el) => el.getAttribute('d')!,
+		)
+			.filter((d) => d.includes('C') && !d.includes('Z'))
+			.at(0)!;
+		const [start, ...curves] = path.split('C');
+		let from_y = Number(start.trim().split(/[\s,]+/)[2]);
+		expect(curves).toHaveLength(4);
+		for (const curve of curves) {
+			const [, y1, , y2, , y] = curve
+				.trim()
+				.split(/[\s,]+/)
+				.map(Number);
+			for (const control of [y1, y2]) {
+				expect(control).toBeGreaterThanOrEqual(Math.min(from_y, y) - 0.001);
+				expect(control).toBeLessThanOrEqual(Math.max(from_y, y) + 0.001);
+			}
+			from_y = y;
+		}
+	});
+
 	it('draws the outline of a pie with nothing to slice', () => {
 		const zeros = { labels: ['A', 'B'], datasets: [{ label: 'Votes', data: [0, 0] }] };
 		const pie = mountChart({ type: 'pie', data: zeros });

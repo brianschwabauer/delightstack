@@ -37,7 +37,7 @@
 		document.documentElement.dataset.theme = is_dark ? 'dark' : 'light';
 	});
 
-	function persist(value: 'light' | 'dark' | 'auto') {
+	function persist({ theme: value }: { theme: 'light' | 'dark' | 'auto' }) {
 		try {
 			localStorage.setItem(STARLIGHT_KEY, value);
 		} catch {

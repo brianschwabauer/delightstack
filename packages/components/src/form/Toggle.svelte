@@ -573,6 +573,8 @@
 
 	.checked .track {
 		background-color: var(--color-action, hsl(220 70% 55%));
+		/* The same color as the fill, until the brand is too pale to see on the page */
+		box-shadow: inset 0 0 0 1px light-dark(var(--color-action-fg), var(--color-action));
 	}
 
 	/* Hover: the track's tint snaps in and eases back out (the base rule's

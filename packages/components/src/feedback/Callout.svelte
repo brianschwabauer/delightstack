@@ -270,7 +270,6 @@
 		--_pad-y: 1rem;
 		--_pad-x: 1.25rem;
 		--_gap: 0.75rem;
-		--_accent-bar-margin: -0.25rem;
 		display: grid;
 		grid-template-rows: 1fr;
 		border-radius: var(--radius-lg);
@@ -328,11 +327,6 @@
 
 			.inner {
 				justify-content: center;
-
-				/* Solid banners carry their color as the background — no accent bar. */
-				&::before {
-					content: none;
-				}
 			}
 
 			.icon,
@@ -355,7 +349,6 @@
 			--_pad-y: 0.5rem;
 			--_pad-x: 0.75rem;
 			--_gap: 0.5rem;
-			--_accent-bar-margin: 0;
 			--radius-lg: var(--radius-md);
 		}
 
@@ -363,7 +356,6 @@
 			--_pad-y: 1.25rem;
 			--_pad-x: 1.75rem;
 			--_gap: 1rem;
-			--_accent-bar-margin: -0.5rem;
 		}
 
 		&.skeleton {
@@ -412,24 +404,6 @@
 		   instead of riding above them. */
 		&:not(:has(.title)) {
 			align-items: center;
-		}
-
-		/* Accent bar. A border-left used to provide this emphasis, but a flush
-		 * border fights the rounded corners (the radius curves the bar's ends
-		 * into awkward slivers). A pill-shaped bar floating inside the padding
-		 * keeps the emphasis and leaves the corners clean. The negative margin
-		 * pulls it into the left padding so the space on either side of the bar
-		 * equals the flex gap. */
-		&::before {
-			content: '';
-			align-self: stretch;
-			flex-shrink: 0;
-			width: 4px;
-			border-radius: var(--radius-full);
-			background: var(--callout-fg);
-			margin-left: calc(var(--_gap) - var(--_pad-x));
-			margin-top: var(--_accent-bar-margin);
-			margin-bottom: var(--_accent-bar-margin);
 		}
 	}
 

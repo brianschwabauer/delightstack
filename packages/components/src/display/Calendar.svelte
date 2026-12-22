@@ -11,7 +11,7 @@
 		/** Custom color for the event chip */
 		color?: string;
 		/** Whether the event spans the whole day (rendered in the all-day row) */
-		allDay?: boolean;
+		all_day?: boolean;
 	}
 
 	export interface MarkedDate {

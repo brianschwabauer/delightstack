@@ -626,10 +626,10 @@
 
 		&.selected {
 			.ring {
-				stroke: var(--color-action, #1976d2);
+				stroke: light-dark(var(--color-action-fg), var(--color-action));
 			}
 			.dot {
-				fill: var(--color-action, #1976d2);
+				fill: light-dark(var(--color-action-fg), var(--color-action));
 				transform: scale(1);
 			}
 		}

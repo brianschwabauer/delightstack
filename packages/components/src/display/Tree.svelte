@@ -15,7 +15,7 @@
 		/** A node with no children: with `load_children`, it isn't offered as one to load. */
 		leaf?: boolean;
 		/** Whether this node can accept children via drag-and-drop (defaults to true if node has children array) */
-		allowChildren?: boolean;
+		allow_children?: boolean;
 		/** Arbitrary user data attached to the node (passed back in selection/drop callbacks) */
 		data?: unknown;
 	}
@@ -24,7 +24,7 @@
 		/** Unique identifier for the node */
 		id: string;
 		/** The `id` of the parent node, or `null` for root-level nodes */
-		parentId: string | null;
+		parent_id: string | null;
 		/** Display text for the node */
 		label: string;
 		/** Icon component shown before the label */
@@ -146,7 +146,7 @@
 	/* ------------------------------------------------------------------ */
 
 	function isFlat(d: TreeNode[] | FlatTreeNode[]): d is FlatTreeNode[] {
-		return d.length > 0 && 'parentId' in d[0];
+		return d.length > 0 && 'parent_id' in d[0];
 	}
 
 	function buildTreeFromFlat(flat: FlatTreeNode[]): TreeNode[] {
@@ -168,10 +168,10 @@
 
 		for (const item of flat) {
 			const node = map.get(item.id)!;
-			if (item.parentId === null) {
+			if (item.parent_id === null) {
 				roots.push(node);
 			} else {
-				const parent = map.get(item.parentId);
+				const parent = map.get(item.parent_id);
 				if (parent) {
 					parent.children!.push(node);
 				}
@@ -1136,7 +1136,7 @@
 		const threshold = height / 4;
 
 		const can_have_children =
-			node.allowChildren !== undefined ? node.allowChildren : !!node.children;
+			node.allow_children !== undefined ? node.allow_children : !!node.children;
 
 		if (y < threshold) {
 			drop_position = 'before';

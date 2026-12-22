@@ -26,7 +26,7 @@ function mountTable(props: Record<string, unknown>) {
 		props: {
 			data: PEOPLE,
 			columns: [
-				{ key: 'name', label: 'Name', minWidth: '80px' },
+				{ key: 'name', label: 'Name', min_width: '80px' },
 				{ key: 'age', label: 'Age' },
 			],
 			...props,

@@ -71,8 +71,19 @@ so you can gate them however you like:
 ```
 
 The children snippet also receives `{ tab, select }`, so
-`{#snippet children({ tab, select })}` works too if you want the current index or a
-programmatic `select(i)` helper.
+`{#snippet children({ tab, select })}` works too if you want the current tab or a
+programmatic `select(tab)` helper.
+
+### Tabs with ids
+
+Give tabs an `id` and `tab` holds that instead of an index. It reads better in code, fits
+in a URL, and stays right when tabs are added or removed:
+
+```svelte
+<Tabs bind:tab tabs={[{ id: 'inbox', label: 'Inbox' }, { id: 'sent', label: 'Sent' }]}>
+  {#if tab === 'inbox'}…{/if}
+</Tabs>
+```
 
 ## Examples
 
@@ -180,7 +191,7 @@ final list's height so nothing shifts when content arrives.
 
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
-| `tab` | `number` | `0` | Index of the active tab (`$bindable`) |
+| `tab` | `string \| number` | `0` | The active tab: its `id`, or its index when it has none (`$bindable`) |
 | `tabs` | `TabItem[]` | `[]` | The tab buttons to render, in order. The array index is the tab's value. |
 | `transition` | `'none' \| 'fade' \| 'slide'` | `'none'` | How the panel animates between tabs |
 | `keep_mounted` | `boolean` | `false` | Keep each tab's `content` panel mounted once shown (hidden and `inert` while inactive), so form drafts and scroll positions survive switching tabs. Panels then switch without `transition` |
@@ -192,7 +203,7 @@ final list's height so nothing shifts when content arrives.
 | `disabled` | `boolean` | `false` | Disable all tabs |
 | `skeleton` | `boolean` | `false` | Show skeleton loading state |
 | `skeleton_count` | `number` | `3` | Number of skeleton tab placeholders |
-| `onchange` | `(detail: { tab: number }) => void` | `undefined` | Called when the active tab changes |
+| `onchange` | `(detail: { tab: string \| number }) => void` | `undefined` | Called when the active tab changes |
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
 | `children` | `Snippet<[{ tab, select }]>` | `undefined` | Panel content used when a tab has no `content` snippet |
@@ -203,6 +214,7 @@ Each entry in the `tabs` array:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `id` | `string` | `undefined` | What `tab` holds while this tab is active. Without it, the tab's index |
 | `label` | `string` | — | The tab button's label text |
 | `badge` | `string \| number` | `undefined` | A badge shown after the label |
 | `disabled` | `boolean` | `false` | Disable this individual tab |
@@ -212,7 +224,7 @@ Each entry in the `tabs` array:
 
 | Event | Detail | Description |
 |-------|--------|-------------|
-| `onchange` | `{ tab: number }` | Fires when the active tab index changes |
+| `onchange` | `{ tab: string \| number }` | Fires when the active tab changes |
 
 ## Types
 

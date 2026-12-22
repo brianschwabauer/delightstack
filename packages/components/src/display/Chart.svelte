@@ -342,20 +342,34 @@
 
 		let d = `M ${points[0].x} ${points[0].y}`;
 
-		if (use_curve && points.length > 1) {
-			for (let i = 0; i < points.length - 1; i++) {
-				const p0 = points[Math.max(0, i - 1)];
+		if (use_curve && points.length > 2) {
+			// Monotone cubic (Fritsch-Carlson): the curve never leaves the range of the two
+			// points it joins, so it can't show a peak or a dip that isn't in the data.
+			const slopes = points.slice(1).map((p, i) => {
+				const dx = p.x - points[i].x;
+				return dx === 0 ? 0 : (p.y - points[i].y) / dx;
+			});
+			const tangents = points.map((_, i) => {
+				if (i === 0 || i === points.length - 1) return 0;
+				const before = points[i].x - points[i - 1].x;
+				const after = points[i + 1].x - points[i].x;
+				const s0 = slopes[i - 1];
+				const s1 = slopes[i];
+				if (s0 * s1 <= 0) return 0;
+				const mean = (s0 * after + s1 * before) / (before + after);
+				return (
+					Math.sign(s0) * 2 * Math.min(Math.abs(s0), Math.abs(s1), Math.abs(mean) / 2)
+				);
+			});
+			const last = points.length - 1;
+			tangents[0] = (3 * slopes[0] - tangents[1]) / 2;
+			tangents[last] = (3 * slopes[last - 1] - tangents[last - 1]) / 2;
+
+			for (let i = 0; i < last; i++) {
 				const p1 = points[i];
 				const p2 = points[i + 1];
-				const p3 = points[Math.min(points.length - 1, i + 2)];
-
-				const tension = 0.3;
-				const cp1x = p1.x + (p2.x - p0.x) * tension;
-				const cp1y = p1.y + (p2.y - p0.y) * tension;
-				const cp2x = p2.x - (p3.x - p1.x) * tension;
-				const cp2y = p2.y - (p3.y - p1.y) * tension;
-
-				d += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${p2.x} ${p2.y}`;
+				const third = (p2.x - p1.x) / 3;
+				d += ` C ${p1.x + third} ${p1.y + tangents[i] * third}, ${p2.x - third} ${p2.y - tangents[i + 1] * third}, ${p2.x} ${p2.y}`;
 			}
 		} else {
 			for (let i = 1; i < points.length; i++) {

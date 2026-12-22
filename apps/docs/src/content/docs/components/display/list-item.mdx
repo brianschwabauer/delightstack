@@ -146,6 +146,11 @@ ${'  '}<ListItem>Available action</ListItem>
 
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
+| `value` | `string \| number` | index | What the row stands for in the List's `value`. Needed when rows can be sorted, filtered or reordered |
+| `icon` | `Component` | - | Icon before the text |
+| `start` | `Snippet` | - | Something else before the text, such as an Avatar |
+| `description` | `string` | - | Second line under the text |
+| `end` | `Snippet` | - | After the text, at the end of the row: a count, a Badge, a Kbd |
 | `disabled` | `boolean` | `false` | Disable interaction |
 | `active` | `boolean` | `false` | Force active/selected appearance |
 | `loading` | `boolean` | `undefined` | Show the loading spinner on the action row manually. Leave unset to let a promise-returning `onclick` drive it |
@@ -168,7 +173,7 @@ ${'  '}<ListItem>Available action</ListItem>
 | Event | Detail | Description |
 |-------|--------|-------------|
 | `onclick` | `(e: MouseEvent) => void \| Promise<void>` | Click handler; return a Promise for automatic spinner + success-checkmark feedback |
-| `onchange` | `(value: boolean) => void` | Called with the new selection state when it changes (radio/checkbox/toggle modes) |
+| `onchange` | `(detail: { checked: boolean }) => void` | Called with the new selection state when it changes (radio/checkbox/toggle modes) |
 
 ## Accessibility
 

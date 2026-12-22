@@ -14,7 +14,7 @@
 		/** CSS width of the column (e.g. `'200px'`, `'2fr'`) */
 		width?: string;
 		/** CSS minimum width of the column */
-		minWidth?: string;
+		min_width?: string;
 		/** Horizontal alignment of cell content */
 		align?: 'left' | 'center' | 'right';
 		/** Custom snippet to render the cell content (instead of the plain value) */
@@ -434,6 +434,27 @@
 	// ---- Virtual scrolling state ----
 	let wrapperEl = $state<HTMLDivElement | null>(null);
 	let scrollEl = $state<HTMLDivElement | null>(null);
+
+	/** Whether columns run off either side of the frame, for the edge fades */
+	let runs_off_start = $state(false);
+	let runs_off_end = $state(false);
+	$effect(() => {
+		const el = scrollEl;
+		if (!el) return;
+		const update = () => {
+			const hidden = el.scrollWidth - el.clientWidth;
+			runs_off_start = el.scrollLeft > 1;
+			runs_off_end = hidden - el.scrollLeft > 1;
+		};
+		const ro = new ResizeObserver(update);
+		ro.observe(el);
+		if (el.firstElementChild) ro.observe(el.firstElementChild);
+		el.addEventListener('scroll', update, { passive: true });
+		return () => {
+			ro.disconnect();
+			el.removeEventListener('scroll', update);
+		};
+	});
 	let tableEl = $state<HTMLTableElement | null>(null);
 	let resolvedScroller = $state<HTMLElement | Window | null>(null);
 	// Body offset (px the row list has scrolled past the viewport top) and the
@@ -972,8 +993,8 @@
 				tracks.push(`${w}px`);
 			} else if (col.width) {
 				tracks.push(col.width);
-			} else if (col.minWidth) {
-				tracks.push(`minmax(${col.minWidth}, 1fr)`);
+			} else if (col.min_width) {
+				tracks.push(`minmax(${col.min_width}, 1fr)`);
 			} else {
 				// `min-content` (not max-content) so a full-width spanning cell — e.g.
 				// an expanded detail row with long wrapping text — can't inflate the
@@ -1170,7 +1191,7 @@
 
 	function colMinWidth(columnKey: string): number {
 		const col = columns.find((c) => c.key === columnKey);
-		const n = parseInt(col?.minWidth || '', 10);
+		const n = parseInt(col?.min_width || '', 10);
 		return Number.isFinite(n) && n > 0 ? n : RESIZE_MIN_FALLBACK;
 	}
 
@@ -2708,6 +2729,9 @@
 		class="scroll"
 		class:bounded={containerScroll}
 		class:passthrough={virtualActive && !containerScroll}
+		class:runs-off={runs_off_start || runs_off_end}
+		style:--fade-l={runs_off_start ? '2.5rem' : '0px'}
+		style:--fade-r={runs_off_end ? '2.5rem' : '0px'}
 		style:max-height={resolvedMaxHeight}
 		bind:this={scrollEl}
 		{@attach scrollbar({
@@ -2780,6 +2804,7 @@
 								<button
 									class="th-button"
 									type="button"
+									class:right={col.align === 'right'}
 									style:justify-content={headerJustify(col)}
 									onclick={() => handleSort(col.key)}
 									{@attach ripple({ opacity: 0.12 })}>
@@ -3564,6 +3589,47 @@
 		/* Clip the rounded corners over the table + sticky header */
 	}
 
+	/* Columns run off this side: the rows and header fade out there, so a table cut
+	   at a column boundary doesn't look like it ends. Smoothstep, 13 stops an edge.
+	   The other two layers are the border box minus the padding box: they keep the
+	   frame solid all the way around. */
+	.scroll.runs-off {
+		mask-image:
+			linear-gradient(
+				to right,
+				rgb(0 0 0 / 0) calc(var(--fade-l) * 0),
+				rgb(0 0 0 / 0.0197) calc(var(--fade-l) * 0.0833),
+				rgb(0 0 0 / 0.0741) calc(var(--fade-l) * 0.1667),
+				rgb(0 0 0 / 0.1562) calc(var(--fade-l) * 0.25),
+				rgb(0 0 0 / 0.2593) calc(var(--fade-l) * 0.3333),
+				rgb(0 0 0 / 0.3762) calc(var(--fade-l) * 0.4167),
+				rgb(0 0 0 / 0.5) calc(var(--fade-l) * 0.5),
+				rgb(0 0 0 / 0.6238) calc(var(--fade-l) * 0.5833),
+				rgb(0 0 0 / 0.7407) calc(var(--fade-l) * 0.6667),
+				rgb(0 0 0 / 0.8438) calc(var(--fade-l) * 0.75),
+				rgb(0 0 0 / 0.9259) calc(var(--fade-l) * 0.8333),
+				rgb(0 0 0 / 0.9803) calc(var(--fade-l) * 0.9167),
+				rgb(0 0 0 / 1) calc(var(--fade-l) * 1),
+				rgb(0 0 0 / 1) calc(100% - var(--fade-r) * 1),
+				rgb(0 0 0 / 0.9803) calc(100% - var(--fade-r) * 0.9167),
+				rgb(0 0 0 / 0.9259) calc(100% - var(--fade-r) * 0.8333),
+				rgb(0 0 0 / 0.8438) calc(100% - var(--fade-r) * 0.75),
+				rgb(0 0 0 / 0.7407) calc(100% - var(--fade-r) * 0.6667),
+				rgb(0 0 0 / 0.6238) calc(100% - var(--fade-r) * 0.5833),
+				rgb(0 0 0 / 0.5) calc(100% - var(--fade-r) * 0.5),
+				rgb(0 0 0 / 0.3762) calc(100% - var(--fade-r) * 0.4167),
+				rgb(0 0 0 / 0.2593) calc(100% - var(--fade-r) * 0.3333),
+				rgb(0 0 0 / 0.1562) calc(100% - var(--fade-r) * 0.25),
+				rgb(0 0 0 / 0.0741) calc(100% - var(--fade-r) * 0.1667),
+				rgb(0 0 0 / 0.0197) calc(100% - var(--fade-r) * 0.0833),
+				rgb(0 0 0 / 0) calc(100% - var(--fade-r) * 0)
+			),
+			linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+		mask-origin: padding-box, border-box, border-box;
+		mask-clip: padding-box, border-box, padding-box;
+		mask-composite: add, exclude;
+	}
+
 	/* Container scroller: the table scrolls vertically inside this frame (bounded
 	   by `max-height`) and the sticky header pins to its top. */
 	.scroll.bounded {
@@ -3742,6 +3808,11 @@
 			outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
 			outline-offset: -2px;
 		}
+	}
+
+	/* A right-aligned label ends where its numbers do: the icon goes before it */
+	.th-button.right .sort-icon {
+		order: -1;
 	}
 
 	.dense .th-button {
@@ -4021,6 +4092,10 @@
 		overflow: hidden;
 		white-space: nowrap;
 		text-overflow: ellipsis;
+		/* The clip starts at this box, and a "j" or an italic "f" hangs out to the
+		   left of it: give the overhang room without moving the text. */
+		padding-inline-start: 0.2em;
+		margin-inline-start: -0.2em;
 	}
 
 	/* Body column dividers: a low pseudo-layer (z-index -3) that sits BELOW the

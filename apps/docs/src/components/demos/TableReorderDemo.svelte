@@ -12,8 +12,8 @@
 
 	const columns = [
 		{ key: 'rank', label: '#', width: '56px', align: 'right' },
-		{ key: 'name', label: 'Name', minWidth: '160px' },
-		{ key: 'role', label: 'Role', minWidth: '120px' },
+		{ key: 'name', label: 'Name', min_width: '160px' },
+		{ key: 'role', label: 'Role', min_width: '120px' },
 	];
 
 	let selected = $state.raw([]);

@@ -44,6 +44,7 @@ describe('ListItem menu', () => {
 			disabled: false,
 			level: 1,
 			id: 'list',
+			register: () => () => {},
 		};
 		const target = document.createElement('ul');
 		document.body.append(target);

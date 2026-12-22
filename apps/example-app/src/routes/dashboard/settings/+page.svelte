@@ -53,7 +53,7 @@
 		password_error = '';
 		changing_password = true;
 		try {
-			await auth.password.change(new_password);
+			await auth.password.change(new_password, current_password);
 			current_password = '';
 			new_password = '';
 			confirm_password = '';

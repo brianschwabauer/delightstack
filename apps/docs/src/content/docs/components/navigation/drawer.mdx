@@ -1,0 +1,56 @@
+---
+title: Drawer
+description: "A side panel for the details of a row, which leaves the page behind it usable. A bottom sheet on phones."
+---
+
+import DrawerDemo from '../../../../components/demos/DrawerDemo.svelte';
+import ComponentPreview from '../../../../components/ComponentPreview.astro';
+
+## Import
+
+```svelte
+import { Drawer } from '@delightstack/components';
+```
+
+## Basic Usage
+
+Open one and click another row: the drawer stays and shows that one.
+
+<ComponentPreview code={`<Drawer bind:open title="Order {order.id}">
+${'  '}{#snippet header_end()}<Badge warning>Unpaid</Badge>{/snippet}
+${'  '}…
+</Drawer>`}>
+	<DrawerDemo client:load />
+</ComponentPreview>
+
+Use a [Modal](/components/actions/modal/) when the page should wait until this is done, such as creating something.
+
+
+## Props
+
+| Prop | Type | Default | Description |
+|------|------|---------|-------------|
+| `open` | `boolean` | `false` | Whether it is open (`$bindable()`) |
+| `title` | `string` | - | Heading, which also names the drawer |
+| `aria_label` | `string` | - | Accessible name, without a `title` or `header` |
+| `header` | `Snippet<[string]>` | - | Replaces the title. Receives the id to give its heading |
+| `header_end` | `Snippet` | - | Actions before the close button |
+| `width` | `string` | `'28rem'` | The panel's width |
+| `sheet_below` | `number` | `768` | Below this window width (px) it is a BottomSheet |
+| `snap_points` | `number[]` | `[0.6, 0.95]` | The sheet's snap points on phones |
+| `onclose` | `() => void` | - | Called when the user closes it |
+| `children` | `Snippet` | - | The content |
+| `id` | `string` | auto | Element ID |
+| `class` | `string` | `''` | Additional CSS classes |
+
+## CSS Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `--drawer-inset-top` | `0px` | Keeps the panel clear of a sticky top bar |
+
+## Accessibility
+
+- `role="dialog"` with `aria-modal="false"`: the page behind it stays in use
+- Takes focus when it opens and gives it back when it closes
+- Escape closes it, unless a dialog or menu is open on top, or focus is in a field on the page behind

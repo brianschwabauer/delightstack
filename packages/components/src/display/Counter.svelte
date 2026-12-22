@@ -12,13 +12,13 @@
 		value = undefined as number | undefined,
 
 		/** Animation duration in milliseconds */
-		duration = 5000,
+		duration = 1500,
 
 		/** Delay before animation starts in milliseconds */
 		delay = 0,
 
-		/** Number of decimal places to display */
-		decimals = 0,
+		/** Number of decimal places to display. By default as many as `value` has (up to 3) */
+		decimals = undefined as number | undefined,
 
 		/** Text to display before the number (rendered smaller, top-aligned) */
 		prefix = undefined as string | undefined,
@@ -66,10 +66,21 @@
 	/** Placeholder shows until the value exists; the count-up is deferred so
 	 *  it doesn't run invisibly behind the shimmer. */
 	const show_skeleton = $derived(skeleton && value == null);
-	/** Start at 0 so SSR and the initial client render match (no hydration jump):
-	 *  the count then animates up from 0 once the element scrolls into view. The
+	/** Whether this counter was already on the page, drawn by the server. A
+	 *  component's props id is the same on both sides, so its element exists
+	 *  before the client component does. */
+	// svelte-ignore state_referenced_locally
+	const server_rendered =
+		typeof document !== 'undefined' && document.getElementById(id) !== null;
+	/** The server draws the real number: it is what a crawler, a reader without
+	 *  JavaScript and the first paint see. The client then counts up from 0, except
+	 *  where the server's number is already on screen (see the reveal effect). The
 	 *  true value is always exposed via `aria-label` for assistive tech. */
-	let display_value = $state(0);
+	// svelte-ignore state_referenced_locally
+	let display_value = $state(
+		typeof document === 'undefined' || server_rendered ? (value ?? 0) : 0,
+	);
+	let counter_el = $state<HTMLElement>();
 	let raf_id = $state(0);
 
 	let prefers_reduced_motion = $state(false);
@@ -85,11 +96,17 @@
 		}
 	});
 
+	/** Fixed while counting, so the number doesn't change width on every frame */
+	const fraction_digits = $derived(
+		decimals ??
+			(value == null ? 0 : (String(+value.toFixed(3)).split('.')[1]?.length ?? 0)),
+	);
+
 	function formatNumber(n: number): string {
 		if (format) return format(n);
 		const options: Intl.NumberFormatOptions = {
-			minimumFractionDigits: decimals,
-			maximumFractionDigits: decimals,
+			minimumFractionDigits: fraction_digits,
+			maximumFractionDigits: fraction_digits,
 			useGrouping: separator,
 		};
 		return new Intl.NumberFormat(locale, options).format(n);
@@ -144,6 +161,16 @@
 		animateCount(0, value);
 	}
 
+	// A server-drawn number that is on screen stays as it is: people are already
+	// reading it, and dropping it to 0 to count up again would take it away. One
+	// further down the page still counts up when it scrolls into view.
+	$effect(() => {
+		if (!server_rendered || !counter_el || untrack(() => value) == null) return;
+		const rect = counter_el.getBoundingClientRect();
+		if (rect.bottom > 0 && rect.top < window.innerHeight) has_animated = true;
+		else display_value = 0;
+	});
+
 	// Kick off the count-up once the counter is both on screen and has a real
 	// value (the skeleton may still be covering it when it first intersects).
 	// The animation itself is untracked: animateCount reads AND writes raf_id
@@ -166,6 +193,7 @@
 			return;
 		}
 
+		if (prev === current_target) return;
 		untrack(() => animateCount(prev, current_target));
 	});
 
@@ -188,6 +216,7 @@
 	class={['counter', class_name].filter(Boolean).join(' ')}
 	class:skeleton={show_skeleton}
 	{id}
+	bind:this={counter_el}
 	role="img"
 	aria-live="polite"
 	aria-busy={show_skeleton || undefined}
