@@ -1,5 +1,13 @@
 # @delightstack/database
 
+## 3.2.5
+
+### Patch Changes
+
+- b483666: `prepareSql` and its types are no longer re-exported. Import them from `@delightstack/utilities`.
+- Updated dependencies [b483666]
+  - @delightstack/utilities@1.6.0
+
 ## 3.2.4
 
 ### Patch Changes

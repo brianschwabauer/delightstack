@@ -1,5 +1,15 @@
 # @delightstack/editor
 
+## 2.3.2
+
+### Patch Changes
+
+- b483666: File sizes are formatted with `formatBytes` from `@delightstack/utilities`.
+- Updated dependencies [f263e96]
+- Updated dependencies [b483666]
+  - @delightstack/components@2.9.0
+  - @delightstack/utilities@1.6.0
+
 ## 2.3.1
 
 ### Patch Changes
