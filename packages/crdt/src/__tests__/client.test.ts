@@ -350,21 +350,21 @@ describe('reconnect', () => {
 			transport,
 			storage: new MemoryCrdtStorage(),
 			actor: 'user:a',
-			bootstrap_timeout_ms: 5,
+			bootstrap_timeout_ms: 60_000, // ready() means the server answered
 			send_debounce_ms: 0,
 		});
 		const handle = await client.open(NODE_ID);
 		await handle.ready();
 
-		// A tick between each write so the debounce window closes and the three
+		// Each write waits for the one before it to reach the server, so the three
 		// commits stay three separate blobs — this test is about resend order,
 		// and the coalescing path has its own test below.
 		write(handle, 0, 'a');
-		await tick(30);
+		await waitFor(() => served.received.length === 1, { label: 'a to be sent' });
 		write(handle, 1, 'b');
-		await tick(30);
+		await waitFor(() => served.received.length === 2, { label: 'b to be sent' });
 		write(handle, 2, 'c');
-		await tick(30);
+		await waitFor(() => served.received.length === 3, { label: 'c to be sent' });
 
 		const first_pass = [...served.received];
 		expect(first_pass).toHaveLength(3);
@@ -374,7 +374,7 @@ describe('reconnect', () => {
 		transport.setConnected(false);
 		expect(client.sync_state).toBe('offline');
 		transport.setConnected(true);
-		await tick(30);
+		await waitFor(() => served.received.length >= 6, { label: 'the resend' });
 
 		// Same op_ids, same order — the server's dedupe only works if the client
 		// does not re-mint them on a resend.
@@ -415,6 +415,7 @@ describe('reconnect', () => {
 	});
 
 	it('merges two devices that both edited while partitioned', async () => {
+		const served = network.doc(NODE_ID);
 		const storage_a = new MemoryCrdtStorage();
 		const storage_b = new MemoryCrdtStorage();
 		const transport_a = network.transport('device-a');
@@ -423,14 +424,14 @@ describe('reconnect', () => {
 			transport: transport_a,
 			storage: storage_a,
 			actor: 'user:a',
-			bootstrap_timeout_ms: 5,
+			bootstrap_timeout_ms: 60_000, // ready() means the server answered
 			send_debounce_ms: 0,
 		});
 		const client_b = new CrdtClient({
 			transport: transport_b,
 			storage: storage_b,
 			actor: 'user:b',
-			bootstrap_timeout_ms: 5,
+			bootstrap_timeout_ms: 60_000, // ready() means the server answered
 			send_debounce_ms: 0,
 		});
 		const handle_a = await client_a.open(NODE_ID);
@@ -445,13 +446,19 @@ describe('reconnect', () => {
 		expect(textOf(handle_a.doc)).not.toBe(textOf(handle_b.doc));
 
 		transport_a.setConnected(true);
-		await tick(10);
+		await waitFor(() => textOf(served.server.document).includes('AAA'), {
+			label: "A's edit to reach the server",
+		});
 		transport_b.setConnected(true);
-		await tick(10);
+		await waitFor(() => textOf(served.server.document).includes('BBB'), {
+			label: "B's edit to reach the server",
+		});
 		// B's reconnect pushed its ops; A needs one more exchange to hear them.
 		transport_a.setConnected(false);
 		transport_a.setConnected(true);
-		await tick(10);
+		await waitFor(() => textOf(handle_a.doc).includes('BBB'), {
+			label: "A to hear B's edit",
+		});
 
 		expect(textOf(handle_a.doc)).toBe(textOf(handle_b.doc));
 		expect(textOf(handle_a.doc)).toContain('AAA');
@@ -742,14 +749,14 @@ describe('sync state', () => {
 	});
 
 	it('keeps a commit sent after a refused one as unsent work, even though the server acks it', async () => {
-		network.doc(NODE_ID);
+		const served = network.doc(NODE_ID);
 		const transport = network.transport('device-a');
 		const resets: { unacked_ops: number }[] = [];
 		const client = new CrdtClient({
 			transport,
 			storage: new MemoryCrdtStorage(),
 			actor: 'user:a',
-			bootstrap_timeout_ms: 5,
+			bootstrap_timeout_ms: 60_000, // ready() means the server answered
 			send_debounce_ms: 0,
 			on_reset: (info) => resets.push(info),
 		});
@@ -768,7 +775,7 @@ describe('sync state', () => {
 		write(handle, 0, 'X');
 		flush();
 		await waitFor(() => resets.length > 0, { label: 'the refusal' });
-		await tick(5);
+		await waitFor(() => served.received.length === 2, { label: 'the second commit' });
 
 		expect(resets).toEqual([expect.objectContaining({ unacked_ops: 2 })]);
 		expect(handle.pending_count).toBe(2);
