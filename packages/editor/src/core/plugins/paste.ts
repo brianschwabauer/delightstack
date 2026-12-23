@@ -4,6 +4,7 @@ import type { EditorView } from 'prosemirror-view';
 import type { Editor } from '../editor.svelte.js';
 import { looksLikeMarkdown, parseMarkdown } from '../markdown.js';
 import type { JSONContent, MarkdownHooks } from '../../types/index.js';
+import { cleanPastedHTML } from './paste-html.js';
 
 export const pasteKey = new PluginKey('paste');
 
@@ -16,7 +17,7 @@ export interface PasteOptions {
 	 * to false turns the markdown path off whether or not an app supplied one.
 	 */
 	markdown?: boolean;
-	/** Extra HTML transform applied before the built-in scrub */
+	/** Extra HTML transform applied before the built-in cleanup */
 	transform_html?: (html: string) => string;
 }
 
@@ -24,7 +25,9 @@ const URL_PATTERN = /^https?:\/\/\S+$/i;
 
 /**
  * Paste handling:
- * - HTML from Word/Google Docs is scrubbed before ProseMirror parses it
+ * - HTML from Word, Google Docs, GitHub, chat apps and code editors is rewritten
+ *   into plain lists, to-dos, code blocks and tables before ProseMirror parses it
+ * - code copied in VS Code keeps its language, and markdown copied there is parsed
  * - a URL pasted over selected text becomes a link
  * - a URL pasted on an empty paragraph becomes an embed (when a block's
  *   `paste.match_url` claims it) or a link
@@ -60,9 +63,13 @@ export function paste(
 					slice.openEnd,
 				);
 			},
-			transformPastedHTML(html) {
+			transformPastedHTML(html, view) {
 				const transformed = options.transform_html ? options.transform_html(html) : html;
-				return scrubHTML(transformed);
+				return cleanPastedHTML(transformed, {
+					inline_cells: Object.values(view.state.schema.nodes).some(
+						(type) => type.spec.tableRole === 'cell' && type.inlineContent,
+					),
+				});
 			},
 			handlePaste(view, event, slice) {
 				const clipboard = event.clipboardData;
@@ -72,7 +79,13 @@ export function paste(
 				// not become headings and bullet lists)
 				if (view.state.selection.$from.parent.type.spec.code) return false;
 				const text = clipboard.getData('text/plain').trim();
-				const hasHTML = clipboard.types.includes('text/html');
+				const code_mode = codeEditorMode(clipboard);
+				const is_source = code_mode !== null && !/^(markdown|plaintext)$/.test(code_mode);
+				if (is_source && pasteCode(view, clipboard.getData('text/plain'), code_mode)) {
+					return true;
+				}
+				// What a code editor draws around markdown or plain text is only colors
+				const hasHTML = code_mode === null && clipboard.types.includes('text/html');
 
 				// --- single URL pastes ---
 				if (text && URL_PATTERN.test(text) && !/\s/.test(text)) {
@@ -142,11 +155,44 @@ export function paste(
 					}
 				}
 
+				if (code_mode !== null) return view.pasteText(text);
 				void slice;
 				return false;
 			},
 		},
 	});
+}
+
+/** The language VS Code says its selection is in, `null` from anywhere else. */
+function codeEditorMode(clipboard: DataTransfer): string | null {
+	const data = clipboard.getData('vscode-editor-data');
+	if (!data) return null;
+	try {
+		const { mode } = JSON.parse(data) as { mode?: unknown };
+		return typeof mode === 'string' ? mode : '';
+	} catch {
+		return '';
+	}
+}
+
+/** VS Code's names for the languages that have a shorter one everywhere else. */
+const EDITOR_MODES: Record<string, string> = {
+	typescriptreact: 'tsx',
+	javascriptreact: 'jsx',
+	shellscript: 'sh',
+};
+
+/** Several lines of source are a code block; part of one line is only words. */
+function pasteCode(view: EditorView, source: string, mode: string): boolean {
+	const { code_block } = view.state.schema.nodes;
+	const text = source.replace(/\r\n?/g, '\n').replace(/^\n+|\s+$/g, '');
+	if (!code_block || !text.includes('\n')) return false;
+	const block = code_block.create(
+		{ language: EDITOR_MODES[mode] ?? mode },
+		view.state.schema.text(text),
+	);
+	view.dispatch(view.state.tr.replaceSelectionWith(block).scrollIntoView());
+	return true;
 }
 
 /**
@@ -208,22 +254,4 @@ function sliceFromNodes(nodes: PMNode[]): Slice {
 	}
 	// openStart/openEnd 0: paste as whole blocks
 	return new Slice(Fragment.from(nodes), 0, 0);
-}
-
-/** Strips Word/Google Docs cruft so the schema parser sees clean HTML. */
-export function scrubHTML(html: string): string {
-	let out = html;
-	// Comments (Word conditional comments included)
-	out = out.replace(/<!--[\s\S]*?-->/g, '');
-	// Non-content elements
-	out = out.replace(/<(style|script|xml|meta|link|title)[^>]*>[\s\S]*?<\/\1>/gi, '');
-	out = out.replace(/<(meta|link)[^>]*\/?>(?:<\/\1>)?/gi, '');
-	// Word paragraph noise
-	out = out.replace(/<\/?o:p[^>]*>/gi, '');
-	out = out.replace(/<w:[^>]*>[\s\S]*?<\/w:[^>]*>/gi, '');
-	// Google Docs wraps everything in <b style="font-weight:normal" id="docs-internal-guid-…">
-	out = out.replace(/<b[^>]*id="docs-internal-guid[^"]*"[^>]*>([\s\S]*?)<\/b>/gi, '$1');
-	// mso- inline styles confuse nothing structurally, but strip class soup
-	out = out.replace(/\sclass="(Mso[^"]*|xl\d+)"/gi, '');
-	return out;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { scrubHTML } from './paste.js';
+import { cleanPastedHTML } from './paste-html.js';
 import { DOMParser as PMDOMParser, Slice } from 'prosemirror-model';
 import { TextSelection } from 'prosemirror-state';
 import type { EditorView } from 'prosemirror-view';
@@ -11,13 +11,13 @@ import type { JSONContent } from '../../types/index.js';
 function parseHTML(html: string) {
 	const schema = buildSchema();
 	const div = document.createElement('div');
-	div.innerHTML = scrubHTML(html);
+	div.innerHTML = cleanPastedHTML(html);
 	return PMDOMParser.fromSchema(schema).parse(div).toJSON() as {
 		content?: { type: string; content?: unknown[] }[];
 	};
 }
 
-describe('scrubHTML', () => {
+describe('cleanPastedHTML', () => {
 	it('unwraps the Google Docs internal-guid bold wrapper', () => {
 		const html =
 			'<b style="font-weight:normal;" id="docs-internal-guid-abc-123"><p>Hello <span style="font-weight:700">bold</span></p></b>';
@@ -35,7 +35,7 @@ describe('scrubHTML', () => {
 	it('strips Word conditional comments, o:p tags, and mso classes', () => {
 		const html =
 			'<!--[if gte mso 9]><xml>junk</xml><![endif]--><p class="MsoNormal">Word text<o:p></o:p></p><style>p{}</style>';
-		const scrubbed = scrubHTML(html);
+		const scrubbed = cleanPastedHTML(html);
 		expect(scrubbed).not.toContain('mso');
 		expect(scrubbed).not.toContain('o:p');
 		expect(scrubbed).not.toContain('<style>');
