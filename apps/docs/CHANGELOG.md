@@ -1,5 +1,14 @@
 # @delightstack/docs
 
+## 0.0.57
+
+### Patch Changes
+
+- Updated dependencies [33aa341]
+- Updated dependencies [33aa341]
+- Updated dependencies [33aa341]
+  - @delightstack/editor@2.4.0
+
 ## 0.0.56
 
 ### Patch Changes

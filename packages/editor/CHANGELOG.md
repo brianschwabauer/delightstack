@@ -1,5 +1,25 @@
 # @delightstack/editor
 
+## 2.4.0
+
+### Minor Changes
+
+- 33aa341: Tables can be edited. In a schema with `tableRole` nodes, Tab and Enter move between cells (Tab in the last one adds a row), the arrows leave the table at its edges, and the pointed-at row and column get handles to drag, duplicate, move, align or delete them, with buttons to add one at the end. The commands are exported: `addTableRow`, `moveTableColumn`, `alignTableColumn` and the rest.
+- 33aa341: - ` ``` ` then Enter opens a code block. The down arrow, or Enter on two empty lines, leaves one at the end of the document, and a click below any last block starts a new line.
+  - A typed address becomes a link on the space or Enter after it, and so does `[text](https://…)`.
+  - On a phone the bar at the bottom links the selected text, and the selection's own menu stays away.
+  - `first_heading_level` says which level "Heading 1" and `# ` set, for an app whose documents use level 1 themselves.
+  - `inline` on a command lists it in the `/` menu in the middle of a sentence.
+  - `--editor-media-gap` and `--editor-rule-gap` set the space around rich blocks and dividers.
+  - `codeHighlight`, `caretAtEnd` and `caretBelow` are exported.
+
+### Patch Changes
+
+- 33aa341: - Enter in a to-do moves the caret to the new item.
+  - A divider, and an image or a video inserted with its address, leaves the caret on the line below instead of being replaced by the next key.
+  - Lists from Word, tables and checklists from Google Docs, checklists from GitHub, and code from ChatGPT, GitHub and VS Code are pasted as what they were.
+  - A to-do's text lines up with a bullet's, and a done item no longer strikes through the ones nested in it.
+
 ## 2.3.2
 
 ### Patch Changes
