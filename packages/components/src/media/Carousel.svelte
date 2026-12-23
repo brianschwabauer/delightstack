@@ -2339,6 +2339,11 @@
 		height: 100%;
 
 		&.inline {
+			/* Up and down belong to the page from the very first touch, not only
+			   once an interaction has set it inline. */
+			.items {
+				touch-action: pan-y;
+			}
 			.item {
 				cursor: grab;
 				> :global(*) {
