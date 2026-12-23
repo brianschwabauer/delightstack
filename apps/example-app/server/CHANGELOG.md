@@ -1,5 +1,12 @@
 # @delightstack/example-server
 
+## 0.0.47
+
+### Patch Changes
+
+- Updated dependencies [bd6ef64]
+  - @delightstack/database@3.2.7
+
 ## 0.0.46
 
 ### Patch Changes
