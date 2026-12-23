@@ -6,17 +6,28 @@ import {
 	wrappingInputRule,
 } from 'prosemirror-inputrules';
 import type { MarkType, Schema } from 'prosemirror-model';
-import type { Plugin } from 'prosemirror-state';
+import { Plugin, type EditorState, type Transaction } from 'prosemirror-state';
 import { canJoin, findWrapping } from 'prosemirror-transform';
+import { isSafeURL } from '../render/url.js';
+import { caretBelow } from './commands.js';
 
 /**
  * Markdown-style typing shortcuts: `# ` headings, `- ` lists, `> ` quotes,
  * ``` code fences, `---` rules, and inline `**bold**` / `*italic*` /
  * `` `code` `` / `~~strike~~` marks.
  */
-export function buildInputRules(schema: Schema): Plugin {
-	return inputRules({ rules: baseInputRules(schema) });
+export function buildInputRules(schema: Schema, options: InputRuleOptions = {}): Plugin {
+	return inputRules({ rules: baseInputRules(schema, options) });
 }
+
+export interface InputRuleOptions {
+	/** The level `# ` sets. Default 2: h1 is the page title */
+	first_heading_level?: 1 | 2;
+	/** Normalizes or refuses (`null`) the href of a link made by typing */
+	validate_link?: (href: string) => string | null;
+}
+
+const safeLink = (href: string): string | null => (isSafeURL(href) ? href : null);
 
 /**
  * The same rules as a list, for an app that wants to extend, reorder or drop
@@ -28,15 +39,19 @@ export function buildInputRules(schema: Schema): Plugin {
  * meaning it disagrees with (`# ` producing a level-2 heading, say) without
  * giving up the dozen it agrees with.
  */
-export function baseInputRules(schema: Schema): InputRule[] {
+export function baseInputRules(
+	schema: Schema,
+	options: InputRuleOptions = {},
+): InputRule[] {
 	const rules: InputRule[] = [];
+	const heading_offset = (options.first_heading_level ?? 2) - 1;
 
 	if (schema.nodes.heading) {
-		// `#` produces the biggest user-facing heading (document level 2 —
-		// level 1 / h1 is reserved for the page title)
+		// `#` produces the biggest user-facing heading (document level 2 unless
+		// the app says otherwise — level 1 / h1 is the page title)
 		rules.push(
 			textblockTypeInputRule(/^(#{1,5})\s$/, schema.nodes.heading, (match) => ({
-				level: match[1].length + 1,
+				level: match[1].length + heading_offset,
 			})),
 		);
 	}
@@ -49,7 +64,7 @@ export function baseInputRules(schema: Schema): InputRule[] {
 	if (schema.nodes.ordered_list) {
 		rules.push(
 			wrappingInputRule(
-				/^(\d+)\.\s$/,
+				/^(\d{1,9})[.)]\s$/,
 				schema.nodes.ordered_list,
 				(match) => ({ start: Number(match[1]) }),
 				(match, node) => node.childCount + node.attrs.start === Number(match[1]),
@@ -93,7 +108,17 @@ export function baseInputRules(schema: Schema): InputRule[] {
 		const hr = schema.nodes.horizontal_rule;
 		rules.push(
 			new InputRule(/^(?:---|—-|___)$/, (state, _match, start, end) => {
-				return state.tr.replaceRangeWith(start, end, hr.create());
+				const $start = state.doc.resolve(start);
+				const index = $start.index(-1);
+				const line = $start.before();
+				if (!$start.node(-1).canReplaceWith(index, index, hr)) {
+					return state.tr.replaceRangeWith(start, end, hr.create());
+				}
+				const tr = state.tr.delete(start, end);
+				if (!tr.doc.nodeAt(line)?.content.size) tr.delete(line, line + 2);
+				tr.insert(line, hr.create());
+				// Selecting the divider would let the next key typed replace it
+				return caretBelow(tr, line + 1);
 			}),
 		);
 	}
@@ -118,8 +143,96 @@ export function baseInputRules(schema: Schema): InputRule[] {
 	if (schema.marks.code) {
 		rules.push(markInputRule(/(?<!`)`([^`]+)`$/, schema.marks.code));
 	}
+	if (schema.marks.link) {
+		const link = schema.marks.link;
+		const validate = options.validate_link ?? safeLink;
+		rules.push(
+			// `[text](https://…)`, on the closing parenthesis
+			new InputRule(
+				/(?<![!\\[])\[([^[\]]+)\]\(([^()\s]+)\)$/,
+				(state, match, start, end) => {
+					const href = validate(match[2]);
+					if (!href || !state.doc.resolve(start).parent.type.allowsMarkType(link))
+						return null;
+					const text_end = start + 1 + match[1].length;
+					return state.tr
+						.delete(text_end, end)
+						.delete(start, start + 1)
+						.addMark(start, start + match[1].length, link.create({ href }))
+						.removeStoredMark(link);
+				},
+			),
+			// A URL becomes a link when the word is finished
+			new InputRule(
+				/(?:^|[\s([{<"'\u201C\u2018])(https?:\/\/\S+)\s$/,
+				(state, match, start, end) => {
+					const tr = linkURLBefore(state, end, link, validate);
+					return tr && tr.insertText(match[0].slice(-1), end).removeStoredMark(link);
+				},
+			),
+		);
+	}
 
 	return rules;
+}
+
+/**
+ * Marks the URL that ends at `end` as a link, or `null` when there is none to
+ * mark. Punctuation after the URL belongs to the sentence, and so does a closing
+ * bracket that the URL doesn't open.
+ */
+function linkURLBefore(
+	state: EditorState,
+	end: number,
+	link: MarkType,
+	validate: (href: string) => string | null,
+): Transaction | null {
+	const $end = state.doc.resolve(end);
+	if (!$end.parent.isTextblock || !$end.parent.type.allowsMarkType(link)) return null;
+	if ($end.marks().some((mark) => mark.type.name === 'code')) return null;
+	const before = $end.parent.textBetween(0, $end.parentOffset, undefined, '\ufffc');
+	const typed = /(?:^|[\s([{<"'\u201C\u2018])(https?:\/\/[^\s\ufffc]+)$/.exec(
+		before,
+	)?.[1];
+	if (!typed) return null;
+	let url = typed;
+	for (;;) {
+		const last = url[url.length - 1];
+		const opens = { ')': '(', ']': '[', '}': '{' }[last];
+		const trailing = opens
+			? url.split(last).length > url.split(opens).length
+			: /[.,;:!?>"'\u201D\u2019\u2026]/.test(last);
+		if (!trailing) break;
+		url = url.slice(0, -1);
+	}
+	const href = /^https?:\/\/[^/\s]/.test(url) ? validate(url) : null;
+	const from = end - typed.length;
+	const to = from + url.length;
+	if (!href || state.doc.rangeHasMark(from, to, link)) return null;
+	return state.tr.addMark(from, to, link.create({ href }));
+}
+
+/**
+ * Links a URL typed at the end of a line when Enter ends the line. A plugin
+ * rather than a rule, because typing rules only see characters.
+ */
+export function linkURLOnEnter(
+	link: MarkType,
+	validate: (href: string) => string | null = safeLink,
+): Plugin {
+	return new Plugin({
+		props: {
+			handleKeyDown(view, event) {
+				if (event.key !== 'Enter' || view.composing || !view.state.selection.empty) {
+					return false;
+				}
+				const tr = linkURLBefore(view.state, view.state.selection.from, link, validate);
+				if (tr) view.dispatch(tr);
+				// Enter itself is somebody else's
+				return false;
+			},
+		},
+	});
 }
 
 /**

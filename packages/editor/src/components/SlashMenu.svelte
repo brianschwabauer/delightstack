@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { EditorState } from 'prosemirror-state';
 	import type { Editor } from '../core/editor.svelte.js';
 	import type {
 		EditorCommand,
@@ -31,13 +32,32 @@
 	// along for its whole length
 	let misses = 0;
 
+	// The trigger is not alone on its line, so only inline commands fit
+	let in_line = $state(false);
+
 	const items = $derived(
-		open
+		// A bare slash in a sentence is a slash
+		open && (query || !in_line)
 			? editor.commands
 					.search(query, 'slash')
-					.filter((command) => !command.is_enabled || command.is_enabled(editor))
+					.filter(
+						(command) =>
+							(command.inline || !in_line) &&
+							(!command.is_enabled || command.is_enabled(editor)),
+					)
 			: [],
 	);
+
+	/** Whether the trigger opens a line that holds nothing but the query. */
+	function onOwnLine(state: EditorState, trigger_pos: number) {
+		const trigger = state.doc.resolve(trigger_pos);
+		return (
+			trigger.parentOffset === 0 &&
+			// A table cell holds text only, so there is no block to insert
+			!trigger.parent.type.spec.tableRole &&
+			trigger.parent.content.size === state.selection.$from.parentOffset
+		);
+	}
 
 	const handler: SuggestionHandler = {
 		open(ctx: SuggestionContext) {
@@ -53,6 +73,7 @@
 			if (query_changed) selected = 0;
 			query = ctx.query;
 			range = ctx.range;
+			in_line = !onOwnLine(editor.state, ctx.range.from);
 			// Only typing advances the miss counter (updates also fire for
 			// unrelated transactions that leave the query untouched)
 			if (query_changed) {
@@ -72,6 +93,7 @@
 		},
 		keydown(event: KeyboardEvent) {
 			if (!open) return false;
+			if (in_line && items.length === 0) return false;
 			switch (event.key) {
 				case 'ArrowDown':
 					selected = items.length ? (selected + 1) % items.length : 0;
@@ -93,16 +115,12 @@
 
 	$effect(() =>
 		editor.suggest('/', () => handler, {
-			// Slash commands come from an empty line only: the trigger must be
-			// the first character of its block and nothing may follow the
-			// caret. Mid-sentence slashes are just text.
-			allow: (state, trigger_pos) => {
-				const trigger = state.doc.resolve(trigger_pos);
-				return (
-					trigger.parentOffset === 0 &&
-					trigger.parent.content.size === state.selection.$from.parentOffset
-				);
-			},
+			// Blocks come from an empty line only: the trigger must be the first
+			// character of its block and nothing may follow the caret. In a
+			// sentence it lists inline commands, if the editor has any.
+			allow: (state, trigger_pos) =>
+				onOwnLine(state, trigger_pos) ||
+				editor.commands.search('', 'slash').some((command) => command.inline),
 		}),
 	);
 
@@ -176,7 +194,7 @@
 	onscrollcapture={() => (scroll_tick = scroll_tick + 1)}
 	onresize={() => (scroll_tick = scroll_tick + 1)} />
 
-{#if open && position}
+{#if open && position && (!in_line || items.length)}
 	<div
 		class="slash-menu"
 		in:surfaceIn={{ origin: position.bottom !== undefined ? 'bottom left' : 'top left' }}

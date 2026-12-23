@@ -87,6 +87,23 @@ export const icons = {
 	),
 	plus: icon('<path d="M5 12h14M12 5v14"/>'),
 	arrow_up: icon('<path d="M12 19V5M5 12l7-7 7 7"/>'),
+	arrow_left: icon('<path d="M19 12H5M12 19l-7-7 7-7"/>'),
+	arrow_right: icon('<path d="M5 12h14M12 5l7 7-7 7"/>'),
+	align_left: icon('<path d="M3 6h18M3 12h11M3 18h14"/>'),
+	align_center: icon('<path d="M3 6h18M7 12h10M5 18h14"/>'),
+	align_right: icon('<path d="M3 6h18M10 12h11M7 18h14"/>'),
+	row_above: icon(
+		'<rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M12 4v6M9 7h6"/>',
+	),
+	row_below: icon(
+		'<rect x="3" y="4" width="18" height="6" rx="1.5"/><path d="M12 14v6M9 17h6"/>',
+	),
+	column_before: icon(
+		'<rect x="14" y="3" width="6" height="18" rx="1.5"/><path d="M4 12h6M7 9v6"/>',
+	),
+	column_after: icon(
+		'<rect x="4" y="3" width="6" height="18" rx="1.5"/><path d="M14 12h6M17 9v6"/>',
+	),
 	width_text: icon(
 		'<path d="M3 4v16M21 4v16"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
 	),

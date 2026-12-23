@@ -15,10 +15,14 @@ import {
 	backspaceCommand,
 	deleteLine,
 	duplicateBlock,
+	exitCodeDown,
+	exitCodeOnEmptyLines,
 	insertLine,
+	joinNextListItem,
 	jumpCaret,
 	liftListItem,
 	moveBlock,
+	openCodeFence,
 	pageJump,
 	selectLeafForward,
 	splitListItemCommand,
@@ -39,6 +43,8 @@ function insertInCode(text: string): Command {
 export interface KeymapOptions {
 	/** Include undo/redo bindings (omit when the history plugin is disabled) */
 	history?: boolean;
+	/** The level `Mod-Alt-1` sets. Default 2: h1 is the page title */
+	first_heading_level?: 1 | 2;
 	/** Extra bindings appended with highest priority */
 	extra?: Record<string, Command>;
 }
@@ -58,10 +64,11 @@ export function buildKeymaps(schema: Schema, options: KeymapOptions = {}): Plugi
 	const blocks: Record<string, Command> = {};
 	if (schema.nodes.heading) {
 		// User-facing heading numbers start at 1; document levels start at 2
-		// (h1 is reserved for the page title)
+		// (h1 is reserved for the page title) unless the app says otherwise
+		const offset = (options.first_heading_level ?? 2) - 1;
 		for (const ui_level of [1, 2, 3, 4, 5]) {
 			blocks[`Mod-Alt-${ui_level}`] = toggleBlockType(schema.nodes.heading, {
-				level: ui_level + 1,
+				level: ui_level + offset,
 			});
 		}
 	}
@@ -105,12 +112,17 @@ export function buildKeymaps(schema: Schema, options: KeymapOptions = {}): Plugi
 	}
 	// A caret at the end of a block before an image/divider/embed: forward
 	// delete selects the leaf first, the second press deletes it
-	blocks['Delete'] = selectLeafForward;
+	blocks['Delete'] = chainCommands(selectLeafForward, joinNextListItem);
+	blocks['ArrowDown'] = exitCodeDown;
 
 	const lists: Record<string, Command> = {};
 	const items = [schema.nodes.list_item, schema.nodes.todo_item].filter(Boolean);
+	lists['Enter'] = chainCommands(
+		openCodeFence(schema),
+		exitCodeOnEmptyLines,
+		...items.map((item) => splitListItemCommand(item)),
+	);
 	if (items.length) {
-		lists['Enter'] = chainCommands(...items.map((item) => splitListItemCommand(item)));
 		// Tab indents list items; inside a code block it inserts a tab
 		// character instead of blurring the editor
 		lists['Tab'] = chainCommands(

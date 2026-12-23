@@ -41,8 +41,12 @@ export function svelteNodeViews(editor: Editor): Record<string, NodeViewConstruc
  * imperative node views:
  * - the bridge owns the wrapper `dom` (never the component's root, so Svelte
  *   re-renders can't desync ProseMirror)
- * - `contentDOM` is built here, synchronously, for non-leaf nodes, and the
- *   component's `content` attachment adopts it (appends it) when it runs. No
+ * - `contentDOM` is built here, synchronously, for non-leaf nodes, and sits at
+ *   the end of `dom` until the component's `content` attachment adopts it. It is
+ *   in the document from the start because ProseMirror puts the caret in it right
+ *   away: a browser ignores a selection in a detached element, so Enter in a
+ *   to-do would leave the caret in the old item. Adopting moves the element,
+ *   which drops a selection inside it, so that puts the selection back. No
  *   `flushSync`: ProseMirror builds node views from inside view updates, and
  *   those run inside Svelte effects (`<Editor>`'s mount attachment, every
  *   `suggest()` menu's `$effect`). A nested synchronous flush there re-enters
@@ -66,7 +70,7 @@ class SvelteNodeView implements NodeView {
 		spec: BlockSpec,
 		editor: Editor,
 		node: PMNode,
-		_view: EditorView,
+		view: EditorView,
 		getPos: () => number | undefined,
 	) {
 		this.#spec = spec;
@@ -84,7 +88,9 @@ class SvelteNodeView implements NodeView {
 				// Adopt the hole: the element ProseMirror already renders into
 				// moves under the component's. Moving it again (a component that
 				// re-renders its hole) is the same call.
-				if (this.contentDOM) el.appendChild(this.contentDOM);
+				if (!this.contentDOM || this.contentDOM.parentElement === el) return;
+				el.appendChild(this.contentDOM);
+				restoreSelection(view, getPos());
 			},
 		});
 
@@ -110,6 +116,8 @@ class SvelteNodeView implements NodeView {
 						target: this.dom,
 						props: { props: this.#props, spec, interactive },
 					}) as Record<string, unknown>);
+		if (this.contentDOM && !this.contentDOM.parentElement)
+			this.dom.appendChild(this.contentDOM);
 	}
 
 	update(node: PMNode): boolean {
@@ -151,4 +159,17 @@ class SvelteNodeView implements NodeView {
 	destroy(): void {
 		unmount(this.#instance, { outro: false });
 	}
+}
+
+/**
+ * Puts the browser's selection back where ProseMirror's is, when that is inside
+ * the node at `pos` whose content just moved. `focus()` is what re-reads the
+ * selection from the state; the view has focus already, so nothing else changes.
+ */
+function restoreSelection(view: EditorView, pos: number | undefined): void {
+	if (pos === undefined || view.isDestroyed || view.composing || !view.hasFocus()) return;
+	const node = view.state.doc.nodeAt(pos);
+	const { head } = view.state.selection;
+	if (!node || head <= pos || head >= pos + node.nodeSize) return;
+	view.focus();
 }

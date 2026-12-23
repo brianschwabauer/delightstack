@@ -24,8 +24,9 @@ import type {
 } from '../types/index.js';
 import { buildSchema, type BuildSchemaOptions } from '../schema/index.js';
 import { buildKeymaps } from './keymap.js';
-import { baseInputRules } from './input-rules.js';
+import { baseInputRules, linkURLOnEnter } from './input-rules.js';
 import { insertNode, toggleBlockType, toggleMark } from './commands.js';
+import { tableEditing, tableKeymap, tableTypes } from './tables.js';
 import { placeholder, type PlaceholderOption } from './plugins/placeholder.js';
 import { blockIds } from './plugins/block-id.js';
 import { todoClicks } from './plugins/todo.js';
@@ -75,6 +76,12 @@ export interface EditorOptions {
 	/** Upload backend for images/files. Without one, upload entry points are hidden. */
 	uploader?: Uploader;
 	editable?: boolean;
+	/**
+	 * The heading level that "Heading 1", `# ` and `Mod-Alt-1` set. Default 2: the
+	 * document's h1 is the page title, outside the editor. An app whose documents
+	 * use every level themselves (a markdown editor) sets 1.
+	 */
+	first_heading_level?: 1 | 2;
 	/** Placeholder for the empty document */
 	placeholder?: PlaceholderOption;
 	/** Extra marks or overrides for the base schema */
@@ -248,7 +255,11 @@ export class Editor {
 		this.blocks = blocks;
 		this.schema = buildSchema([...blocks.values()], { marks: options.marks });
 
-		this.commands.register(...builtinCommands(this.schema));
+		this.commands.register(
+			...builtinCommands(this.schema, {
+				first_heading_level: options.first_heading_level,
+			}),
+		);
 		for (const block of blocks.values()) {
 			if (block.commands?.length) this.commands.register(...block.commands);
 		}
@@ -769,18 +780,28 @@ export class Editor {
 		const plugins: Plugin[] = [];
 		const historyOption = this.#options.history;
 
+		// Inside a table Tab, Enter and the arrows move between cells, whatever
+		// they do elsewhere
+		if (tableTypes(this.schema)) plugins.push(tableEditing(), keymap(tableKeymap()));
 		// Block-contributed keymaps + input rules bind tighter than the base
 		for (const block of this.blocks.values()) {
 			if (block.keymap) plugins.push(keymap(block.keymap));
 		}
 		const rules_option = this.#options.input_rules;
 		if (rules_option !== false) {
-			const defaults = baseInputRules(this.schema);
+			const validate_link = (href: string) => this.validateLink(href);
+			const defaults = baseInputRules(this.schema, {
+				first_heading_level: this.#options.first_heading_level,
+				validate_link,
+			});
 			const rules =
 				typeof rules_option === 'function'
 					? rules_option({ schema: this.schema, defaults })
 					: defaults;
 			if (rules.length) plugins.push(inputRules({ rules }));
+			if (this.schema.marks.link) {
+				plugins.push(linkURLOnEnter(this.schema.marks.link, validate_link));
+			}
 		}
 		const blockRules: InputRule[] = [];
 		for (const block of this.blocks.values()) {
@@ -805,6 +826,7 @@ export class Editor {
 		plugins.push(
 			...buildKeymaps(this.schema, {
 				history: this.#historyEnabled && !history_impl,
+				first_heading_level: this.#options.first_heading_level,
 				// Ahead of every binding below it, which is what makes this an
 				// override seam rather than a second place to add keys.
 				extra: this.#options.keymap?.({ schema: this.schema, editor: this }),

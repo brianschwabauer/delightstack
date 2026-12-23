@@ -7,6 +7,7 @@ import {
 	deleteLine,
 	duplicateBlock,
 	insertLine,
+	joinNextListItem,
 	jumpCaret,
 	moveBlock,
 	selectLeafBackward,
@@ -423,5 +424,47 @@ describe('toggleList', () => {
 		expect(numbered.state.doc.child(0).attrs.block_id).toBe('L');
 		expect(numbered.state.doc.child(0).attrs.start).toBe(1);
 		expect(numbered.state.doc.child(0).child(0).attrs.block_id).toBe('A');
+	});
+});
+
+describe('joinNextListItem', () => {
+	const item = (...content: JSONContent[]): JSONContent => ({
+		type: 'list_item',
+		content,
+	});
+	const list = (...content: JSONContent[]): JSONContent => ({
+		type: 'bullet_list',
+		content,
+	});
+
+	it('pulls the next item up in one press, with what is nested in it', () => {
+		const nested = list(item(paragraph('deep')));
+		const doc = docFrom([list(item(paragraph('one')), item(paragraph('two'), nested))]);
+		const { handled, state } = apply(stateAt(doc, 6), joinNextListItem);
+		expect(handled).toBe(true);
+		expect(state.doc.toJSON()).toEqual(
+			docFrom([list(item(paragraph('onetwo'), nested))]).toJSON(),
+		);
+		expect(state.selection.from).toBe(6);
+	});
+
+	it('leaves the last item alone', () => {
+		const doc = docFrom([list(item(paragraph('one')))]);
+		expect(joinNextListItem(stateAt(doc, 6))).toBe(false);
+	});
+});
+
+describe('backspace between two lists', () => {
+	it('makes them one list again', () => {
+		const list = (text: string): JSONContent => ({
+			type: 'bullet_list',
+			content: [{ type: 'list_item', content: [paragraph(text)] }],
+		});
+		const doc = docFrom([list('one'), paragraph(), list('two')]);
+		// list('one') is 9 long, so the empty paragraph's inside is at 10
+		const { handled, state } = apply(stateAt(doc, 10), backspaceCommand(schema));
+		expect(handled).toBe(true);
+		expect(state.doc.childCount).toBe(1);
+		expect(state.doc.firstChild?.childCount).toBe(2);
 	});
 });

@@ -16,7 +16,14 @@ import {
 	splitListItem,
 	wrapInList,
 } from 'prosemirror-schema-list';
-import { NodeSelection, Selection, TextSelection, type Command } from 'prosemirror-state';
+import {
+	NodeSelection,
+	Selection,
+	TextSelection,
+	type Command,
+	type Transaction,
+} from 'prosemirror-state';
+import { canJoin } from 'prosemirror-transform';
 import { findScroller } from './plugins/drop.js';
 import {
 	Fragment,
@@ -157,12 +164,12 @@ export function insertNode(type: NodeType, attrs?: Attrs, pos?: number): Command
 		const node = type.createAndFill(attrs);
 		if (!node) return false;
 		if (!dispatch) return true;
+		if (pos === undefined && type.isBlock) pos = afterTable(state.selection.$from);
 		let tr;
 		let insertedAt;
 		if (pos === undefined) {
-			const from = state.selection.from;
 			tr = state.tr.replaceSelectionWith(node);
-			insertedAt = tr.mapping.map(from, -1);
+			insertedAt = insertedPos(tr, node) ?? tr.selection.from;
 		} else {
 			tr = state.tr.insert(pos, node);
 			insertedAt = pos;
@@ -171,7 +178,9 @@ export function insertNode(type: NodeType, attrs?: Attrs, pos?: number): Command
 		const clamped = Math.max(0, Math.min(insertedAt, tr.doc.content.size));
 		const $at = tr.doc.resolve(clamped);
 		if ($at.nodeAfter?.type === type) {
-			if (node.isAtom && node.type.spec.selectable !== false) {
+			if (isFinished(node, attrs)) {
+				tr = caretBelow(tr, clamped + node.nodeSize);
+			} else if (node.isAtom && node.type.spec.selectable !== false) {
 				tr = tr.setSelection(new NodeSelection($at));
 			} else if (!node.isAtom) {
 				tr = tr.setSelection(TextSelection.near(tr.doc.resolve(clamped + 1)));
@@ -181,6 +190,160 @@ export function insertNode(type: NodeType, attrs?: Attrs, pos?: number): Command
 		return true;
 	};
 }
+
+/**
+ * Where `node` ended up. A block inserted with the caret in a line of text lands
+ * before, after or between the halves of that line, so the caret's old position
+ * does not say.
+ */
+function insertedPos(tr: Transaction, node: PMNode): number | undefined {
+	let found: number | undefined;
+	tr.mapping.maps.at(-1)?.forEach((_old_start, _old_end, start, end) => {
+		tr.doc.nodesBetween(start, end, (at, pos) => {
+			if (at === node) found = pos;
+			return found === undefined;
+		});
+	});
+	return found;
+}
+
+/** Below the table `$pos` is in: a cell holds no blocks. */
+function afterTable($pos: ResolvedPos): number | undefined {
+	for (let depth = $pos.depth; depth > 0; depth -= 1) {
+		if ($pos.node(depth).type.spec.tableRole === 'table') return $pos.after(depth);
+	}
+	return undefined;
+}
+
+/**
+ * A block with no text and nothing left to fill in: a divider, or an image or a
+ * video inserted with its address. Selecting one after inserting it only means
+ * the next key typed replaces it. One inserted bare stays selected, so it can
+ * ask for what it needs.
+ */
+function isFinished(node: PMNode, attrs?: Attrs): boolean {
+	return (
+		node.isBlock &&
+		node.isLeaf &&
+		(Object.keys(attrs ?? {}).length > 0 ||
+			Object.keys(node.type.spec.attrs ?? {}).every((name) => name === 'block_id'))
+	);
+}
+
+/**
+ * Puts the caret in the block that starts at `pos`, adding a paragraph there
+ * when that block holds no prose (or there is none).
+ */
+export function caretBelow(tr: Transaction, pos: number): Transaction {
+	const $pos = tr.doc.resolve(pos);
+	const next = $pos.nodeAfter;
+	if (!next?.isTextblock || next.type.spec.code) {
+		const paragraph = tr.doc.type.schema.nodes.paragraph;
+		const index = $pos.index();
+		if (!paragraph || !$pos.parent.canReplaceWith(index, index, paragraph)) {
+			return tr.setSelection(Selection.near($pos));
+		}
+		tr.insert(pos, paragraph.create());
+	}
+	return tr.setSelection(TextSelection.create(tr.doc, pos + 1));
+}
+
+/**
+ * The caret at the end of the document, on a fresh line when the document ends
+ * in something a paragraph can't continue (a divider, code, a table, a quote).
+ * What a click on the empty page below the last block means.
+ */
+export function caretAtEnd(): Command {
+	return (state, dispatch) => {
+		const last = state.doc.lastChild;
+		const end = state.doc.content.size;
+		if (!dispatch) return true;
+		const tr =
+			last?.isTextblock && !last.type.spec.code
+				? state.tr.setSelection(TextSelection.create(state.doc, end - 1))
+				: caretBelow(state.tr, end);
+		dispatch(tr.scrollIntoView());
+		return true;
+	};
+}
+
+/**
+ * Enter after ` ``` ` or ` ```ts ` turns the line into a code block. The typing
+ * rule only fires on a space, and Enter is what most people press.
+ */
+export function openCodeFence(schema: Schema): Command {
+	const { code_block, paragraph } = schema.nodes;
+	return (state, dispatch) => {
+		const { $from, empty } = state.selection;
+		if (!code_block || !empty || $from.parent.type !== paragraph) return false;
+		if ($from.parentOffset < $from.parent.content.size) return false;
+		const match = /^(?:```|~~~)([^\s`]*)$/.exec($from.parent.textContent);
+		if (!match) return false;
+		const index = $from.index(-1);
+		if (!$from.node(-1).canReplaceWith(index, index + 1, code_block)) return false;
+		if (!dispatch) return true;
+		const start = $from.start();
+		dispatch(
+			state.tr
+				.delete(start, $from.end())
+				.setBlockType(start, start, code_block, { language: match[1] })
+				.scrollIntoView(),
+		);
+		return true;
+	};
+}
+
+/** Enter on the second empty line at the end of a code block leaves the block. */
+export const exitCodeOnEmptyLines: Command = (state, dispatch) => {
+	const { $from, empty } = state.selection;
+	const code = $from.parent;
+	if (!empty || !code.type.spec.code || $from.parentOffset < code.content.size) {
+		return false;
+	}
+	if (!code.textContent.endsWith('\n\n')) return false;
+	if (!dispatch) return true;
+	const tr = state.tr.delete($from.pos - 2, $from.pos);
+	dispatch(caretBelow(tr, tr.mapping.map($from.after())).scrollIntoView());
+	return true;
+};
+
+/** Arrow-down on the last line of a code block with nothing below it. */
+export const exitCodeDown: Command = (state, dispatch) => {
+	const { $from, empty } = state.selection;
+	const code = $from.parent;
+	if (!empty || !code.type.spec.code) return false;
+	if (code.textContent.includes('\n', $from.parentOffset)) return false;
+	const after = $from.after();
+	if (state.doc.resolve(after).nodeAfter) return false;
+	dispatch?.(caretBelow(state.tr, after).scrollIntoView());
+	return true;
+};
+
+/**
+ * Delete at the end of a list item pulls the next item's text up, in one press.
+ * ProseMirror's own `joinForward` first makes the next item's paragraph a second
+ * paragraph of this one.
+ */
+export const joinNextListItem: Command = (state, dispatch) => {
+	const { $from, empty } = state.selection;
+	if (!empty || !$from.parent.isTextblock || $from.depth < 3) return false;
+	if ($from.parentOffset < $from.parent.content.size) return false;
+	const item = $from.node(-1);
+	const list = $from.node(-2);
+	if (item.type.name !== 'list_item' && item.type.name !== 'todo_item') return false;
+	if ($from.index(-1) < item.childCount - 1) return false;
+	const next = list.maybeChild($from.index(-2) + 1);
+	const first = next?.firstChild;
+	if (!next || !first?.isTextblock) return false;
+	if (!dispatch) return true;
+	const next_start = $from.after(-1);
+	const rest = next.content.cut(first.nodeSize);
+	const tr = state.tr.delete(next_start, next_start + next.nodeSize);
+	if (rest.size) tr.insert($from.after(), rest);
+	if (first.content.size) tr.insert($from.pos, first.content);
+	dispatch(tr.setSelection(TextSelection.create(tr.doc, $from.pos)).scrollIntoView());
+	return true;
+};
 
 /** Enter inside a list item: split it; in a checked todo item the new item is unchecked. */
 export function splitListItemCommand(itemType: NodeType): Command {
@@ -333,6 +496,16 @@ export function backspaceCommand(schema: Schema): Command {
 					if (parent.content.size) tr = tr.insert(join_pos, parent.content);
 					const mapped = tr.mapping.map(block_start);
 					tr = tr.delete(mapped, mapped + parent.nodeSize);
+					// Nothing is left between two lists of one kind: they are one list
+					const below = tr.doc.resolve(mapped).nodeAfter;
+					if (
+						!parent.content.size &&
+						below?.type === prev.type &&
+						prev.type.spec.content?.includes('item') &&
+						canJoin(tr.doc, mapped)
+					) {
+						tr = tr.join(mapped);
+					}
 					tr = tr.setSelection(TextSelection.create(tr.doc, join_pos));
 					dispatch(tr.scrollIntoView());
 				}

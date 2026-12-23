@@ -1,16 +1,19 @@
 <script lang="ts">
-	import { TextSelection } from 'prosemirror-state';
+	import { MediaQuery } from 'svelte/reactivity';
 	import { Button } from '@delightstack/components';
 	// Aliased so the generated .d.ts doesn't declare `Editor` twice (the
 	// component itself is emitted as `Editor`, which would shadow the value
 	// export into a type-only declaration for consumers).
 	import type { Editor as EditorInstance } from '../core/editor.svelte.js';
 	import { svelteNodeViews } from '../core/node-view/svelte-node-view.svelte.js';
+	import { caretAtEnd } from '../core/commands.js';
+	import { tableTypes } from '../core/tables.js';
 	import { renderHTML } from '../render/index.js';
 	import SlashMenu from './SlashMenu.svelte';
 	import FloatingMenu from './FloatingMenu.svelte';
 	import BlockGutter from './BlockGutter.svelte';
 	import MobileBar from './MobileBar.svelte';
+	import TableControls from './TableControls.svelte';
 
 	// Quick-start chips shown under the placeholder while the doc is empty
 	const QUICK_STARTERS = ['heading_2', 'bullet_list', 'image', 'gallery'] as const;
@@ -45,6 +48,10 @@
 		class: class_name = '',
 		id = undefined,
 	}: Props = $props();
+
+	// The width the bottom bar takes over at, where a menu above the selection
+	// covers the text and sits under the system's own
+	const small = new MediaQuery('(max-width: 767px)');
 
 	let container = $state<HTMLElement | null>(null);
 	let mounted = $state(false);
@@ -111,15 +118,7 @@
 		if (!(target instanceof HTMLElement)) return;
 		if (target !== container && !target.classList.contains('content')) return;
 		if (event.clientY <= view.dom.getBoundingClientRect().bottom) return;
-		const doc = editor.state.doc;
-		let tr = editor.state.tr;
-		const last = doc.lastChild;
-		if (!last || !last.isTextblock || last.type.spec.code) {
-			tr = tr.insert(doc.content.size, editor.schema.nodes.paragraph.create());
-		}
-		tr = tr.setSelection(TextSelection.near(tr.doc.resolve(tr.doc.content.size), -1));
-		editor.dispatch(tr.scrollIntoView());
-		editor.focus();
+		editor.exec(caretAtEnd());
 	}
 
 	const quick_chips = $derived.by(() => {
@@ -180,11 +179,14 @@
 		{#if slash_menu}
 			<SlashMenu {editor} />
 		{/if}
-		{#if floating_menu}
+		{#if floating_menu && !(mobile_toolbar && small.current)}
 			<FloatingMenu {editor} />
 		{/if}
 		{#if plus_button && container}
 			<BlockGutter {editor} {container} />
+		{/if}
+		{#if container && tableTypes(editor.schema)}
+			<TableControls {editor} {container} />
 		{/if}
 		{#if mobile_toolbar}
 			<MobileBar {editor} />
@@ -259,6 +261,17 @@
 				white-space: pre-wrap;
 			}
 
+			/* ProseMirror's own marker after a last inline node (a link, a
+			   footnote). It has no size, but a global `img { display: block }`
+			   would give it a line. */
+			img.ProseMirror-separator {
+				display: inline !important;
+				border: none !important;
+				margin: 0 !important;
+				inline-size: 0 !important;
+				block-size: 0 !important;
+			}
+
 			/* ---- vertical rhythm (Medium-style: generous, deliberate) ---- */
 
 			> * {
@@ -290,15 +303,16 @@
 				margin-block-start: var(--editor-heading-gap-after, 0.5em);
 			}
 
-			/* Media and rich blocks get breathing room on both sides */
-			> .ds-block:not(:first-child),
-			> .ds-block + * {
-				margin-block-start: 1.5em;
+			/* Media and rich blocks get breathing room on both sides. A heading
+			   keeps its own gaps, above and below, next to one. */
+			> .ds-block:not(:first-child, :is(h1, h2, h3, h4, h5, h6) + *),
+			> .ds-block + :not(h1, h2, h3, h4, h5, h6) {
+				margin-block-start: var(--editor-media-gap, 1.5em);
 			}
 
 			> hr:not(:first-child),
 			> hr + * {
-				margin-block-start: 2.25em;
+				margin-block-start: var(--editor-rule-gap, 2.25em);
 			}
 
 			/* ---- headings ---- */
@@ -389,6 +403,10 @@
 				margin: 0;
 			}
 
+			li p + p {
+				margin-block-start: 0.5em;
+			}
+
 			li + li {
 				margin-block-start: var(--editor-list-item-gap, 0.375em);
 			}
@@ -397,7 +415,9 @@
 			   host that spaces the two differently needs two properties. Both
 			   default to what the one rule they replaced said. */
 			li > ul,
-			li > ol {
+			li > ol,
+			li [data-editor-content] > ul,
+			li [data-editor-content] > ol {
 				margin-block-start: var(--editor-list-nest-gap, 0.375em);
 			}
 
@@ -406,7 +426,7 @@
 				padding-inline-start: 0;
 
 				li + li {
-					margin-block-start: 0.5em;
+					margin-block-start: var(--editor-list-item-gap, 0.5em);
 				}
 			}
 
@@ -464,8 +484,10 @@
 				inline-size: 100%;
 			}
 
+			/* `-fg` is the action color as ink. The base one is a surface color
+			   and too light for text on a light page. */
 			a {
-				color: var(--action, var(--color-primary));
+				color: var(--color-action-fg, var(--action, var(--color-primary)));
 				text-decoration: underline;
 				text-decoration-color: color-mix(in oklab, currentColor 40%, transparent);
 				text-underline-offset: 0.15em;

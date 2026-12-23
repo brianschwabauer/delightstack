@@ -330,7 +330,9 @@ gap that does not still moves every line below it.
 | `--editor-block-gap` | `0.875em` | Any two top-level blocks |
 | `--editor-heading-gap-before` | `1.9em` | A heading and what came before it |
 | `--editor-heading-gap-after` | `0.5em` | A heading and what it introduces |
-| `--editor-list-item-gap` | `0.375em` | Two list items |
+| `--editor-media-gap` | `1.5em` | A rich block (an image, a callout, an embed) and its neighbors |
+| `--editor-rule-gap` | `2.25em` | A divider and its neighbors |
+| `--editor-list-item-gap` | `0.375em` (`0.5em` in a to-do list) | Two list items |
 | `--editor-list-nest-gap` | `0.375em` | An item and a list nested inside it |
 
 `--editor-list-item-gap` and `--editor-list-nest-gap` were one rule and are now two, because a

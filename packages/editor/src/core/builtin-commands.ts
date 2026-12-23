@@ -9,7 +9,13 @@ import { icons } from './icons.js';
  * that exists. One definition per action powers the slash menu, plus menu,
  * toolbar, and floating menu.
  */
-export function builtinCommands(schema: Schema): EditorCommand[] {
+export function builtinCommands(
+	schema: Schema,
+	options: {
+		/** The level "Heading 1" sets. Default 2: h1 is the page title */
+		first_heading_level?: 1 | 2;
+	} = {},
+): EditorCommand[] {
 	const commands: EditorCommand[] = [];
 
 	// ---- marks (floating menu + toolbar) ----
@@ -51,15 +57,16 @@ export function builtinCommands(schema: Schema): EditorCommand[] {
 	}
 	if (schema.nodes.heading) {
 		// User-facing numbering starts at 1 ("big heading"); the document
-		// levels start at 2 (h1 is reserved for the page title) — that
-		// mapping is an implementation detail users never see.
+		// levels start at 2 (h1 is reserved for the page title) unless the app
+		// says otherwise — a mapping users never see.
+		const offset = (options.first_heading_level ?? 2) - 1;
 		const headings: [number, string][] = [
-			[2, 'Big section heading'],
-			[3, 'Medium section heading'],
-			[4, 'Small section heading'],
+			[1, 'Big section heading'],
+			[2, 'Medium section heading'],
+			[3, 'Small section heading'],
 		];
-		for (const [level, description] of headings) {
-			const ui_level = level - 1;
+		for (const [ui_level, description] of headings) {
+			const level = ui_level + offset;
 			// The two big headings also appear in the selection bubble
 			// (Medium-style quick turn-into)
 			const surfaces: Surface[] =

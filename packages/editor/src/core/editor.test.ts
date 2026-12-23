@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { flushSync } from 'svelte';
 import { Plugin, PluginKey, TextSelection } from 'prosemirror-state';
 import { Editor } from './editor.svelte.js';
-import type { JSONContent } from '../types/index.js';
+import { imageBlock } from '../blocks/image.js';
+import type { BlockSpec, JSONContent } from '../types/index.js';
 
 function textDoc(...paragraphs: string[]): JSONContent {
 	return {
@@ -96,6 +97,20 @@ describe('Editor', () => {
 		editor.insertBlock('horizontal_rule');
 		const types = editor.doc.content?.map((node) => node.type);
 		expect(types).toContain('horizontal_rule');
+		editor.destroy();
+	});
+
+	it('leaves the caret below a block inserted complete, and on one inserted bare', () => {
+		const editor = new Editor({
+			content: textDoc('a'),
+			blocks: [imageBlock as unknown as BlockSpec],
+		});
+		editor.insertBlock('image', { src: 'https://example.com/a.png' });
+		editor.dispatch(editor.state.tr.insertText('below'));
+		expect(editor.doc.content?.map((node) => node.type)).toContain('image');
+		expect(editor.doc.content?.at(-1)?.content?.[0].text).toBe('belowa');
+		editor.insertBlock('image');
+		expect(editor.state.selection.toJSON().type).toBe('node');
 		editor.destroy();
 	});
 

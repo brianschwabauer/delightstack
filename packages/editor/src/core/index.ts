@@ -10,6 +10,8 @@ export { CommandRegistry } from './registry.svelte.js';
 export { defineBlock, defineBlockSchema } from './block-spec.js';
 export {
 	backspaceCommand,
+	caretAtEnd,
+	caretBelow,
 	// The four block commands the package's own keymap binds. Exported because a
 	// palette entry has to *run* what a key runs — an app that could only reach
 	// them through a keystroke would have to reimplement them for its command
@@ -42,10 +44,31 @@ export {
 	type JoinDocumentsOptions,
 	type SplitDocument,
 } from './document.js';
+export {
+	addTableColumn,
+	addTableRow,
+	alignTableColumn,
+	deleteTable,
+	deleteTableColumn,
+	deleteTableRow,
+	duplicateTableColumn,
+	duplicateTableRow,
+	moveTableColumn,
+	moveTableRow,
+	nextTableCell,
+	tableAt,
+	tableEditing,
+	tableKeymap,
+	type ColumnAlign,
+	type TablePlace,
+	type TableTarget,
+} from './tables.js';
 export { buildKeymaps, type KeymapOptions } from './keymap.js';
 export {
 	baseInputRules,
 	buildInputRules,
+	type InputRuleOptions,
+	linkURLOnEnter,
 	markInputRule,
 	// Re-exported so an app can write its own dialect's rules without taking a
 	// direct dependency on `prosemirror-inputrules`.
@@ -66,6 +89,9 @@ export {
 	type PlaceholderOption,
 } from './plugins/placeholder.js';
 export { blockIds, createBlockId } from './plugins/block-id.js';
+// The `code_block` definition brings this plugin with it. Exported for a host
+// whose code block is its own.
+export { codeHighlight, codeHighlightKey } from './plugins/code-highlight.js';
 export { suggestion, type SuggestionOptions } from './plugins/suggestion.js';
 export {
 	// ED-08. Tracked-changes decorations for suggestions the *host* owns. The

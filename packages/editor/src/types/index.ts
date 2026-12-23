@@ -95,6 +95,12 @@ export interface EditorCommand {
 	keyboard?: string;
 	/** Which UIs show this command. Default: ['slash', 'plus'] */
 	surfaces?: Surface[];
+	/**
+	 * Works inside a line of text, e.g. a footnote. `/` lists these commands in
+	 * the middle of a sentence too, once something is typed after it; the rest
+	 * need a line of their own.
+	 */
+	inline?: boolean;
 	/** Toolbar pressed state */
 	is_active?: (editor: EditorLike) => boolean;
 	is_enabled?: (editor: EditorLike) => boolean;
