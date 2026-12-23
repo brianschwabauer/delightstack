@@ -605,6 +605,12 @@ export class DatabaseWorker {
 	 * writes via the server, no local index or cache.
 	 */
 	#idb_unavailable = false;
+	/**
+	 * An upgrade in flight: the old connection is closed and the new one is not
+	 * open yet, so `#db`, `#store` and `#engine` are null. {@link #ensureStore}
+	 * waits for it.
+	 */
+	#reconciling: Promise<void> | null = null;
 	/** Single-flight guard for the lazy post-`versionchange` reopen. */
 	#reopen_promise: Promise<void> | null = null;
 	/** When the last lazy reopen failed — throttles retry loops. */
@@ -688,7 +694,10 @@ export class DatabaseWorker {
 		// un-persisted cursor state) while another tab's sync loop is mid-flight.
 		// A server-only worker (IDB unavailable) is initialized too — retrying
 		// the open on every connecting tab buys nothing.
-		if ((this.#db || this.#idb_unavailable) && this.#db_name === config.db_name) {
+		if (
+			(this.#db || this.#reconciling || this.#idb_unavailable) &&
+			this.#db_name === config.db_name
+		) {
 			// A client initializing (a tab opening, a sign-in) may carry a new
 			// session: lift a 401 pause and try the queue again.
 			void this.#outbox?.resume();
@@ -716,8 +725,8 @@ export class DatabaseWorker {
 			this.#outbox?.stop();
 			this.#outbox = null;
 		}
-		if (this.#db) {
-			this.#db.close();
+		if (this.#db || this.#reconciling) {
+			this.#db?.close();
 			this.#db = null;
 			this.#store = null;
 			this.#engine = null;
@@ -1229,16 +1238,34 @@ export class DatabaseWorker {
 	 * and an upgrade is forced on any mismatch.
 	 */
 	async #reconcileSearchDatabase(): Promise<void> {
+		const reconciling = this.#upgradeSearchDatabase();
+		this.#reconciling = reconciling;
+		try {
+			await reconciling;
+		} finally {
+			// A scope switch may have started its own in the meantime.
+			if (this.#reconciling === reconciling) this.#reconciling = null;
+		}
+	}
+
+	async #upgradeSearchDatabase(): Promise<void> {
 		if (!this.#db || !this.#db_name) return;
+		const scope = this.#scope;
 		const index_paths = this.#allIndexPaths();
 		let wanted = 1;
 		for (const state of Object.values(this.#entities)) wanted += state.config_version;
 
 		if (wanted > this.#db.version || this.#indexesDiffer(this.#db, index_paths)) {
 			const version = Math.max(wanted, this.#db.version + 1);
+			// Dropped along with the connection: a read that starts while the
+			// upgrade runs must wait or go to the server, never meet a closed one.
 			this.#db.close();
+			this.#db = null;
+			this.#store = null;
+			this.#engine = null;
+			let upgraded: IDBDatabase;
 			try {
-				this.#db = await openSearchDatabase({
+				upgraded = await openSearchDatabase({
 					name: this.#db_name,
 					version,
 					index_paths,
@@ -1250,16 +1277,19 @@ export class DatabaseWorker {
 				// The upgrade could not run (another connection blocking past the
 				// timeout, storage revoked mid-session). Fall back to server-only
 				// mode rather than killing init — a later use retries the reopen.
-				this.#db = null;
-				this.#store = null;
-				this.#engine = null;
 				console.error(
 					'[database] failed to upgrade the search database — continuing in server-only mode',
 					error,
 				);
 				return;
 			}
-			this.#attachVersionChange(this.#db);
+			// Signed out or switched to another database while it opened.
+			if (scope !== this.#scope) {
+				upgraded.close();
+				return;
+			}
+			this.#db = upgraded;
+			this.#attachVersionChange(upgraded);
 		}
 
 		this.#store = new IdbSearchStore(this.#db, { index_paths });
@@ -1344,6 +1374,7 @@ export class DatabaseWorker {
 	 * on every call. No-op when the store is live or IDB was never available.
 	 */
 	async #ensureStore(): Promise<void> {
+		if (this.#reconciling) await this.#reconciling;
 		if (this.#wiped || this.#engine || !this.#db_name || this.#idb_unavailable) return;
 		if (Date.now() - this.#reopen_failed_at < 5_000) return;
 		this.#reopen_promise ??= (async () => {
@@ -2395,6 +2426,7 @@ export class DatabaseWorker {
 		patch: Record<string, unknown> | undefined,
 		created_at: number,
 	): Promise<void> {
+		await this.#ensureStore();
 		await this.#outbox!.enqueue({
 			op_id: generateTimestampID(),
 			entity_type,
@@ -2437,6 +2469,10 @@ export class DatabaseWorker {
 		const state = this.#entities[entity_type];
 		if (!state) return undefined;
 		const scope = this.#scope;
+		// The cached row must be refreshed or dropped, so wait out an upgrade
+		// rather than skip it for want of a connection.
+		await this.#ensureStore();
+		if (scope !== this.#scope) return undefined;
 
 		// A row this device has queued changes for is one the server has not
 		// finished hearing about. Its broadcast is therefore stale by
@@ -2597,6 +2633,9 @@ export class DatabaseWorker {
 					detail: error.detail,
 				});
 			}
+			// The connection closed under a running query (an upgrade here or in
+			// another tab): ask again over whatever replaced it.
+			if (engine !== this.#engine) return this.list(entity_type, query, allow_cached);
 			throw error;
 		}
 		return {
@@ -3213,13 +3252,20 @@ export class DatabaseWorker {
 	 * external change) or a logged loss (a local optimistic write).
 	 */
 	async #indexDocuments(entity_type: string, writes: DocWrite[]): Promise<boolean> {
+		const scope = this.#scope;
 		await this.#ensureStore();
-		if (!this.#store) return false;
+		const store = this.#store;
+		if (!store) return false;
 		try {
-			await this.#store.applyWrites(writes);
+			await store.applyWrites(writes);
 			this.#broadcastInvalidation([entity_type]);
 			return true;
 		} catch (error) {
+			// The connection closed under the write (an upgrade here or in another
+			// tab), and the transaction with it: write to whatever replaced it.
+			if (store !== this.#store && scope === this.#scope) {
+				return this.#indexDocuments(entity_type, writes);
+			}
 			console.error(
 				`[database] failed to index ${writes.length} ${entity_type} document(s)`,
 				error,

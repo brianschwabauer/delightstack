@@ -750,6 +750,51 @@ describe('DatabaseWorker client search (IndexedDB driver)', () => {
 		expect(meta?.config_version).toBe(bumped_version);
 	});
 
+	it('reads and writes during the reopen never meet the closed connection', async () => {
+		const { server } = await createTestServer();
+		seed(server as any, 4);
+		vi.stubGlobal('fetch', bridgeFetch(server));
+		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		const worker = await createWorker();
+		await worker.sync();
+		const first_version = await databaseVersion();
+		(
+			server as unknown as {
+				search: { store: { bumpConfigVersion(type: string): number } };
+			}
+		).search.store.bumpConfigVersion('note');
+
+		let syncing = true;
+		const sync = worker.sync().finally(() => {
+			syncing = false;
+		});
+		const calls: Promise<unknown>[] = [];
+		while (syncing) {
+			await new Promise((resolve) => setImmediate(resolve));
+			// Enough to cover the reopen, not enough to flood the fake database.
+			if (calls.length > 90) continue;
+			calls.push(worker.get('note', 'n1'));
+			calls.push(worker.list('note', { term: 'note' }, true));
+			calls.push(
+				worker.applyExternalChange('note', 'update', 'pushed', undefined, {
+					id: 'pushed',
+					title: 'pushed note',
+					updated_at: T0 + 60_000,
+				}),
+			);
+		}
+		await sync;
+
+		const rejected = (await Promise.allSettled(calls)).filter(
+			(call) => call.status === 'rejected',
+		);
+		expect(rejected).toEqual([]);
+		expect(errors.mock.calls).toEqual([]);
+		expect(await databaseVersion()).toBeGreaterThan(first_version);
+		errors.mockRestore();
+	});
+
 	it('drops the legacy index blob store on the first upgrade', async () => {
 		// A database as an older client left it: version 1, three stores, no
 		// postings anywhere.
