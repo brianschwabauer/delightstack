@@ -1,5 +1,11 @@
 # @delightstack/auth
 
+## 1.8.1
+
+### Patch Changes
+
+- 128a9cb: An app can be rolled back to an earlier release after its login database was upgraded. From this version on, the auth server starts on a newer database as it is instead of failing.
+
 ## 1.8.0
 
 ### Minor Changes

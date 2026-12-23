@@ -1,5 +1,11 @@
 # @delightstack/database
 
+## 3.2.6
+
+### Patch Changes
+
+- f7d4a01: Reads, searches and queued writes no longer fail with "The database connection is closing" while the browser's database is being upgraded, which happened on the first sync in a new browser and after a schema change.
+
 ## 3.2.5
 
 ### Patch Changes
