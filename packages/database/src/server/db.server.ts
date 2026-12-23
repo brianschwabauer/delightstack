@@ -6427,27 +6427,15 @@ export class DatabaseServer<
 	}
 
 	/** Deletes all the database tables and data. @dangerous */
-	destroy() {
-		this.ctx.storage.transactionSync(() => {
-			const tables = this.ctx.storage.sql
-				.exec(
-					`SELECT * FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
-				)
-				.toArray();
-			if (tables.length) {
-				// `PRAGMA foreign_keys` is a no-op inside a transaction (and sql.exec always runs
-				// in one), so use `defer_foreign_keys` instead. It postpones FK checks until the
-				// transaction commits (by which point all tables are gone) and resets automatically.
-				this.ctx.storage.sql.exec(
-					`PRAGMA defer_foreign_keys = true; ${tables
-						.map((v) => `DROP TABLE IF EXISTS ${quoteIdentifier(String(v.name ?? ''))}`)
-						.join('; ')};`,
-				);
-			}
-		});
-		this.ctx.storage.deleteAlarm();
-		this.ctx.storage.deleteAll();
-		this.ctx.abort('Destroyed database');
+	async destroy(): Promise<void> {
+		await this.ctx.storage.deleteAlarm();
+		// Drops every table too. Dropping them by hand fails once an alarm has
+		// been set: Cloudflare keeps it in a `_cf_*` table nobody else may touch.
+		await this.ctx.storage.deleteAll();
+		// What this instance holds in memory describes a database that is gone, so
+		// it has to restart. Aborting fails every call in flight, this one
+		// included, so the reply goes out first.
+		setTimeout(() => this.ctx.abort('Destroyed database'), 50);
 	}
 
 	/** Restores the database to the given timestamp (if a number) or bookmark (if a string). @dangerous */
