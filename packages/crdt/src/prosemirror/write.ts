@@ -270,7 +270,17 @@ function syncTextRun(
 	mapping.setRun(container_id, [...nodes]);
 }
 
-/** Returns true when the item was postponed rather than inserted. */
+/**
+ * Returns true when the item was postponed, which also means it is not in the
+ * list: only a text run ever is.
+ *
+ * A new block is written whole, with nothing inside it postponed. Postponing
+ * protects a peer's edit inside a container that undo would delete, and undoing
+ * this edit deletes the block itself, contents and all. Splitting it would cost
+ * more than it protects: one edit became two undo steps, and redoing them brought
+ * the block back empty, because the commit its contents hung from is one the undo
+ * manager never sees.
+ */
 function insertItem(
 	list: LoroChildList,
 	index: number,
@@ -286,7 +296,7 @@ function insertItem(
 		return false;
 	}
 	const container = list.insertContainer(index, new LoroMap()) as LoroNodeMap;
-	return syncNode(container, item.node, pass);
+	return syncNode(container, item.node, { mapping: pass.mapping });
 }
 
 function syncChildren(container: LoroNodeMap, pm_node: PmNode, pass: WritePass): boolean {

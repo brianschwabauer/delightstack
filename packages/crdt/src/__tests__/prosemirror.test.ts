@@ -478,6 +478,79 @@ function settle() {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+describe('replacing several blocks at once', () => {
+	/** A small deterministic generator, so a failure is the same failure twice. */
+	function sequence(seed: number): (limit: number) => number {
+		let state = seed;
+		return (limit) => {
+			state = (state * 1103515245 + 12345) & 0x7fffffff;
+			return (state >> 8) % limit;
+		};
+	}
+
+	function randomBlocks(next: (limit: number) => number, prefix: string) {
+		return Array.from({ length: 1 + next(4) }, (_, i) => {
+			const block_id = `${prefix}${i}`;
+			const text = S.text(`text ${block_id}`);
+			switch (next(5)) {
+				case 0:
+					return S.node('heading', { level: 2, block_id }, [text]);
+				case 1:
+					return S.node('blockquote', { block_id }, [
+						S.node('paragraph', { block_id: `${block_id}-in` }, [text]),
+					]);
+				case 2:
+					return S.node('horizontal_rule', { block_id });
+				case 3:
+					return S.node('paragraph', { block_id });
+				default:
+					return S.node('paragraph', { block_id }, [text]);
+			}
+		});
+	}
+
+	it('stores exactly what is on screen, whatever replaced whatever', () => {
+		const next = sequence(7);
+		for (let round = 0; round < 300; round += 1) {
+			const peer = createPeer();
+			peer.edit((tr) =>
+				tr.replaceWith(0, tr.doc.content.size, randomBlocks(next, `a${round}-`)),
+			);
+			peer.edit((tr) =>
+				tr.replaceWith(0, tr.doc.content.size, randomBlocks(next, `b${round}-`)),
+			);
+			expect(pmDocFromLoro(S, peer.doc).toJSON()).toEqual(peer.pm_doc.toJSON());
+		}
+	});
+
+	it('keeps two paragraphs that become one quote, and undoes and redoes it in one step', () => {
+		const peer = createPeer();
+		const original = [
+			S.node('paragraph', { block_id: 'p1' }, [S.text('one')]),
+			S.node('paragraph', { block_id: 'p2' }, [S.text('two')]),
+			S.node('heading', { level: 1, block_id: 'h1' }, [S.text('three')]),
+		];
+		peer.edit((tr) => tr.replaceWith(0, tr.doc.content.size, original));
+		const before = peer.pm_doc.toJSON();
+		peer.edit((tr) =>
+			tr.replaceWith(0, tr.doc.content.size, [
+				S.node('blockquote', { block_id: 'q1' }, original.slice(0, 2)),
+				original[2],
+			]),
+		);
+		expect(pmDocFromLoro(S, peer.doc).toJSON()).toEqual(peer.pm_doc.toJSON());
+		expect(peer.pm_doc.textContent).toBe('onetwothree');
+
+		undo(peer.host.state, (tr) => peer.host.dispatch(tr));
+		expect(peer.pm_doc.toJSON()).toEqual(before);
+
+		redo(peer.host.state, (tr) => peer.host.dispatch(tr));
+		expect(peer.pm_doc.textContent).toBe('onetwothree');
+		expect(peer.pm_doc.child(0).type.name).toBe('blockquote');
+		expect(pmDocFromLoro(S, peer.doc).toJSON()).toEqual(peer.pm_doc.toJSON());
+	});
+});
+
 describe('restore', () => {
 	it('makes the document equal an old version by writing forward', () => {
 		const a = createPeer();
