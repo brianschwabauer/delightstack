@@ -27,6 +27,7 @@
 	import {
 		focusTrap,
 		generateID,
+		lockBodyScroll,
 		preloadFocusTrap,
 		ripple,
 		type FocusTrapOptions,
@@ -246,6 +247,7 @@
 			returnFocusOnDeactivate: true,
 			initialFocus: initial_focus === undefined ? defaultInitialFocus : initial_focus,
 		})}
+		{@attach () => lockBodyScroll()}
 		use:mountModal
 		{...rest}>
 		<div
@@ -322,9 +324,6 @@
 {/if}
 
 <style>
-	:global(html:has(.modal)) {
-		overflow: hidden;
-	}
 	:global(::view-transition-old(modal-fg)),
 	:global(::view-transition-new(modal-fg)) {
 		/* Prevent the default animation,

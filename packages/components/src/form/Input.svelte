@@ -2946,8 +2946,8 @@
 	   vertically). Not when a suffix, the steppers or the save status
 	   follow it (the screen-reader-only text after it doesn't count). */
 	.wrapper:not(:has(> .suffix, > .steppers))
-		> :global(.button.input-icon-btn):not(
-			:has(~ :not(.visually-hidden, .skeleton-sweep))
+		> :global(
+			.button.input-icon-btn:nth-last-child(1 of :not(.visually-hidden, .skeleton-sweep))
 		) {
 		margin-inline-end: calc(var(--_font) * -0.5);
 	}

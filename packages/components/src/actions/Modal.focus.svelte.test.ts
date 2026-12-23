@@ -3,6 +3,7 @@
 /**
  * A Modal moves focus into itself as it opens: onto an element marked `autofocus`,
  * otherwise the dialog itself. It left focus on the opener behind it.
+ * The page behind doesn't scroll while it is open.
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
@@ -80,5 +81,16 @@ describe('Modal initial focus', () => {
 			'<input aria-label="First" /><input aria-label="Second" autofocus />',
 		);
 		expect(document.activeElement?.getAttribute('aria-label')).toBe('Second');
+	});
+});
+
+describe('Modal scroll lock', () => {
+	it('stops the page from scrolling until the dialog has closed', async () => {
+		const props = await openModal('<p>Body</p>');
+		expect(document.body.style.overflow).toBe('hidden');
+		props.open = false;
+		await settle();
+		expect(document.querySelector('[role="dialog"]')).toBeNull();
+		expect(document.body.style.overflow).toBe('');
 	});
 });

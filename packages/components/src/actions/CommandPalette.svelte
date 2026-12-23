@@ -269,7 +269,12 @@
 <script lang="ts">
 	import { onMount, tick, untrack } from 'svelte';
 	import { fade, scale } from 'svelte/transition';
-	import { focusTrap, preloadFocusTrap, ripple } from '@delightstack/utilities';
+	import {
+		focusTrap,
+		lockBodyScroll,
+		preloadFocusTrap,
+		ripple,
+	} from '@delightstack/utilities';
 	import { portal } from './Portal.svelte';
 	import { scrollbar } from './scrollbar.js';
 	import Kbd from './Kbd.svelte';
@@ -651,6 +656,7 @@
 			setReturnFocus: returnFocusTarget,
 		})}
 		{@attach returnFocusWithoutTrap}
+		{@attach () => lockBodyScroll()}
 		use:portal>
 		<div class="input-wrapper">
 			<!-- Search icon -->
@@ -772,10 +778,6 @@
 {/if}
 
 <style>
-	/* The same page scroll lock Modal uses */
-	:global(html:has([data-command-palette])) {
-		overflow: hidden;
-	}
 	.backdrop {
 		position: fixed;
 		top: 0;

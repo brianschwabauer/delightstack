@@ -3,6 +3,7 @@
 /**
  * Closing the palette gives focus back to what had it before, even on the first
  * open of the page, when focus-trap is still loading as the palette appears.
+ * The page behind doesn't scroll while it is open.
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
@@ -70,9 +71,11 @@ describe('CommandPalette focus', () => {
 		flushSync();
 		await tick();
 		expect(document.activeElement).toBe(input());
+		expect(document.body.style.overflow).toBe('hidden');
 		props.open = false;
 		await settle();
 		expect(input()).toBeNull();
+		expect(document.body.style.overflow).toBe('');
 		expect(document.activeElement).toBe(opener);
 	});
 });
