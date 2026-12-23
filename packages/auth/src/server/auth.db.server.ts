@@ -4861,8 +4861,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			`Current DB Version: ${version}. Latest DB Version: ${AUTH_DATABASE_UPGRADES.length}`,
 		);
 
-		// Upgrade the database to the latest schema if necessary
-		if (AUTH_DATABASE_UPGRADES.length && version !== AUTH_DATABASE_UPGRADES.length) {
+		// Upgrade the database to the latest schema if necessary. A newer version means the
+		// deployment was rolled back: upgrades only add to the schema, so this code runs on it as is.
+		if ((version ?? 0) < AUTH_DATABASE_UPGRADES.length) {
 			this.sql.transaction(() => {
 				AUTH_DATABASE_UPGRADES.slice(version || 0).forEach((upgrade, i) => {
 					console.log(`Running upgrade: ${(version || 0) + i + 1}`);

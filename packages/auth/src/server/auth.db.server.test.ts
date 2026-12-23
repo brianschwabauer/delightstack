@@ -104,8 +104,7 @@ function createState() {
 
 type Server = InstanceType<typeof AuthDatabaseServer>;
 
-function createServer(env: Record<string, unknown> = {}) {
-	const state = createState();
+function createServer(env: Record<string, unknown> = {}, state = createState()) {
 	const server = new AuthDatabaseServer(state.ctx as never, env as never, {
 		secret: SECRET,
 		issuer: 'test',
@@ -113,7 +112,7 @@ function createServer(env: Record<string, unknown> = {}) {
 		oauth_scopes: ['profile'],
 		orgAdminPermission: 'org:admin',
 	});
-	return { server, db: state.db };
+	return { server, db: state.db, state };
 }
 
 let ip_counter = 0;
@@ -704,6 +703,33 @@ describe('indexes', () => {
 		expect(
 			plan(`SELECT * FROM user_session WHERE user_id = 'u' AND type = 'auth'`),
 		).toMatch(/USING INDEX user_session_by_user/);
+	});
+});
+
+describe('the schema version', () => {
+	const versions = (db: DatabaseSync) =>
+		db
+			.prepare('SELECT version FROM schema ORDER BY version')
+			.all()
+			.map((row) => (row as { version: number }).version);
+
+	it('starts on a database a newer release upgraded, and leaves its version alone', async () => {
+		const { server, db, state } = createServer();
+		const { user_id } = await server.signUpWithEmail(
+			{ name: 'Ada', email: 'ada@example.com', password: PASSWORD },
+			meta(),
+		);
+		const [current] = versions(db);
+		db.exec(`INSERT INTO schema (version, updated_at) VALUES (${current + 1}, 0)`);
+
+		const rolled_back = createServer({}, state).server;
+		const session = await rolled_back.signInWithEmail(
+			{ email: 'ada@example.com', password: PASSWORD },
+			meta(),
+		);
+		expect(session.decoded_jwt.uid).toBe(user_id);
+		expect(versions(db)).toEqual([current, current + 1]);
+		db.close();
 	});
 });
 
