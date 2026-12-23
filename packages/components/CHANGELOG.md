@@ -1,5 +1,11 @@
 # @delightstack/components
 
+## 2.9.2
+
+### Patch Changes
+
+- 0e20cb4: A page that changes all the time (a canvas being dragged on) no longer pays for `Modal`, `CommandPalette` and `Input` being loaded: their `:has()` rules had the browser search the whole document again after every change. An open `Modal` or `CommandPalette` now locks page scrolling with `lockBodyScroll`, as `BottomSheet` and `Gallery` do.
+
 ## 2.9.1
 
 ### Patch Changes
