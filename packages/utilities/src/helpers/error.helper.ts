@@ -272,6 +272,45 @@ export class DelightError extends Error {
 	}
 }
 // ---------------------------------------------------------------------------
+// What a server route answers
+// ---------------------------------------------------------------------------
+
+/** What a person reads when the server itself failed */
+export const SERVER_ERROR_MESSAGE =
+	'Something went wrong on our side. Try again in a moment.';
+
+/**
+ * The error a route may send to the browser. Below 500 the error is written for the
+ * caller and comes back as it is. From 500 up its text describes the server's insides
+ * (SQL, stack frames, another service's answer), so the original goes to the log and
+ * the caller gets `SERVER_ERROR_MESSAGE` with the same status and code.
+ *
+ * @param context names the source in the log line, e.g. `'@delightstack/auth'`
+ */
+export function publicError(error: unknown, context: string): DelightError {
+	const err = DelightError.from(error);
+	if (err.status < 500) return err;
+	console.error(`[${context}]`, error);
+	return new DelightError({
+		message: SERVER_ERROR_MESSAGE,
+		status: err.status,
+		code: err.code,
+	});
+}
+
+/** Reads a request's JSON body. A body that isn't JSON is the caller's mistake: a 400. */
+export async function readJson(request: Pick<Request, 'json'>): Promise<unknown> {
+	try {
+		return await request.json();
+	} catch (cause) {
+		throw DelightError.badRequest("The request couldn't be read.", {
+			code: 'invalid_json',
+			cause,
+		});
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Schema parsing helper
 // ---------------------------------------------------------------------------
 

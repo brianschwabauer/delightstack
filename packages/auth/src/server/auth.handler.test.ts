@@ -1,5 +1,6 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { RequestEvent } from '@sveltejs/kit';
+import { DelightError, SERVER_ERROR_MESSAGE } from '@delightstack/utilities';
 import { createAuthHandle, type AuthServer } from './auth.handler.js';
 import { generateJwt } from './jwt.server.js';
 
@@ -310,4 +311,75 @@ describe('createAuthHandle refreshes only session tokens', () => {
 			expect(await refreshCalls(typ)).toBe(0);
 		},
 	);
+});
+
+describe('createAuthHandle — what the browser reads when a route fails', () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	async function signIn(body: string, signInWithEmail: () => Promise<unknown>) {
+		const handle = createAuthHandle({
+			config: {
+				secret: 'a'.repeat(64),
+				issuer: 'test',
+				permissions: ['read'] as const,
+				oauth_scopes: ['profile'] as const,
+			},
+			getAuthServer: () => ({ signInWithEmail }) as unknown as AuthServer,
+		});
+		const event = makeEvent('https://app.example.test/api/auth/signin/email', {
+			method: 'POST',
+			body,
+		});
+		const response = await handle({ event, resolve: vi.fn() } as unknown as HandleInput);
+		return { status: response.status, body: (await response.json()) as unknown };
+	}
+	const credentials = JSON.stringify({
+		email: 'ada@example.test',
+		password: 'x'.repeat(12),
+	});
+
+	it("logs a server failure and doesn't send its text", async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const failure = new DelightError({
+			message: 'Uh oh, a database error occurred.',
+			status: 500,
+			detail: 'no such column: user_auth.secret',
+			code: 'db/failed',
+		});
+		const result = await signIn(credentials, async () => {
+			throw failure;
+		});
+		expect(result).toEqual({
+			status: 500,
+			body: { status: 500, code: 'db/failed', message: SERVER_ERROR_MESSAGE },
+		});
+		expect(log).toHaveBeenCalledWith('[@delightstack/auth]', failure);
+	});
+
+	it("keeps the message and code of the caller's mistake", async () => {
+		const result = await signIn(credentials, async () => {
+			throw DelightError.unauthorized('Incorrect email or password');
+		});
+		expect(result).toEqual({
+			status: 401,
+			body: {
+				status: 401,
+				code: 'invalid_credentials',
+				message: 'Incorrect email or password',
+			},
+		});
+	});
+
+	it('answers a 400 for a body that is not JSON', async () => {
+		const sign_in = vi.fn();
+		expect(await signIn('{"email":', sign_in)).toEqual({
+			status: 400,
+			body: {
+				status: 400,
+				code: 'invalid_json',
+				message: "The request couldn't be read.",
+			},
+		});
+		expect(sign_in).not.toHaveBeenCalled();
+	});
 });

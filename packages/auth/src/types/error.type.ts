@@ -24,6 +24,7 @@ export type AuthErrorCode =
 	| 'passkey_not_found'
 	| 'csrf_failed'
 	| 'org_state_key_protected'
+	| 'invalid_json'
 	| 'unknown';
 
 /**

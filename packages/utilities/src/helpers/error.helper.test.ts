@@ -1,5 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import { DelightError, parseSchema } from './error.helper.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	DelightError,
+	parseSchema,
+	publicError,
+	readJson,
+	SERVER_ERROR_MESSAGE,
+} from './error.helper.js';
 
 /**
  * What a DelightError looks like after a Workers RPC hop (a Durable Object
@@ -131,5 +137,62 @@ describe('parseSchema', () => {
 			expect((error as DelightError).status).toBe(400);
 			expect((error as DelightError).message).toBe("Invalid value for 'id'. Required.");
 		}
+	});
+});
+
+describe('publicError', () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it('replaces a server failure and logs the original', () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const failure = new DelightError({
+			message: 'no such column: secret_total',
+			status: 503,
+			code: 'db_down',
+			detail: 'SELECT secret_total FROM post',
+			errors: [{ message: 'inner', status: 500 }],
+		});
+
+		expect(publicError(failure, 'test').toJSON()).toEqual({
+			message: SERVER_ERROR_MESSAGE,
+			status: 503,
+			code: 'db_down',
+		});
+		expect(log).toHaveBeenCalledWith('[test]', failure);
+	});
+
+	it('treats an error with no status as a server failure', () => {
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		expect(publicError(new TypeError('x is undefined'), 'test').toJSON()).toEqual({
+			message: SERVER_ERROR_MESSAGE,
+			status: 500,
+		});
+	});
+
+	it("leaves the caller's own mistakes alone and logs nothing", () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const err = DelightError.badRequest('Name is required', {
+			code: 'name',
+			detail: 'd',
+		});
+		expect(publicError(err, 'test')).toBe(err);
+		expect(log).not.toHaveBeenCalled();
+	});
+});
+
+describe('readJson', () => {
+	const request = (body: string) =>
+		new Request('https://app.test/', { method: 'POST', body });
+
+	it('returns the parsed body', async () => {
+		expect(await readJson(request('{"a":1}'))).toEqual({ a: 1 });
+	});
+
+	it.each(['{"a":', '', 'a=1'])('answers a 400 for %j', async (body) => {
+		await expect(readJson(request(body))).rejects.toMatchObject({
+			status: 400,
+			code: 'invalid_json',
+			message: "The request couldn't be read.",
+		});
 	});
 });

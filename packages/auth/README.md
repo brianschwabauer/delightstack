@@ -673,6 +673,8 @@ oauth_error_redirect: ({ code, intent, redirect }) =>
 
 `code` is `oauth/cancelled` (they pressed Cancel), `oauth/invalid_state` (it took longer than 10 minutes, or finished in another browser), `oauth/no_account_email`, `oauth/no_account` (see `?signup=false` below), `oauth_account_conflict` (the provider account belongs to another user), `user_deleted`, or another error's code. `redirect` is the path the flow was started with.
 
+**What a failing route answers:** JSON with `message`, `status` and `code`. A body that isn't JSON is a 400 (`invalid_json`). From 500 up the message is a fixed sentence and the error itself goes to the server log (`[@delightstack/auth]`).
+
 **Signing in without signing up.** `GET /signin/:vendor?signup=false` only opens an account that exists: a provider account nobody has fails with `oauth/no_account` instead of making a new one. Use it on a "Sign in" button, and ask whether they meant to sign up.
 
 **One account per address.** A sign-in code or link sent to an address that only a provider account has (someone who signed up with Google) opens that account, and nobody can sign up again with it.

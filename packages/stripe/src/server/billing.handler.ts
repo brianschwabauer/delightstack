@@ -5,7 +5,7 @@ import type {
 	AuthServerRpc,
 	WebsocketRpc,
 } from './billing.config.js';
-import { DelightError } from '@delightstack/utilities';
+import { DelightError, publicError } from '@delightstack/utilities';
 import { defineBillingConfig } from './billing.config.js';
 import { handleBillingRoute } from './billing.routes.js';
 import { handleWebhook } from './billing.webhook.js';
@@ -94,7 +94,7 @@ export function createBillingHandle<Config extends BillingConfig>(
 					getWebsocket: options.getWebsocket,
 				});
 			} catch (error) {
-				return DelightError.from(error).toResponse();
+				return publicError(error, '@delightstack/stripe').toResponse();
 			}
 		}
 
@@ -110,7 +110,7 @@ export function createBillingHandle<Config extends BillingConfig>(
 				getWebsocket: options.getWebsocket,
 			});
 		} catch (error) {
-			return DelightError.from(error).toResponse();
+			return publicError(error, '@delightstack/stripe').toResponse();
 		}
 	};
 }

@@ -1,5 +1,11 @@
 import { z } from 'zod/v4';
-import { DelightError, parseSchema, generateID } from '@delightstack/utilities';
+import {
+	DelightError,
+	generateID,
+	parseSchema,
+	publicError,
+	readJson,
+} from '@delightstack/utilities';
 import type { ResolvedAuthConfig } from './auth.config.js';
 import type { AuthLocals, AuthServer } from './auth.handler.js';
 import type { RequestEvent } from '@sveltejs/kit';
@@ -252,10 +258,11 @@ async function handleRoute(
 	try {
 		return await fn();
 	} catch (error) {
-		const err = DelightError.from(error);
+		const thrown = DelightError.from(error);
 		// A code the thrower set explicitly wins over one guessed from the message
 		const code =
-			err.code ?? resolveErrorCode({ detail: err.detail, message: err.message });
+			thrown.code ?? resolveErrorCode({ detail: thrown.detail, message: thrown.message });
+		const err = publicError(error, '@delightstack/auth');
 		return json(
 			{
 				code,
@@ -407,7 +414,7 @@ function emailBodies(
 
 const signInEmail: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(EmailPasswordSignIn, await ctx.event.request.json());
+		const body = parseSchema(EmailPasswordSignIn, await readJson(ctx.event.request));
 		const result = (await ctx.auth.signInWithEmail(
 			body,
 			ctx.meta,
@@ -444,7 +451,7 @@ const signInEmailMagic: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		const body = parseSchema(
 			z.object({ email: z.email() }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const send_link = ctx.config.email?.link !== false;
 		const send_code = ctx.config.email?.code === true;
@@ -473,7 +480,7 @@ const signInEmailMagic: AuthRouteHandler = (ctx) =>
 
 const signInEmailCode: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(EmailCodeSignIn, await ctx.event.request.json());
+		const body = parseSchema(EmailCodeSignIn, await readJson(ctx.event.request));
 		const result = (await ctx.auth.signInWithEmailCode(
 			body,
 			ctx.meta,
@@ -539,7 +546,7 @@ const signInEmailVerify: AuthRouteHandler = (ctx) =>
 
 const signUpEmail: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(EmailSignUp, await ctx.event.request.json());
+		const body = parseSchema(EmailSignUp, await readJson(ctx.event.request));
 		const result = (await ctx.auth.signUpWithEmail(
 			body,
 			ctx.meta,
@@ -780,7 +787,7 @@ const signInPasskey: AuthRouteHandler = (ctx) =>
 				response: PasskeyAuthenticationResponse,
 				invitation_id: z.string().optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const result = (await ctx.auth.signInWithPasskey(
 			body.response,
@@ -826,7 +833,7 @@ const passkeyRegisterVerify: AuthRouteHandler = (ctx) =>
 				response: PasskeyRegistrationResponse,
 				name: z.string().trim().max(100).optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const passkey = await ctx.auth.verifyPasskeyRegistration(
 			ctx.locals.session!.uid,
@@ -852,7 +859,7 @@ const passkeyUpdate: AuthRouteHandler = (ctx) =>
 		if (!id) throw new DelightError({ message: 'Passkey ID is required', status: 400 });
 		const body = parseSchema(
 			z.object({ name: z.string().trim().max(100).optional() }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const passkey = await ctx.auth.updatePasskey(ctx.locals.session!.uid, id, body);
 		return json(passkey);
@@ -962,7 +969,7 @@ const passwordReset: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		const body = parseSchema(
 			z.object({ email: z.email() }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.createPasswordResetToken(body.email, ctx.meta);
 
@@ -987,7 +994,7 @@ const passwordResetConfirm: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		const body = parseSchema(
 			z.object({ token: z.string(), password: z.string() }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.resetPassword(body.token, body.password, ctx.meta);
 
@@ -1010,7 +1017,7 @@ const passwordChange: AuthRouteHandler = (ctx) =>
 				password: z.string(),
 				current_password: z.string().max(256).optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.updateSignInMethodPassword(
 			ctx.locals.session!.jti,
@@ -1024,7 +1031,7 @@ const passwordCheck: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		const body = parseSchema(
 			z.object({ password: z.string() }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		await ctx.auth.checkPasswordStrength(body.password);
 		return json({ strong: true });
@@ -1068,7 +1075,7 @@ const emailVerifyCode: AuthRouteHandler = (ctx) =>
 		requireAuth(ctx.locals);
 		const body = parseSchema(
 			z.object({ code: z.string().trim().min(1).max(32) }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.verifyEmailWithCode(
 			ctx.locals.session!.jti,
@@ -1144,7 +1151,7 @@ const userGet: AuthRouteHandler = (ctx) =>
 const userUpdate: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(UpdateUser, await ctx.event.request.json());
+		const body = parseSchema(UpdateUser, await readJson(ctx.event.request));
 		const user = await ctx.auth.updateUser(ctx.locals.session!.uid, body);
 		return json(user);
 	});
@@ -1187,7 +1194,7 @@ const userSignInMethodAddEmail: AuthRouteHandler = (ctx) =>
 		requireAuth(ctx.locals);
 		const body = parseSchema(
 			z.object({ email: z.email(), password: z.string().min(1).max(256).optional() }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.addEmailSignInMethod(
 			ctx.locals.session!.uid,
@@ -1212,7 +1219,7 @@ const userSignInMethodConfirmEmail: AuthRouteHandler = (ctx) =>
 		requireAuth(ctx.locals);
 		const body = parseSchema(
 			z.object({ code: z.string().min(1).max(32) }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const method = await ctx.auth.confirmEmailSignInMethod(
 			ctx.locals.session!.uid,
@@ -1229,7 +1236,7 @@ const userSignInMethodConfirmEmail: AuthRouteHandler = (ctx) =>
 const preferencesUpdate: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = await ctx.event.request.json();
+		const body = await readJson(ctx.event.request);
 		if (typeof body !== 'object' || body === null || Array.isArray(body)) {
 			throw new DelightError({
 				message: 'Request body must be a JSON object',
@@ -1261,7 +1268,7 @@ const orgStateUpdate: AuthRouteHandler = (ctx) =>
 				status: 403,
 			});
 		}
-		const body = await ctx.event.request.json();
+		const body = await readJson(ctx.event.request);
 		if (typeof body !== 'object' || body === null || Array.isArray(body)) {
 			throw new DelightError({
 				message: 'Request body must be a JSON object',
@@ -1322,7 +1329,7 @@ const orgCreate: AuthRouteHandler = (ctx) =>
 		requireAuth(ctx.locals);
 		const body = parseSchema(
 			z.object({ name: z.string().max(100) }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const org_id = generateID();
 		await ctx.auth.createOrg({
@@ -1360,7 +1367,7 @@ const orgSwitch: AuthRouteHandler = (ctx) =>
 		requireAuth(ctx.locals);
 		const body = parseSchema(
 			z.object({ org_id: z.string() }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 
 		// Verify user has access to this org
@@ -1392,7 +1399,7 @@ const orgUpdate: AuthRouteHandler = (ctx) =>
 				name: z.string().max(100).optional(),
 				owner_id: z.string().optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const org = (await ctx.auth.getOrg(id)) as { owner_id: string };
 		const is_transfer = body.owner_id !== undefined && body.owner_id !== org.owner_id;
@@ -1444,7 +1451,7 @@ const orgUpdateUserPermission: AuthRouteHandler = (ctx) =>
 		await requireOrgAdmin(ctx, org_id);
 		const body = parseSchema(
 			z.object({ permission: z.union([EncodedPermission, z.array(z.string())]) }),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		await ctx.auth.updateUserPermission(user_id, org_id, body.permission);
 		if (ctx.config.hooks?.onOrgMemberChanged) {
@@ -1521,7 +1528,7 @@ const invitationCreate: AuthRouteHandler = (ctx) =>
 				max_redemptions: z.number().optional(),
 				expires_at: z.number().optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const invitation = await ctx.auth.createInvitation({
 			org_id: ctx.locals.org_id!,
@@ -1562,7 +1569,7 @@ const invitationUpdate: AuthRouteHandler = (ctx) =>
 				permission: EncodedPermission.optional(),
 				max_redemptions: z.number().optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const invitation = await ctx.auth.updateInvitation(id, body);
 		return json(invitation);
@@ -1763,7 +1770,7 @@ const oauthAppCreate: AuthRouteHandler = (ctx) =>
 				redirect_urls: z.array(z.string()).optional(),
 				default_redirect_url: z.string().optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const app = await ctx.auth.createOauthApplication({
 			...body,
@@ -1800,7 +1807,7 @@ const oauthAppUpdate: AuthRouteHandler = (ctx) =>
 				redirect_urls: z.array(z.string()).optional(),
 				default_redirect_url: z.string().optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const app = await ctx.auth.updateOauthApplication(id, body, ctx.locals.session!.uid);
 		return json(app);
@@ -1883,7 +1890,7 @@ const oauthAuthorizePost: AuthRouteHandler = (ctx) =>
 				scope: z.string().optional(),
 				state: z.string().optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.createOauthApplicationAuthorizationCode(
 			body.client_id,
@@ -1908,7 +1915,7 @@ const oauthTokenExchange: AuthRouteHandler = (ctx) =>
 				redirect_uri: z.string().optional(),
 				refresh_token: z.string().optional(),
 			}),
-			await ctx.event.request.json(),
+			await readJson(ctx.event.request),
 		);
 		// Authenticate the client before redeeming the grant — an intercepted auth
 		// code or refresh token must be useless without the client's secret

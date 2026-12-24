@@ -1,5 +1,5 @@
 import Stripe from 'stripe';
-import { DelightError } from '@delightstack/utilities';
+import { DelightError, readJson } from '@delightstack/utilities';
 import type { ResolvedBillingConfig } from './billing.config.js';
 import type { PaymentMethodInfo, InvoiceInfo } from '../types/index.js';
 
@@ -135,13 +135,13 @@ export function formatInvoice(invoice: Stripe.Invoice): InvoiceInfo {
 	};
 }
 
-/** Parse JSON body from a request, returning {} on failure */
+/** Reads a request's JSON object. Anything else is a 400. */
 export async function parseBody(request: Request): Promise<Record<string, unknown>> {
-	try {
-		return (await request.json()) as Record<string, unknown>;
-	} catch {
-		throw DelightError.badRequest('Invalid JSON body');
+	const body = await readJson(request);
+	if (!body || typeof body !== 'object' || Array.isArray(body)) {
+		throw DelightError.badRequest('Request body must be a JSON object');
 	}
+	return body as Record<string, unknown>;
 }
 
 /** Get the app URL from config or request origin */

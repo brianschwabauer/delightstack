@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { DelightError } from '@delightstack/utilities';
 import { createImageHandle } from '../src/handle';
 
 function createMockR2Object(overrides: any = {}) {
@@ -21,10 +22,7 @@ function createMockR2Object(overrides: any = {}) {
 function createMockBucket(objects: Record<string, any> = {}) {
 	return {
 		get: vi.fn(
-			async (
-				key: string,
-				options?: { onlyIf?: { etagDoesNotMatch?: string } },
-			) => {
+			async (key: string, options?: { onlyIf?: { etagDoesNotMatch?: string } }) => {
 				const object = objects[key];
 				if (!object) return null;
 				const etag_does_not_match = options?.onlyIf?.etagDoesNotMatch;
@@ -601,6 +599,52 @@ describe('createImageHandle', () => {
 			const res = await handle({ event, resolve });
 
 			expect(res.headers.get('Content-Security-Policy')).toBeNull();
+		});
+	});
+
+	describe('when storage fails', () => {
+		it("logs the error and doesn't send its text or let it be cached", async () => {
+			const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const failure = new Error('get: We encountered an internal error (10001)');
+			bucket = {
+				get: vi.fn(async () => {
+					throw failure;
+				}),
+			} as never;
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, {});
+
+			const res = await createHandle()({ event, resolve });
+
+			expect(res.status).toBe(500);
+			expect(res.headers.get('Cache-Control')).toBe('no-store');
+			expect(await res.json()).toEqual({
+				status: 500,
+				message: 'Something went wrong on our side. Try again in a moment.',
+			});
+			expect(log).toHaveBeenCalledWith('[@delightstack/images]', failure);
+			log.mockRestore();
+		});
+
+		it('answers with a 4xx that `bucket()` throws, and leaves its redirects to SvelteKit', async () => {
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, {});
+			const refuse = createImageHandle({
+				bucket: () => {
+					throw DelightError.notFound('No such library');
+				},
+			});
+			const res = await refuse({ event, resolve });
+			expect(res.status).toBe(404);
+			expect(await res.json()).toMatchObject({ message: 'No such library' });
+
+			const redirect = { status: 303, location: '/signin' };
+			const send_away = createImageHandle({
+				bucket: () => {
+					throw redirect;
+				},
+			});
+			await expect(send_away({ event, resolve })).rejects.toBe(redirect);
 		});
 	});
 });

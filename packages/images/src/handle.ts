@@ -1,3 +1,4 @@
+import { publicError } from '@delightstack/utilities';
 import type { CreateImageHandleOptions, RequestEventLike } from './types.js';
 
 /**
@@ -160,81 +161,91 @@ export function createImageHandle(options: CreateImageHandleOptions) {
 		}
 
 		const key = `${prefix}/${id}/${variant}`;
-		const bucket = options.bucket(event);
+		try {
+			const bucket = options.bucket(event);
 
-		// One conditional read: R2 evaluates If-None-Match / If-Modified-Since
-		// (and If-Match / If-Unmodified-Since) and returns the object without
-		// a body when the precondition fails. The condition is a plain object,
-		// not the request's Headers: a Headers instance cannot cross the
-		// platform proxy that serves R2 in `vite dev` and prerendering.
-		const only_if = conditionalFrom(event.request.headers);
-		let object = await (only_if ? bucket.get(key, { onlyIf: only_if }) : bucket.get(key));
+			// One conditional read: R2 evaluates If-None-Match / If-Modified-Since
+			// (and If-Match / If-Unmodified-Since) and returns the object without
+			// a body when the precondition fails. The condition is a plain object,
+			// not the request's Headers: a Headers instance cannot cross the
+			// platform proxy that serves R2 in `vite dev` and prerendering.
+			const only_if = conditionalFrom(event.request.headers);
+			let object = await (only_if
+				? bucket.get(key, { onlyIf: only_if })
+				: bucket.get(key));
 
-		if (!object) {
-			return notFound();
-		}
+			if (!object) {
+				return notFound();
+			}
 
-		const content_type = (object.httpMetadata?.contentType ?? '')
-			.split(';')[0]
-			.trim()
-			.toLowerCase();
-		const download = !SERVABLE_TYPES.has(content_type);
+			const content_type = (object.httpMetadata?.contentType ?? '')
+				.split(';')[0]
+				.trim()
+				.toLowerCase();
+			const download = !SERVABLE_TYPES.has(content_type);
 
-		// A browser may still hold this object cached inline under its stored
-		// type from an older version, so a download is never answered with a
-		// 304 that would let that copy stand.
-		if (download && !('body' in object && object.body)) {
-			object = await bucket.get(key);
-			if (!object) return notFound();
-		}
+			// A browser may still hold this object cached inline under its stored
+			// type from an older version, so a download is never answered with a
+			// 304 that would let that copy stand.
+			if (download && !('body' in object && object.body)) {
+				object = await bucket.get(key);
+				if (!object) return notFound();
+			}
 
-		// Build response headers
-		const headers = new Headers();
-		headers.set('Content-Type', download ? 'application/octet-stream' : content_type);
-		headers.set(
-			'Cache-Control',
-			object.httpMetadata?.cacheControl ?? 'public, max-age=31536000, immutable',
-		);
-		headers.set('ETag', object.httpEtag);
-		headers.set('X-Content-Type-Options', 'nosniff');
-		if (content_type === 'image/svg+xml') {
-			headers.set('Content-Security-Policy', SVG_CSP);
-		}
-
-		if (!('body' in object) || !object.body) {
-			const request_headers = event.request.headers;
-			const failed_match =
-				request_headers.get('If-Match') || request_headers.get('If-Unmodified-Since');
-			return new Response(null, { status: failed_match ? 412 : 304, headers });
-		}
-
-		if (object.size !== undefined) {
-			headers.set('Content-Length', String(object.size));
-		}
-
-		// Expose image dimensions
-		if (object.customMetadata?.width) {
-			headers.set('X-Image-Width', object.customMetadata.width);
-		}
-		if (object.customMetadata?.height) {
-			headers.set('X-Image-Height', object.customMetadata.height);
-		}
-
-		// Content-Disposition: other types always download; an original image
-		// carries its filename inline
-		const file_name = object.customMetadata?.['original-filename'];
-		if (download) {
+			// Build response headers
+			const headers = new Headers();
+			headers.set('Content-Type', download ? 'application/octet-stream' : content_type);
 			headers.set(
-				'Content-Disposition',
-				file_name ? contentDisposition('attachment', file_name) : 'attachment',
+				'Cache-Control',
+				object.httpMetadata?.cacheControl ?? 'public, max-age=31536000, immutable',
 			);
-		} else if (variant === 'original' && file_name) {
-			headers.set('Content-Disposition', contentDisposition('inline', file_name));
-		}
+			headers.set('ETag', object.httpEtag);
+			headers.set('X-Content-Type-Options', 'nosniff');
+			if (content_type === 'image/svg+xml') {
+				headers.set('Content-Security-Policy', SVG_CSP);
+			}
 
-		return new Response(object.body, {
-			status: 200,
-			headers,
-		});
+			if (!('body' in object) || !object.body) {
+				const request_headers = event.request.headers;
+				const failed_match =
+					request_headers.get('If-Match') || request_headers.get('If-Unmodified-Since');
+				return new Response(null, { status: failed_match ? 412 : 304, headers });
+			}
+
+			if (object.size !== undefined) {
+				headers.set('Content-Length', String(object.size));
+			}
+
+			// Expose image dimensions
+			if (object.customMetadata?.width) {
+				headers.set('X-Image-Width', object.customMetadata.width);
+			}
+			if (object.customMetadata?.height) {
+				headers.set('X-Image-Height', object.customMetadata.height);
+			}
+
+			// Content-Disposition: other types always download; an original image
+			// carries its filename inline
+			const file_name = object.customMetadata?.['original-filename'];
+			if (download) {
+				headers.set(
+					'Content-Disposition',
+					file_name ? contentDisposition('attachment', file_name) : 'attachment',
+				);
+			} else if (variant === 'original' && file_name) {
+				headers.set('Content-Disposition', contentDisposition('inline', file_name));
+			}
+
+			return new Response(object.body, {
+				status: 200,
+				headers,
+			});
+		} catch (error: unknown) {
+			// A SvelteKit `redirect()` thrown by `bucket()` is for SvelteKit
+			if (error && typeof error === 'object' && 'location' in error) throw error;
+			const response = publicError(error, '@delightstack/images').toResponse();
+			response.headers.set('Cache-Control', 'no-store');
+			return response;
+		}
 	};
 }

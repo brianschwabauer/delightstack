@@ -95,7 +95,7 @@ dashboard's public business details.
 
 Set `webhook_secret` to the endpoint's signing secret from the Stripe dashboard. Outside dev mode
 (`dev: false`, the default) a missing secret makes every webhook fail with a 500 whose `code` is
-`billing/webhook_secret_missing`; nothing is registered with Stripe. In dev mode the endpoint is
+`billing/webhook_secret_missing` (the server log says what to set); nothing is registered with Stripe. In dev mode the endpoint is
 registered on the first signed webhook, and each isolate keeps the secret it got. Signatures are
 checked with `constructEventAsync` and Web Crypto, which is what Cloudflare Workers supports.
 
