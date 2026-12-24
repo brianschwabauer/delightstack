@@ -90,6 +90,8 @@ interface OauthState {
 	redirect?: string;
 	invitation_id?: string;
 	signup?: { name?: string; org_name?: string };
+	/** Started with `?signup=false`: only sign in to an account that exists */
+	no_signup?: boolean;
 	capabilities?: string[];
 }
 
@@ -127,6 +129,62 @@ function oauthStartRedirect(
 	return response;
 }
 
+/**
+ * The provider sent the person back without a code: they pressed Cancel
+ * (`error=access_denied`), or it refused the request.
+ */
+function requireOauthCode(ctx: AuthRouteContext): string {
+	const params = ctx.event.url.searchParams;
+	const code = params.get('code');
+	if (code) return code;
+	if (params.get('error') === 'access_denied') {
+		throw new DelightError({
+			message: 'The sign-in was cancelled',
+			status: 400,
+			code: 'oauth/cancelled',
+		});
+	}
+	throw new DelightError({
+		message:
+			params.get('error_description') ||
+			params.get('error') ||
+			'OAuth authorization code is required',
+		status: 400,
+		code: 'oauth/no_code',
+	});
+}
+
+/**
+ * Ends an OAuth callback. The callback is a page load, so an error answered as JSON is what
+ * the person would be left looking at: with `config.oauth_error_redirect` set, a failure
+ * goes to a page of the app instead. Clears the state cookie whatever the outcome.
+ */
+async function finishOauthCallback(
+	response: Response,
+	ctx: AuthRouteContext,
+): Promise<Response> {
+	const { oauth_error_redirect } = ctx.config;
+	if (response.status < 400 || !oauth_error_redirect) {
+		return clearOauthStateCookie(response, ctx.config);
+	}
+	const error = (await response.json()) as { code: string; message: string };
+	// Only the signature is checked: a flow whose cookie ran out still says where it was
+	// headed, and nothing here signs in or links anyone
+	const state = (await verifyOauthState(
+		ctx.event.url.searchParams.get('state') ?? '',
+		ctx.config.secret,
+	)) as OauthState | null;
+	const url = oauth_error_redirect({
+		vendor: ctx.event.params.vendor ?? '',
+		code: error.code,
+		message: error.message,
+		status: response.status,
+		intent: state?.intent ?? (ctx.locals.session ? 'connect' : 'signin'),
+		redirect: safeRedirect(state?.redirect),
+	});
+	return clearOauthStateCookie(redirect(safeRedirect(url)), ctx.config);
+}
+
 /** Clears the OAuth state cookie on a callback response, whatever the outcome */
 function clearOauthStateCookie(response: Response, config: ResolvedAuthConfig): Response {
 	response.headers.append(
@@ -143,7 +201,11 @@ function clearOauthStateCookie(response: Response, config: ResolvedAuthConfig): 
 async function readOauthCallbackState(ctx: AuthRouteContext): Promise<OauthState> {
 	const state_raw = ctx.event.url.searchParams.get('state');
 	if (!state_raw) {
-		throw new DelightError({ message: 'OAuth state is required', status: 400 });
+		throw new DelightError({
+			message: 'OAuth state is required',
+			status: 400,
+			code: 'oauth/invalid_state',
+		});
 	}
 	const verified = (await verifyOauthState(
 		state_raw,
@@ -156,7 +218,11 @@ async function readOauthCallbackState(ctx: AuthRouteContext): Promise<OauthState
 		!cookie_nonce ||
 		cookie_nonce !== verified.nonce
 	) {
-		throw new DelightError({ message: 'Invalid OAuth state', status: 400 });
+		throw new DelightError({
+			message: 'Invalid OAuth state',
+			status: 400,
+			code: 'oauth/invalid_state',
+		});
 	}
 	return verified;
 }
@@ -573,6 +639,7 @@ const signInOauth: AuthRouteHandler = (ctx) =>
 					signup_name || signup_org_name
 						? { name: signup_name, org_name: signup_org_name }
 						: undefined,
+				no_signup: ctx.event.url.searchParams.get('signup') === 'false' || undefined,
 			} satisfies OauthState,
 			ctx.config.secret,
 		);
@@ -601,7 +668,7 @@ const signInOauth: AuthRouteHandler = (ctx) =>
 	});
 
 const signInOauthCallback: AuthRouteHandler = async (ctx) =>
-	clearOauthStateCookie(await signInOauthCallbackRoute(ctx), ctx.config);
+	finishOauthCallback(await signInOauthCallbackRoute(ctx), ctx);
 
 const signInOauthCallbackRoute: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
@@ -611,12 +678,7 @@ const signInOauthCallbackRoute: AuthRouteHandler = (ctx) =>
 
 		const oauth_config = signInOauthConfig(ctx, vendor);
 
-		const code = ctx.event.url.searchParams.get('code');
-		if (!code)
-			throw new DelightError({
-				message: 'OAuth authorization code is required',
-				status: 400,
-			});
+		const code = requireOauthCode(ctx);
 
 		// Checked before the code is exchanged: a callback this browser didn't start goes nowhere
 		const state = await readOauthCallbackState(ctx);
@@ -649,6 +711,7 @@ const signInOauthCallbackRoute: AuthRouteHandler = (ctx) =>
 			{
 				invitation_id: state.invitation_id,
 				connect_user_id,
+				signup: !state.no_signup,
 			},
 			ctx.meta,
 		)) as AuthOperationResult;
@@ -1597,7 +1660,7 @@ const oauthConnect: AuthRouteHandler = (ctx) =>
 	});
 
 const oauthConnectCallback: AuthRouteHandler = async (ctx) =>
-	clearOauthStateCookie(await oauthConnectCallbackRoute(ctx), ctx.config);
+	finishOauthCallback(await oauthConnectCallbackRoute(ctx), ctx);
 
 const oauthConnectCallbackRoute: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
@@ -1613,18 +1676,17 @@ const oauthConnectCallbackRoute: AuthRouteHandler = (ctx) =>
 				status: 400,
 			});
 
-		const code = ctx.event.url.searchParams.get('code');
-		if (!code)
-			throw new DelightError({
-				message: 'OAuth authorization code is required',
-				status: 400,
-			});
+		const code = requireOauthCode(ctx);
 
 		// Checked before the code is exchanged: the account only links to the user who
 		// started this flow, in the browser it was started in
 		const state = await readOauthCallbackState(ctx);
 		if (state.intent !== 'connect' || state.uid !== ctx.locals.session!.uid) {
-			throw new DelightError({ message: 'Invalid OAuth state', status: 400 });
+			throw new DelightError({
+				message: 'Invalid OAuth state',
+				status: 400,
+				code: 'oauth/invalid_state',
+			});
 		}
 
 		const callback_url = `${ctx.event.url.origin}${ctx.config.base_path}/oauth/${vendor}/callback`;

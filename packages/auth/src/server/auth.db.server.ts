@@ -505,8 +505,8 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		const invalidCode = () =>
 			new DelightError({ message: 'Incorrect or expired sign-in code', status: 401 });
 
-		// Find the email sign-in method for this email
-		const user_auth = this.findEmailSignIn(email);
+		// The same row the code was issued for (see createEmailSignInToken)
+		const user_auth = this.findSignInByInbox(email);
 		if (!user_auth) throw invalidCode();
 
 		// Only the most recently issued code is valid — older pending codes are ignored
@@ -907,7 +907,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	/** Signs in (or up) to an account using an oauth callback url */
 	async signInWithOauth(
 		oauth_token: Omit<OauthToken, 'id' | 'created_at' | 'updated_at'>,
-		data: { connect_user_id?: string; invitation_id?: string },
+		data: {
+			connect_user_id?: string;
+			invitation_id?: string;
+			/** `false`: a provider account nobody has throws `oauth/no_account` instead of signing up */
+			signup?: boolean;
+		},
 		meta: UserSessionMeta,
 	) {
 		const email = oauth_token.account_email?.trim()?.toLowerCase();
@@ -1032,14 +1037,18 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			type = 'new-signin-method';
 		} else if (!user_id) {
 			// Check if an existing user already has a sign in method with the same verified email
-			const [alternative_auth] = this.sql.list('user_auth', {
-				where: {
-					and: [
-						{ key: 'email', is: '=', value: email },
-						{ key: 'verified_at', is: '!=', value: null },
-					],
-				},
-			});
+			// (not a passkey: the address on its row was never what it proves)
+			const alternative_auth = this.sql
+				.list('user_auth', {
+					limit: 20,
+					where: {
+						and: [
+							{ key: 'email', is: '=', value: email },
+							{ key: 'verified_at', is: '!=', value: null },
+						],
+					},
+				})
+				.find((row) => !this.getPasskeyByAuthId(row.id));
 			if (alternative_auth?.user_id) {
 				user_id = alternative_auth.user_id;
 				const user = this.sql
@@ -1088,6 +1097,14 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 					status: 401,
 				});
 			}
+		}
+
+		if (!user_id && data.signup === false) {
+			throw new DelightError({
+				message: `No account uses this ${oauth_token.vendor} account`,
+				status: 404,
+				code: 'oauth/no_account',
+			});
 		}
 
 		// The user doesn't exist yet, so create a new user
@@ -1328,6 +1345,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			throw new DelightError({
 				message: `For security reasons, you cannot revoke a sign in method if you added a new sign in method recently. Please wait 24 hours before revoking this sign in method`,
 				status: 400,
+				code: 'signin_method_added_recently',
 			});
 		}
 		let oauth_token: AuthDatabaseSchema['oauth_token'] | undefined;
@@ -1367,7 +1385,30 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				this.sql.delete('user_session', session.id);
 			}
 			this.sql.delete('user_auth', user_auth_id);
+			this.moveStrandedPasskeys(user_id, user_auth.email);
 		});
+	}
+
+	/**
+	 * A passkey's row carries an address of the account, for the session and for reaching its
+	 * owner. When that address leaves the account, its passkeys take the one that is left, so
+	 * nothing keeps pointing at an inbox that may be someone else's by now.
+	 */
+	private moveStrandedPasskeys(user_id: string, removed_email: string) {
+		const methods = this.sql.list('user_auth', {
+			limit: 100,
+			order: [{ key: 'created_at', direction: 'ASC' }],
+			where: { key: 'user_id', is: '=', value: user_id },
+		});
+		const passkeys = methods.filter((row) => this.getPasskeyByAuthId(row.id));
+		const others = methods.filter((row) => !passkeys.includes(row));
+		if (others.some((row) => row.email === removed_email)) return;
+		const next = others.find((row) => row.verified_at)?.email;
+		if (!next) return;
+		for (const row of passkeys) {
+			if (row.email !== removed_email) continue;
+			this.sql.update('user_auth', row.id, { email: next });
+		}
 	}
 
 	/**
@@ -1892,6 +1933,35 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * The sign-in method that a code or link sent to this address opens: its email sign-in
+	 * or, when it has none, a provider account (Google) with the same verified address.
+	 * Reading the inbox proves the address just as the provider did, so both open the one
+	 * account. Without this, someone who signed up with Google and later typed the same
+	 * address got a second, empty account.
+	 */
+	private findSignInByInbox(raw_email: string) {
+		return this.findEmailSignIn(raw_email) ?? this.findProviderSignIn(raw_email);
+	}
+
+	/** The provider (OAuth) sign-in method with this verified address, if there is one */
+	private findProviderSignIn(raw_email: string) {
+		const email = raw_email.trim().toLowerCase();
+		if (!email) return undefined;
+		const [row] = this.sql.list('user_auth', {
+			limit: 1,
+			order: [{ key: 'created_at', direction: 'ASC' }],
+			where: {
+				and: [
+					{ key: 'email', is: '=', value: email },
+					{ key: 'oauth_token_id', is: '!=', value: null },
+					{ key: 'verified_at', is: '!=', value: null },
+				],
+			},
+		});
+		return row;
+	}
+
+	/**
 	 * Starts adding another email address as a sign-in method for a signed-in user. Nothing
 	 * is written to `user_auth` yet: the address is held on a pending 'email_add' session
 	 * with a one-time code, and only becomes a sign-in method when the code comes back
@@ -1935,7 +2005,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				code: 'email_already_yours',
 			});
 		}
-		this.checkEmailAvailability({ email, ip_address: meta.ip_address });
+		this.checkEmailAvailability({ email, ip_address: meta.ip_address, user_id });
 
 		// Any earlier pending address is replaced: one confirmation in flight at a time
 		this.clearPendingEmailAdds(user_id);
@@ -2016,7 +2086,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		};
 		if (!email) throw invalidCode();
 		// Someone may have signed up with it while the code was in flight
-		this.checkEmailAvailability({ email, ip_address: meta.ip_address });
+		this.checkEmailAvailability({ email, ip_address: meta.ip_address, user_id });
 
 		const user_auth_id = generateID();
 		this.sql.transaction(() => {
@@ -2705,13 +2775,19 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		});
 	}
 
-	/** Checks if the email is available for signup. @throws if not available */
+	/**
+	 * Checks if the email is available for signup. An address that a provider account
+	 * (Google) already proved is taken too. @throws if not available
+	 */
 	checkEmailAvailability({
 		email: raw_email,
 		ip_address,
+		user_id,
 	}: {
 		email: string;
 		ip_address?: string;
+		/** Whoever is adding the address: their own provider account with it doesn't count */
+		user_id?: string;
 	}) {
 		const email = raw_email.trim().toLowerCase();
 		if (!email) {
@@ -2748,17 +2824,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			});
 		}
 
-		const [user_auth] = this.sql.list('user_auth', {
-			select: ['id'],
-			limit: 1,
-			where: {
-				and: [
-					{ key: 'email', is: '=', value: email },
-					{ key: 'oauth_token_id', is: '=', value: null },
-				],
-			},
-		});
-		if (user_auth) {
+		const user_auth = this.findEmailSignIn(email);
+		const provider_auth = user_auth ? undefined : this.findProviderSignIn(email);
+		if (user_auth || (provider_auth && provider_auth.user_id !== user_id)) {
 			throw new DelightError({ message: 'Email is already in use', status: 400 });
 		}
 	}
@@ -2862,7 +2930,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		// Get the user's auth details. An address with no account answers null rather
 		// than throwing, so the route can answer the same either way and a sign-in form
 		// can't be used to find out who has an account.
-		const user_auth = this.findEmailSignIn(email);
+		const user_auth = this.findSignInByInbox(email);
 		if (!user_auth) return null;
 		const user = this.sql
 			.setError(`Couldn't find user with given email`)

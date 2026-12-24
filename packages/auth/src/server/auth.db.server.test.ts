@@ -762,6 +762,116 @@ describe('the dev /rpc bridge', () => {
 	});
 });
 
+describe('one account for a provider and an inbox with the same address', () => {
+	/** Signs in with a Google account, creating the user the first time unless told not to */
+	const google = (email: string, connect_user_id?: string, signup?: boolean) =>
+		server.signInWithOauth(
+			{
+				vendor: 'google',
+				vendor_id: `sub-${email}`,
+				account_email: email,
+				account_name: 'Ada',
+				access_token: 'access',
+				capabilities: [],
+			},
+			{ connect_user_id, signup },
+			meta(),
+		);
+	/** A confirmed passkey on the account, as one added by a signed-in user is */
+	function addPasskey(user_id: string, email: string) {
+		db.prepare(
+			'INSERT INTO user_auth (id, user_id, email, verified_at, created_at, updated_at) VALUES (?, ?, ?, 1, 1, 1)',
+		).run('ua_passkey', user_id, email);
+		db.prepare(
+			'INSERT INTO user_passkey (id, user_id, user_auth_id, public_key, counter, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, 0)',
+		).run('cred_1', user_id, 'ua_passkey', 'pk');
+	}
+
+	it('makes no account for a provider account nobody has, when told not to', async () => {
+		await expect(google('ada@example.com', undefined, false)).rejects.toMatchObject({
+			code: 'oauth/no_account',
+		});
+		expect(db.prepare('SELECT id FROM user').all()).toEqual([]);
+		const { user_id } = await google('ada@example.com');
+		expect((await google('ada@example.com', undefined, false)).user_id).toBe(user_id);
+	});
+
+	it('lets go of an address its account removed, passkeys included', async () => {
+		const { user_id } = await google('old@example.com');
+		await google('new@example.com', user_id);
+		addPasskey(user_id, 'old@example.com');
+		const methods = server.listSignInMethods(user_id).list;
+		const old = methods.find((m) => m.vendor === 'google' && m.email.startsWith('old'));
+		server.revokeSignInMethod(old!.id);
+
+		const passkey = server
+			.listSignInMethods(user_id)
+			.list.find((m) => m.vendor === 'passkey');
+		expect(passkey?.email).toBe('new@example.com');
+		// Whoever has the address now gets an account of their own
+		expect((await google('old@example.com')).user_id).not.toBe(user_id);
+	});
+
+	it('never opens an account by the address on its passkey', async () => {
+		const { user_id } = await google('ada@example.com');
+		addPasskey(user_id, 'gone@example.com');
+		expect((await google('gone@example.com')).user_id).not.toBe(user_id);
+	});
+
+	it('opens the Google account with a code sent to its address', async () => {
+		const { user_id } = await google('ada@example.com');
+		const token = await server.createEmailSignInToken('Ada@example.com', meta(), {
+			code: true,
+		});
+		expect(token?.user_id).toBe(user_id);
+		const signin = await server.signInWithEmailCode(
+			{ email: 'ada@example.com', code: token!.code! },
+			meta(),
+		);
+		expect(signin.user_id).toBe(user_id);
+		expect(signin.decoded_jwt.email).toBe('ada@example.com');
+	});
+
+	it('takes the address for sign-up, and for anyone else adding it', async () => {
+		await google('ada@example.com');
+		await expect(
+			server.signUpWithEmail({ email: 'ada@example.com', name: 'Eve' }, meta()),
+		).rejects.toMatchObject({ message: 'Email is already in use' });
+		const other = await server.signUpWithEmail(
+			{ email: 'eve@example.com', name: 'Eve' },
+			meta(),
+		);
+		await expect(
+			server.addEmailSignInMethod(other.user_id, 'ada@example.com', meta()),
+		).rejects.toMatchObject({ message: 'Email is already in use' });
+	});
+
+	it('lets its own account add the address, to give it a password', async () => {
+		const { user_id } = await google('ada@example.com');
+		const { code } = await server.addEmailSignInMethod(
+			user_id,
+			'ada@example.com',
+			meta(),
+			PASSWORD,
+		);
+		const method = await server.confirmEmailSignInMethod(user_id, code, meta());
+		expect(method).toMatchObject({ email: 'ada@example.com', has_password: true });
+		// The email sign-in is the one a code opens from now on
+		const token = await server.createEmailSignInToken('ada@example.com', meta());
+		expect(token?.user_auth_id).toBe(method.id);
+	});
+
+	it('does not count a linked Google address as unknown', async () => {
+		const { user_id } = await server.signUpWithEmail(
+			{ email: 'ada@example.com', name: 'Ada' },
+			meta(),
+		);
+		await google('ada.work@example.com', user_id);
+		const token = await server.createEmailSignInToken('ada.work@example.com', meta());
+		expect(token?.user_id).toBe(user_id);
+	});
+});
+
 describe('rate limit buckets', () => {
 	/** How many availability checks pass from an address before it is limited (budget 10) */
 	function allowedFrom(ip: string | undefined, attempts = 12) {

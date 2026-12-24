@@ -664,6 +664,19 @@ Each provider takes:
 
 **Account linking flow:** `GET /oauth/:vendor` connects an additional OAuth account to an already-authenticated user. The callback at `GET /oauth/:vendor/callback` links the account.
 
+**When a flow fails,** the callback is a page load in the person's browser, so set `oauth_error_redirect` to a page of your app. Without it they see the error as JSON:
+
+```typescript
+oauth_error_redirect: ({ code, intent, redirect }) =>
+	`${intent === 'connect' ? '/account' : '/signin'}?error=${encodeURIComponent(code)}`,
+```
+
+`code` is `oauth/cancelled` (they pressed Cancel), `oauth/invalid_state` (it took longer than 10 minutes, or finished in another browser), `oauth/no_account_email`, `oauth/no_account` (see `?signup=false` below), `oauth_account_conflict` (the provider account belongs to another user), `user_deleted`, or another error's code. `redirect` is the path the flow was started with.
+
+**Signing in without signing up.** `GET /signin/:vendor?signup=false` only opens an account that exists: a provider account nobody has fails with `oauth/no_account` instead of making a new one. Use it on a "Sign in" button, and ask whether they meant to sign up.
+
+**One account per address.** A sign-in code or link sent to an address that only a provider account has (someone who signed up with Google) opens that account, and nobody can sign up again with it.
+
 **Each flow is bound to the browser that started it.** Starting a flow sets a 10-minute `auth-oauth-state` cookie (`HttpOnly; Secure; SameSite=Lax; Path=/`) holding a random nonce, and the same nonce goes into the signed `state` sent to the provider. A callback with no `state`, a tampered one, or a nonce that doesn't match the cookie answers 400 before the code is exchanged, and every callback clears the cookie. The `state` also records whether the flow links an account and, if so, which user started it: a callback only links the provider account to the signed-in user who started that flow. Starting `GET /signin/:vendor` while signed in links the account to that user (add `?prompt=select_account` to show the provider's account chooser); started signed out, it only ever signs in.
 
 ## Lifecycle Hooks

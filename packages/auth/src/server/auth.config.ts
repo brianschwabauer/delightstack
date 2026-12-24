@@ -9,6 +9,24 @@ type AuthStub = DurableObjectStub<
 	>
 >;
 
+/** What `oauth_error_redirect` is told about a failed OAuth callback */
+export interface OauthCallbackFailure {
+	vendor: string;
+	/**
+	 * What went wrong: `oauth/cancelled`, `oauth/invalid_state` (it took longer than 10
+	 * minutes, or finished in another browser), `oauth/no_account` (started with
+	 * `?signup=false`, and nobody has this provider account), `oauth/no_account_email`,
+	 * `oauth_account_conflict` (linked to another user), `user_deleted`, or another error's code
+	 */
+	code: string;
+	message: string;
+	status: number;
+	/** Whether the flow was signing in or linking to the signed-in user */
+	intent: 'signin' | 'connect';
+	/** The path the flow was started with (`?redirect=`), `/` when it had none */
+	redirect: string;
+}
+
 /**
  * Configuration for the auth integration layer.
  * Pass to `defineAuthConfig()` to fill in defaults, or directly to `createAuthHandle()`.
@@ -141,6 +159,16 @@ export interface AuthConfig<
 			sign_in?: boolean;
 		};
 	};
+
+	/**
+	 * Where a failed OAuth callback goes: the person pressed Cancel at the provider, took too
+	 * long, or the account already belongs to someone else. Return a path of the app (its
+	 * sign-in page, or its account page when `intent` is `connect`) that says what happened.
+	 * Without it, the callback answers with the error as JSON, in the person's browser tab.
+	 * @example oauth_error_redirect: ({ code, intent }) =>
+	 *   `${intent === 'connect' ? '/account' : '/signin'}?error=${encodeURIComponent(code)}`
+	 */
+	oauth_error_redirect?: (failure: OauthCallbackFailure) => string;
 
 	/**
 	 * Passkey (WebAuthn) configuration. Passkeys work with zero config — the relying

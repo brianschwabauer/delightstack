@@ -1,3 +1,4 @@
+import { DelightError } from '@delightstack/utilities';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { matchRoute, safeRedirect } from './auth.routes.js';
 
@@ -1458,6 +1459,143 @@ describe('OAuth state is bound to the browser that started the flow', () => {
 		});
 		expect(response.status).toBe(400);
 		expect(connectOauthAccount).not.toHaveBeenCalled();
+	});
+});
+
+describe('oauth_error_redirect', () => {
+	const google = {
+		client_id: 'cid',
+		client_secret: 'secret',
+		authorization_url: 'https://accounts.example.com/auth',
+		access_token_url: 'https://accounts.example.com/token',
+	};
+	const oauth_error_redirect = vi.fn(
+		({ code, intent }: { code: string; intent: string }) =>
+			`${intent === 'connect' ? '/account' : '/signin'}?error=${encodeURIComponent(code)}`,
+	);
+	const config = { oauth_error_redirect };
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		oauth_error_redirect.mockClear();
+	});
+
+	it('goes to the page the app names when the person presses Cancel', async () => {
+		const started = await startOauth('/signin/google?redirect=/checkout/one', {
+			uid: null,
+			oauth: { google },
+		});
+		const response = await callOauthCallback(
+			`/signin/google/callback?error=access_denied&state=${started.state}`,
+			{
+				uid: null,
+				oauth: { google },
+				config,
+				cookies: { 'auth-oauth-state': started.nonce },
+			},
+		);
+		expect(response.status).toBe(302);
+		expect(response.headers.get('location')).toBe('/signin?error=oauth%2Fcancelled');
+		expect(response.headers.get('set-cookie')).toContain('auth-oauth-state=;');
+		expect(oauth_error_redirect).toHaveBeenCalledWith(
+			expect.objectContaining({
+				vendor: 'google',
+				intent: 'signin',
+				redirect: '/checkout/one',
+				status: 400,
+			}),
+		);
+	});
+
+	it('hands `?signup=false` on to the callback', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () =>
+				Response.json({
+					access_token: 'access',
+					id_token: `x.${btoa(
+						JSON.stringify({ sub: '1', email: 'a@example.com', email_verified: true }),
+					)}.sig`,
+				}),
+			),
+		);
+		const signInWithOauth = vi.fn(async () => {
+			throw new DelightError({
+				message: 'No account uses this google account',
+				status: 404,
+				code: 'oauth/no_account',
+			});
+		});
+		const started = await startOauth('/signin/google?signup=false', {
+			uid: null,
+			oauth: { google },
+		});
+		const response = await callOauthCallback(
+			`/signin/google/callback?code=abc&state=${started.state}`,
+			{
+				uid: null,
+				oauth: { google },
+				config,
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: { signInWithOauth },
+			},
+		);
+		expect(response.headers.get('location')).toBe('/signin?error=oauth%2Fno_account');
+		expect(signInWithOauth).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({ signup: false }),
+			expect.anything(),
+		);
+	});
+
+	it('says a linking flow failed because the account belongs to someone else', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () =>
+				Response.json({
+					access_token: 'access',
+					id_token: `x.${btoa(
+						JSON.stringify({ sub: '1', email: 'a@example.com', email_verified: true }),
+					)}.sig`,
+				}),
+			),
+		);
+		const started = await startOauth('/signin/google', {
+			uid: 'user_1',
+			oauth: { google },
+		});
+		const response = await callOauthCallback(
+			`/signin/google/callback?code=abc&state=${started.state}`,
+			{
+				uid: 'user_1',
+				oauth: { google },
+				config,
+				cookies: { 'auth-oauth-state': started.nonce },
+				auth: {
+					signInWithOauth: vi.fn(async () => {
+						throw new Error(
+							`Can't connect an oauth account that is already connected to another user`,
+						);
+					}),
+				},
+			},
+		);
+		expect(response.headers.get('location')).toBe(
+			'/account?error=oauth_account_conflict',
+		);
+	});
+
+	it('never leaves the site, and answers JSON when the app names no page', async () => {
+		const path = '/signin/google/callback?error=access_denied';
+		const outside = await callOauthCallback(path, {
+			uid: null,
+			oauth: { google },
+			config: { oauth_error_redirect: () => 'https://evil.example.com' },
+		});
+		expect(outside.headers.get('location')).toBe('/');
+		const plain = await callOauthCallback(path, { uid: null, oauth: { google } });
+		expect(plain.status).toBe(400);
+		expect(await plain.json()).toMatchObject({ code: 'oauth/cancelled' });
 	});
 });
 
