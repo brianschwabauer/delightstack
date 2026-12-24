@@ -1,11 +1,10 @@
 import sharp from 'sharp';
 import { detectMimeType } from './mime';
-import { validateInput } from './validation';
+import { createValidationError, decodeError, validateInput } from './validation';
 import { extractMetadata, type MetadataResult } from './metadata';
 import { extractColors, type ColorResult } from './colors';
 import {
-	resizeVariants,
-	encodeVariant,
+	renderVariants,
 	generateCompressedOriginal,
 	resolveConfigs,
 	type VariantConfig,
@@ -66,9 +65,13 @@ export async function process(
 	return imagePipeline(data, mimeResult, options);
 }
 
-/** Generate variants for animated images, preserving all frames */
+/**
+ * Generate variants for animated images. WebP keeps every frame; a variant in
+ * any other format is a still of `first_frame`.
+ */
 async function generateAnimatedVariants(
 	input: Buffer,
+	first_frame: Buffer,
 	metadata: MetadataResult,
 	configs: VariantConfig[],
 	options: {
@@ -82,6 +85,18 @@ async function generateAnimatedVariants(
 	const results: GeneratedVariant[] = [];
 
 	for (const config of configs) {
+		if (config.format !== 'webp') {
+			results.push(
+				...(await renderVariants(
+					first_frame,
+					metadata,
+					[config],
+					options.watermark_images,
+				)),
+			);
+			continue;
+		}
+
 		const fit = config.fit ?? (config.max_dimension > 1024 ? 'inside' : 'cover');
 		const sharpFit: 'inside' | 'outside' = fit === 'inside' ? 'inside' : 'outside';
 		const maxDim = config.max_dimension;
@@ -171,14 +186,16 @@ async function imagePipeline(
 	const inputBuffer = Buffer.from(data);
 
 	// Decode and check for animation (also detects corrupt files)
-	let sharpMeta;
-	try {
-		sharpMeta = await sharp(inputBuffer).metadata();
-	} catch (err: unknown) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw Object.assign(new Error('File appears to be corrupt or truncated'), {
-			code: 'CORRUPTED_FILE',
-			details: { message },
+	const sharpMeta = await sharp(inputBuffer)
+		.metadata()
+		.catch((error: unknown) => {
+			throw decodeError(error, mimeResult.mime_type);
+		});
+	// iPhone photos: the bundled sharp reads their header but has no HEVC decoder
+	if (sharpMeta.compression === 'hevc') {
+		throw createValidationError('UNSUPPORTED_FORMAT', {
+			mime_type: mimeResult.mime_type,
+			compression: 'hevc',
 		});
 	}
 	const pages = sharpMeta.pages ?? 1;
@@ -192,14 +209,19 @@ async function imagePipeline(
 		});
 	}
 
-	// For metadata/color extraction, use first frame
-	const processBuffer = is_animated
-		? await sharp(inputBuffer, { page: 0 }).toBuffer()
+	// Colors and stills come from the first frame, as PNG because it loses nothing
+	const first_frame = is_animated
+		? await sharp(inputBuffer, { page: 0 })
+				.png()
+				.toBuffer()
+				.catch((error: unknown) => {
+					throw decodeError(error, mimeResult.mime_type);
+				})
 		: inputBuffer;
 
-	// Extract metadata
+	// Extract metadata, from a single frame in its own format
 	const coreMetadata = await extractMetadata(
-		processBuffer,
+		is_animated ? await sharp(inputBuffer, { page: 0 }).toBuffer() : inputBuffer,
 		mimeResult,
 		data.byteLength,
 		options.file_name ?? null,
@@ -215,12 +237,16 @@ async function imagePipeline(
 	}
 
 	// Run colors and avatar crop in parallel
-	let workingBuffer = processBuffer;
+	let workingBuffer = first_frame;
 	const [colors] = await Promise.all([
-		extractColors(processBuffer),
+		// The first full read of a still picture, so a file that is cut off or
+		// damaged past its header fails here
+		extractColors(first_frame).catch((error: unknown) => {
+			throw decodeError(error, mimeResult.mime_type);
+		}),
 		(async () => {
 			if (options.avatar) {
-				workingBuffer = await faceCrop(processBuffer, coreMetadata);
+				workingBuffer = await faceCrop(first_frame, coreMetadata);
 			}
 		})(),
 	]);
@@ -239,31 +265,30 @@ async function imagePipeline(
 	// Resolve variant configs
 	const resolvedConfigs = resolveConfigs(effectiveVariants);
 
-	// For animated images, override AVIF → WebP (AVIF animation unsupported in libvips)
-	if (is_animated) {
+	// The defaults are AVIF, which can't hold an animation here (libvips writes
+	// none). Nobody asked for that format, so the animation wins: WebP instead.
+	if (is_animated && !options.variants?.length) {
 		for (const config of resolvedConfigs) {
-			if (config.format === 'avif') {
-				config.format = 'webp';
-				// Adjust quality for WebP (AVIF 50 ≈ WebP 75)
-				if (!config.quality || config.quality <= 50) {
-					config.quality = 75;
-				}
-			}
+			config.format = 'webp';
+			config.quality = 75; // looks like AVIF's 50
 		}
 	}
 
-	// Generate variants and thumbhash
-	const variantBuffer = is_animated ? inputBuffer : workingBuffer;
-
 	if (is_animated) {
 		const [variants, thumbhash] = await Promise.all([
-			generateAnimatedVariants(variantBuffer, coreMetadata, resolvedConfigs, {
-				compress_original,
-				keep_original,
-				strip_original_metadata,
-				watermark_images: options.watermark_images,
-			}),
-			generateThumbHash(workingBuffer, is_animated),
+			generateAnimatedVariants(
+				inputBuffer,
+				workingBuffer,
+				coreMetadata,
+				resolvedConfigs,
+				{
+					compress_original,
+					keep_original,
+					strip_original_metadata,
+					watermark_images: options.watermark_images,
+				},
+			),
+			generateThumbHash(workingBuffer),
 		]);
 
 		return {
@@ -274,28 +299,15 @@ async function imagePipeline(
 	}
 
 	// Static pipeline: resize → watermark → encode
-	const [resized, thumbhash] = await Promise.all([
-		resizeVariants(workingBuffer, coreMetadata, resolvedConfigs),
-		generateThumbHash(workingBuffer, false),
+	const [variants, thumbhash] = await Promise.all([
+		renderVariants(
+			workingBuffer,
+			coreMetadata,
+			resolvedConfigs,
+			options.watermark_images,
+		),
+		generateThumbHash(workingBuffer),
 	]);
-
-	const variants: GeneratedVariant[] = [];
-	for (const r of resized) {
-		const config = resolvedConfigs.find((c) => c.name === r.name);
-		if (config?.watermark && r.name !== 'original') {
-			// Apply watermark to raw resized buffer, then encode
-			const watermarkedData = await applyWatermarkToVariant(
-				r.raw_data,
-				{ width: r.width, height: r.height },
-				config.watermark!,
-				options.watermark_images,
-			);
-			// Replace raw_data and encode
-			variants.push(await encodeVariant({ ...r, raw_data: watermarkedData }, true));
-		} else {
-			variants.push(await encodeVariant(r, false));
-		}
-	}
 
 	// Compressed original
 	if (compress_original && keep_original) {

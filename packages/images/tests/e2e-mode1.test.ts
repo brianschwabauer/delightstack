@@ -372,13 +372,13 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		expect(db._records.has(record.id)).toBe(false);
 	});
 
-	it('processAlarm retries on container error, then marks failed after max retries', async () => {
+	it('processAlarm tries a transient failure again, then marks failed after max retries', async () => {
 		// Use a container that always throws
 		const errorContainer = {
 			getByName: vi.fn(() => ({
 				process: vi.fn(async () => {
 					const err = new Error('Processing failed');
-					(err as any).code = 'CORRUPTED_FILE';
+					(err as any).code = 'PROCESSING_TIMEOUT';
 					throw err;
 				}),
 			})),
@@ -397,7 +397,7 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		await images.processAlarm();
 		let updated = db._records.get(record.id);
 		expect(updated.processing_status).toBe('pending');
-		expect(updated.error_code).toBe('CORRUPTED_FILE');
+		expect(updated.error_code).toBe('PROCESSING_TIMEOUT');
 		expect(JSON.parse(updated._processing).retry_count).toBe(1);
 
 		// Exhaust retries (MAX_RETRIES = 5)
@@ -407,7 +407,7 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 
 		updated = db._records.get(record.id);
 		expect(updated.processing_status).toBe('failed');
-		expect(updated.error_code).toBe('CORRUPTED_FILE');
+		expect(updated.error_code).toBe('PROCESSING_TIMEOUT');
 	});
 
 	it('retry resets a failed image to pending with a fresh retry budget', async () => {
@@ -587,6 +587,28 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		mockIdCounter = 0;
 		bucket = createMockBucket();
 		db = createMockDb();
+	});
+
+	it.each([
+		'CORRUPTED_FILE',
+		'UNSUPPORTED_FORMAT',
+		'DIMENSIONS_TOO_LARGE',
+		'TOO_MANY_FRAMES',
+		'SVG_MALICIOUS',
+	])('%s fails at once, since the file will not change', async (code) => {
+		const container = failingContainer(code);
+		const images = imageProcessing(db, {
+			container: () => container as never,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		const record = await images.upload(new File(['data'], 'bad.jpg'));
+		await images.processAlarm();
+		expect(db._records.get(record.id)).toMatchObject({
+			processing_status: 'failed',
+			error_code: code,
+		});
+		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(false);
 	});
 
 	it('an uploaded HTML file is never served, and is deleted once it fails for good', async () => {
@@ -823,5 +845,211 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 
 		const sent = containerNs.getByName.mock.results[0].value.process.mock.calls[0][1];
 		expect(sent.strip_original_metadata).toBe(false);
+	});
+});
+
+describe('Mode 1: several pictures at once', () => {
+	let bucket: any;
+	let db: any;
+
+	beforeEach(() => {
+		mockIdCounter = 0;
+		bucket = createMockBucket();
+		db = createMockDb();
+	});
+
+	/** Container instances that work until told to finish, and what each was given */
+	function heldContainer(isRunning: (name: string) => boolean = () => true) {
+		const working: { name: string; bytes: number; finish: () => void }[] = [];
+		const calls: string[] = [];
+		return {
+			working,
+			calls,
+			getByName: (name: string) => ({
+				process(input: ArrayBuffer) {
+					calls.push(name);
+					if (!isRunning(name)) {
+						throw Object.assign(new Error('no instance'), {
+							code: 'CONTAINER_UNAVAILABLE',
+						});
+					}
+					return new Promise((resolve) => {
+						const job = {
+							name,
+							bytes: input.byteLength,
+							finish: () => {
+								working.splice(working.indexOf(job), 1);
+								resolve(FAKE_PROCESS_RESULT);
+							},
+						};
+						working.push(job);
+					});
+				},
+			}),
+		};
+	}
+
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+	async function setup(count: number, options: Record<string, unknown> = {}) {
+		const container = heldContainer(options.isRunning as never);
+		const images = imageProcessing(db, {
+			container: () => container as never,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+			...options,
+		});
+		const ids: string[] = [];
+		for (let i = 0; i < count; i++) {
+			ids.push((await images.upload(new File(['data'], `${i}.jpg`))).id);
+		}
+		const statuses = () => ids.map((id) => db._records.get(id)?.processing_status);
+		return { container, images, ids, statuses };
+	}
+
+	it('works on three by default, each on an instance of its own', async () => {
+		const { container, images, statuses } = await setup(5);
+		const alarm = images.processAlarm();
+		await settle();
+		expect(container.working.map((job) => job.name)).toEqual([
+			'image-processor',
+			'image-processor-2',
+			'image-processor-3',
+		]);
+
+		// A free instance takes the next picture without waiting for the others
+		container.working[1].finish();
+		await settle();
+		expect(container.working.map((job) => job.name)).toEqual([
+			'image-processor',
+			'image-processor-3',
+			'image-processor-2',
+		]);
+
+		while (container.working.length) {
+			container.working[0].finish();
+			await settle();
+		}
+		await alarm;
+		expect(statuses()).toEqual(Array(5).fill('processed'));
+		expect(container.calls).toHaveLength(5);
+	});
+
+	it('takes one at a time with `concurrency: 1`', async () => {
+		const { container, images } = await setup(3, { concurrency: 1 });
+		const alarm = images.processAlarm();
+		for (let i = 0; i < 3; i++) {
+			await settle();
+			expect(container.working.map((job) => job.name)).toEqual(['image-processor']);
+			container.working[0].finish();
+		}
+		await alarm;
+	});
+
+	it('never gives the same picture to two alarms', async () => {
+		const { container, images, statuses } = await setup(4, { concurrency: 2 });
+		const alarms = [images.processAlarm(), images.processAlarm()];
+		await settle();
+		expect(container.calls).toHaveLength(4);
+
+		// All four are being worked on, so this one has nothing to do: it doesn't
+		// mistake them for abandoned ones
+		await images.processAlarm();
+		expect(statuses()).toEqual(Array(4).fill('processing'));
+
+		for (const job of container.working.slice()) job.finish();
+		await Promise.all(alarms);
+		expect(statuses()).toEqual(Array(4).fill('processed'));
+		expect(container.calls).toHaveLength(4);
+	});
+
+	it('finishes on the instances that start, without using up tries', async () => {
+		const { container, images, statuses, ids } = await setup(4, {
+			isRunning: (name: string) => name === 'image-processor',
+		});
+		for (let alarm = 0; alarm < 6; alarm++) {
+			const running = images.processAlarm();
+			await settle();
+			while (container.working.length) {
+				container.working[0].finish();
+				await settle();
+			}
+			await running;
+		}
+		expect(statuses()).toEqual(Array(4).fill('processed'));
+		expect(ids.every((id) => db._records.get(id).error_code === null)).toBe(true);
+	});
+
+	it('takes turns with files too large to hold in memory together', async () => {
+		const MB = 1024 * 1024;
+		const { container, images } = await setup(0);
+		for (const size of [20 * MB, 20 * MB, 5 * MB]) {
+			await images.upload(new ArrayBuffer(size));
+		}
+		const alarm = images.processAlarm();
+		await settle();
+		expect(container.working.map((job) => job.bytes / MB)).toEqual([20, 5]);
+		container.working[0].finish();
+		await settle();
+		expect(container.working.map((job) => job.bytes / MB)).toEqual([5, 20]);
+		for (const job of container.working.slice()) job.finish();
+		await alarm;
+	});
+
+	it('leaves a picture alone while its file is still being stored', async () => {
+		const { images, container } = await setup(0);
+		const put = bucket.put;
+		let store = () => {};
+		bucket.put = (...args: unknown[]) =>
+			new Promise((resolve) => (store = () => resolve(put(...args))));
+		const upload = images.upload(new File(['data'], 'slow.jpg'));
+		await images.processAlarm();
+		expect(db._records.size).toBe(1);
+
+		store();
+		const record = await upload;
+		bucket.put = put;
+		const alarm = images.processAlarm();
+		await settle();
+		container.working[0].finish();
+		await alarm;
+		expect(db._records.get(record.id).processing_status).toBe('processed');
+	});
+
+	it('comes back for pictures an earlier alarm was cut off from', async () => {
+		const { container, images } = await setup(1);
+		db._records.set('cut-off', {
+			id: 'cut-off',
+			base_path: '/images',
+			processing_status: 'processing',
+		});
+		await db.ctx.storage.setAlarm(Date.now() + 60_000);
+		const alarm = images.processAlarm();
+		await settle();
+		container.working[0].finish();
+		await alarm;
+		expect(await db.ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+		await images.processAlarm();
+		expect(db._records.get('cut-off').processing_status).toBe('pending');
+	});
+
+	it('a picture deleted while it fails stays deleted, and the rest go on', async () => {
+		const container = {
+			getByName: () => ({
+				async process() {
+					db._records.delete(ids[0]);
+					throw Object.assign(new Error('slow'), { code: 'PROCESSING_TIMEOUT' });
+				},
+			}),
+		};
+		const images = imageProcessing(db, {
+			container: () => container as never,
+			bucket: () => bucket,
+			storage: db.ctx.storage,
+		});
+		const ids = [(await images.upload(new File(['data'], 'gone.jpg'))).id];
+		await images.processAlarm();
+		expect(db._records.size).toBe(0);
+		expect(bucket._store.size).toBe(0);
 	});
 });

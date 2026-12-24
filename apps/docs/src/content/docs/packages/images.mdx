@@ -17,7 +17,7 @@ Container**.
 - **ThumbHash placeholders** — ~33-char hash → blurred preview with transparency + aspect ratio.
 - **Color extraction** — background and accent color in OKLCH for native CSS.
 - **Face-aware crops** — MediaPipe BlazeFace for smart square avatars.
-- **Special formats** — SVG sanitization, PDF first-page render, animated GIF/WebP/APNG.
+- **Special formats** — sanitized SVG drawn in every size, animated GIF/WebP, first-frame stills.
 - **CDN serving** — a SvelteKit hook with ETag/304, immutable caching, and image types only.
 
 ## How it works
@@ -42,7 +42,9 @@ container `Dockerfile` (shipped in the package) — see [Architecture](/getting-
 ## Two modes
 
 - **Mode 1 — database-backed (async):** `imageProcessing()` stores the upload, schedules a DO alarm,
-  and returns immediately; the alarm processes and updates the record. Best for user uploads.
+  and returns immediately; the alarm processes and updates the record. Best for user uploads. It works on three pictures at
+  once, each on its own container instance: set `concurrency` to change that, at or below
+  `max_instances`.
 - **Mode 2 — standalone (sync):** call the processor directly and get variants back in the response.
 
 ## CDN hook + display

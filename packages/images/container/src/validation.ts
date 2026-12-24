@@ -6,7 +6,7 @@ interface ErrorLike {
 	details: Record<string, unknown>;
 }
 
-function createValidationError(
+export function createValidationError(
 	code: string,
 	details: Record<string, unknown>,
 ): Error & ErrorLike {
@@ -14,6 +14,21 @@ function createValidationError(
 		code,
 		details,
 	});
+}
+
+/**
+ * Why a file could not be decoded. libvips says "unsupported image format" when
+ * it has no decoder for the format at all (a PDF, a camera RAW file, a BMP);
+ * anything else means the bytes are broken. Neither changes on another try.
+ */
+export function decodeError(error: unknown, mime_type: string): Error & ErrorLike {
+	const message = error instanceof Error ? error.message : String(error);
+	return createValidationError(
+		message.includes('unsupported image format')
+			? 'UNSUPPORTED_FORMAT'
+			: 'CORRUPTED_FILE',
+		{ mime_type, message },
+	);
 }
 
 /** Maximum file sizes per format category (bytes) */

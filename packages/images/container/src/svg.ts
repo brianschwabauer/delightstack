@@ -1,8 +1,46 @@
 import sharp from 'sharp';
 import { generateThumbHash } from './thumbhash';
 import { extractColors } from './colors';
+import { AVATAR_DEFAULTS, faceCrop } from './face-crop';
+import { renderVariants, resolveConfigs, type VariantConfig } from './variants';
+import { decodeError } from './validation';
 import type { ProcessOptions, PipelineResult } from './pipeline';
 import { sanitizeSvg } from './svg-sanitize';
+
+/** The long edge a drawing may reach when only its short edge has a limit ('cover') */
+const MAX_LONG_EDGE = 4096;
+
+/**
+ * Draw the SVG once, large enough for the largest variant. A drawing has no size
+ * of its own to stay under, so a small one is drawn at the size asked for
+ * instead of being left small.
+ */
+async function rasterize(svg: Buffer, configs: VariantConfig[]) {
+	// The size sharp gives the SVG, in whole pixels. Measured again enlarged, or an
+	// icon 10.6 wide would count as 11. Nothing is drawn, so there is no pixel limit.
+	const measure = (zoom: number) =>
+		sharp(svg, { limitInputPixels: false, density: 72 * zoom }).metadata();
+	let size = await measure(1);
+	const zoom = Math.min(
+		1000,
+		Math.max(1, Math.floor(20_000 / Math.max(size.width ?? 1, size.height ?? 1))),
+	);
+	if (zoom > 1) size = await measure(zoom);
+	const long_edge = Math.max(size.width ?? 1, size.height ?? 1) / zoom;
+	const short_edge = Math.min(size.width ?? 1, size.height ?? 1) / zoom;
+	const limit = Math.max(MAX_LONG_EDGE, ...configs.map((c) => c.max_dimension));
+	const wanted = Math.max(
+		// Enough for the colors and the ThumbHash when no variant is drawn
+		256,
+		...configs.map((c) =>
+			c.fit === 'cover' ? (c.max_dimension * long_edge) / short_edge : c.max_dimension,
+		),
+	);
+	const scale = Math.min(wanted, limit) / long_edge;
+	return sharp(svg, { density: Math.min(100_000, Math.max(1, 72 * scale)) })
+		.png()
+		.toBuffer({ resolveWithObject: true });
+}
 
 /** Extract dimensions from SVG viewBox or width/height attributes */
 function extractSvgDimensions(svgString: string): { width: number; height: number } {
@@ -38,8 +76,8 @@ function extractSvgDimensions(svgString: string): { width: number; height: numbe
 
 /**
  * SVG processing pipeline.
- * Sanitizes SVG, extracts metadata, generates ThumbHash.
- * Does NOT create resized variants (SVGs are resolution-independent).
+ * Sanitizes the SVG, extracts metadata, generates ThumbHash, and draws the
+ * variants. The sanitized SVG itself is always the 'original' variant.
  */
 export async function svgPipeline(
 	data: ArrayBuffer,
@@ -50,54 +88,69 @@ export async function svgPipeline(
 	const dimensions = extractSvgDimensions(sanitized);
 	const sanitizedBuffer = Buffer.from(sanitized);
 
-	// Rasterize for ThumbHash and color extraction
-	const rasterized = await sharp(sanitizedBuffer).png().toBuffer();
-	const [thumbhash, colors] = await Promise.all([
-		generateThumbHash(rasterized),
-		extractColors(rasterized),
-	]);
+	const configs = resolveConfigs(
+		options.variants ?? (options.avatar ? AVATAR_DEFAULTS.variants : undefined),
+	).filter((config) => config.name !== 'original');
+	const raster = await rasterize(sanitizedBuffer, configs).catch((error: unknown) => {
+		throw decodeError(error, 'image/svg+xml');
+	});
 
-	// The sanitized SVG is the only "variant"
-	const svgVariant = {
-		name: 'original',
-		data: sanitizedBuffer,
+	const metadata = {
+		file_name: options.file_name ?? null,
+		file_extension: 'svg',
+		mime_type: 'image/svg+xml',
+		file_size: data.byteLength,
 		width: dimensions.width,
 		height: dimensions.height,
-		mime_type: 'image/svg+xml',
-		file_size: sanitizedBuffer.byteLength,
+		aspect_ratio:
+			dimensions.height > 0
+				? Math.round((dimensions.width / dimensions.height) * 1000) / 1000
+				: 1,
+		has_transparency: true,
 		is_animated: false,
-		fit: 'inside' as const,
-		watermarked: false,
+		frame_count: 1,
+		color_space: 'srgb',
+		bit_depth: 8,
+		channels: 4,
+		exif_orientation: 1,
+		has_icc_profile: false,
+		density: undefined,
+		date_taken: null,
+		gps_latitude: null,
+		gps_longitude: null,
+		format_info: { type: 'svg' },
+	};
+	const raster_metadata = {
+		...metadata,
+		width: raster.info.width,
+		height: raster.info.height,
 	};
 
+	const picture = options.avatar
+		? await faceCrop(raster.data, raster_metadata)
+		: raster.data;
+	const [thumbhash, colors, variants] = await Promise.all([
+		generateThumbHash(picture),
+		extractColors(raster.data),
+		renderVariants(picture, raster_metadata, configs, options.watermark_images),
+	]);
+
 	return {
-		metadata: {
-			file_name: options.file_name ?? null,
-			file_extension: 'svg',
-			mime_type: 'image/svg+xml',
-			file_size: data.byteLength,
-			width: dimensions.width,
-			height: dimensions.height,
-			aspect_ratio:
-				dimensions.height > 0
-					? Math.round((dimensions.width / dimensions.height) * 1000) / 1000
-					: 1,
-			has_transparency: true,
-			is_animated: false,
-			frame_count: 1,
-			color_space: 'srgb',
-			bit_depth: 8,
-			channels: 4,
-			exif_orientation: 1,
-			has_icc_profile: false,
-			density: undefined,
-			date_taken: null,
-			gps_latitude: null,
-			gps_longitude: null,
-			format_info: { type: 'svg' },
-			...colors,
-		},
+		metadata: { ...metadata, ...colors },
 		thumbhash,
-		variants: [svgVariant],
+		variants: [
+			...variants,
+			{
+				name: 'original',
+				data: sanitizedBuffer,
+				width: dimensions.width,
+				height: dimensions.height,
+				mime_type: 'image/svg+xml',
+				file_size: sanitizedBuffer.byteLength,
+				is_animated: false,
+				fit: 'inside',
+				watermarked: false,
+			},
+		],
 	};
 }

@@ -1,4 +1,5 @@
 import { thumbHashToDataURL } from 'thumbhash';
+import type { ErrorCode } from './types.js';
 
 /** Decode a base64 thumbhash to a data:image/png URL. Works server-side (pure JS, no canvas). */
 export function decodeThumbHash(base64: string): string {
@@ -34,6 +35,8 @@ export interface ImageVariant {
 export interface ImageRecord {
 	id: string;
 	processing_status?: string;
+	/** Why processing failed. Null while it hasn't. */
+	error_code?: ErrorCode | null;
 	file_name?: string | null;
 	alt_text?: string | null;
 	width?: number | null;

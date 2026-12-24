@@ -1,15 +1,9 @@
 import sharp from 'sharp';
 import { extractMetadata } from './metadata';
 import { extractColors } from './colors';
-import {
-	resizeVariants,
-	encodeVariant,
-	generateCompressedOriginal,
-	resolveConfigs,
-	type GeneratedVariant,
-} from './variants';
+import { generateCompressedOriginal, renderVariants, resolveConfigs } from './variants';
 import { generateThumbHash } from './thumbhash';
-import { applyWatermarkToVariant } from './watermark';
+import { decodeError } from './validation';
 import type { ProcessOptions, PipelineResult } from './pipeline';
 
 /**
@@ -29,7 +23,12 @@ export async function pdfPipeline(
 		page: 0,
 	});
 
-	const rasterBuffer = await rendered.png().toBuffer();
+	const rasterBuffer = await rendered
+		.png()
+		.toBuffer()
+		.catch((error: unknown) => {
+			throw decodeError(error, 'application/pdf');
+		});
 
 	// Extract metadata from the rendered raster
 	const mimeResult = { mime_type: 'application/pdf', extension: 'pdf' };
@@ -63,29 +62,11 @@ export async function pdfPipeline(
 	const keep_original = options.keep_original ?? true;
 	const compress_original = options.compress_original ?? true;
 
-	// Generate variants and thumbhash from rasterized page. Same resize →
-	// watermark → encode order as the static image pipeline, so a configured
-	// watermark is not skipped just because the input was a PDF.
-	const [resized, thumbhash] = await Promise.all([
-		resizeVariants(rasterBuffer, coreMetadata, configs),
+	// Generate variants and thumbhash from the rasterized page
+	const [variants, thumbhash] = await Promise.all([
+		renderVariants(rasterBuffer, coreMetadata, configs, options.watermark_images),
 		generateThumbHash(rasterBuffer),
 	]);
-
-	const variants: GeneratedVariant[] = [];
-	for (const r of resized) {
-		const config = configs.find((c) => c.name === r.name);
-		if (config?.watermark && r.name !== 'original') {
-			const watermarked = await applyWatermarkToVariant(
-				r.raw_data,
-				{ width: r.width, height: r.height },
-				config.watermark,
-				options.watermark_images,
-			);
-			variants.push(await encodeVariant({ ...r, raw_data: watermarked }, true));
-		} else {
-			variants.push(await encodeVariant(r, false));
-		}
-	}
 
 	if (compress_original && keep_original) {
 		variants.push(

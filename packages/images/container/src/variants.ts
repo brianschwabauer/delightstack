@@ -1,5 +1,7 @@
 import sharp from 'sharp';
+import { formatHex, parse } from 'culori';
 import type { MetadataResult } from './metadata';
+import { applyWatermarkToVariant } from './watermark';
 
 /** Watermark configuration for a variant */
 export interface WatermarkConfig {
@@ -20,6 +22,8 @@ export interface VariantConfig {
 	quality?: number;
 	effort?: number;
 	fit?: 'inside' | 'cover';
+	/** CSS color behind the see-through parts of a JPEG. Default: white */
+	background?: string;
 	watermark?: WatermarkConfig;
 }
 
@@ -33,19 +37,6 @@ export interface GeneratedVariant {
 	is_animated: boolean;
 	fit?: 'inside' | 'cover';
 	watermarked: boolean;
-}
-
-/** Intermediate result after resize, before encoding. Used for watermark insertion. */
-export interface ResizedVariant {
-	name: string;
-	raw_data: Buffer;
-	width: number;
-	height: number;
-	format: 'avif' | 'webp' | 'jpeg' | 'png';
-	quality?: number;
-	effort?: number;
-	fit: 'inside' | 'cover';
-	has_transparency: boolean;
 }
 
 /** Default variants when none are specified */
@@ -96,70 +87,61 @@ const DEFAULT_QUALITY: Record<string, number> = {
 	jpeg: 80,
 };
 
-/**
- * Resize variants without encoding. Returns raw PNG buffers suitable for
- * watermark compositing before final format encoding.
- */
-export async function resizeVariants(
-	input: Buffer,
-	metadata: MetadataResult,
-	configs: VariantConfig[],
-): Promise<ResizedVariant[]> {
-	const longEdge = Math.max(metadata.width, metadata.height);
-	const results: ResizedVariant[] = [];
-
-	for (const config of configs) {
-		const fit: 'inside' | 'cover' =
-			config.fit ?? (config.max_dimension > 1024 ? 'inside' : 'cover');
-		const maxDim = config.max_dimension;
-		const sharpFit: 'inside' | 'outside' = fit === 'inside' ? 'inside' : 'outside';
-		const needsResize = longEdge >= maxDim;
-
-		const pipeline = sharp(input).rotate();
-		if (needsResize) {
-			pipeline.resize(maxDim, maxDim, { fit: sharpFit, withoutEnlargement: true });
-		}
-
-		const result = await pipeline
-			.png() // lossless intermediate for watermarking
-			.toBuffer({ resolveWithObject: true });
-
-		results.push({
-			name: config.name,
-			raw_data: result.data,
-			width: result.info.width,
-			height: result.info.height,
-			format: config.format,
-			quality: config.quality,
-			effort: config.effort,
-			fit,
-			has_transparency: metadata.has_transparency,
-		});
+/** A CSS color as the hex sharp understands (it reads no oklch() itself) */
+function backgroundHex(config: VariantConfig): string {
+	const hex = formatHex(parse(config.background ?? '#ffffff'));
+	if (!hex) {
+		throw new Error(
+			`Variant '${config.name}': '${config.background}' is not a CSS color for 'background'`,
+		);
 	}
-
-	return results;
+	return hex;
 }
 
-/** Encode a raw PNG buffer into the target format */
-export async function encodeVariant(
-	resized: ResizedVariant,
-	watermarked: boolean,
+/** Resize a still picture, put its watermark on, and encode it in the format asked for */
+async function renderVariant(
+	input: Buffer,
+	metadata: Pick<MetadataResult, 'width' | 'height' | 'has_transparency'>,
+	config: VariantConfig,
+	watermark_images?: Map<string, ArrayBuffer>,
 ): Promise<GeneratedVariant> {
-	let pipeline = sharp(resized.raw_data);
+	const max_dimension = config.max_dimension;
+	const fit = config.fit ?? (max_dimension > 1024 ? 'inside' : 'cover');
 
-	if (resized.format === 'jpeg' && resized.has_transparency) {
-		pipeline = pipeline.flatten({ background: '#ffffff' });
+	const resize = sharp(input).rotate();
+	if (Math.max(metadata.width, metadata.height) >= max_dimension) {
+		resize.resize(max_dimension, max_dimension, {
+			fit: fit === 'inside' ? 'inside' : 'outside',
+			withoutEnlargement: true,
+		});
 	}
+	// PNG in between because it loses nothing
+	const resized = await resize.png().toBuffer({ resolveWithObject: true });
 
-	const quality = resized.quality ?? DEFAULT_QUALITY[resized.format];
-	switch (resized.format) {
+	const watermark = config.name === 'original' ? undefined : config.watermark;
+	const picture = watermark
+		? await applyWatermarkToVariant(
+				resized.data,
+				{ width: resized.info.width, height: resized.info.height },
+				watermark,
+				watermark_images,
+			)
+		: resized.data;
+
+	let pipeline = sharp(picture);
+	const quality = config.quality ?? DEFAULT_QUALITY[config.format];
+	switch (config.format) {
 		case 'avif':
-			pipeline = pipeline.avif({ quality, effort: resized.effort ?? 4 });
+			pipeline = pipeline.avif({ quality, effort: config.effort ?? 4 });
 			break;
 		case 'webp':
 			pipeline = pipeline.webp({ quality });
 			break;
 		case 'jpeg':
+			// JPEG has no transparency: without a background it would turn black
+			if (metadata.has_transparency) {
+				pipeline = pipeline.flatten({ background: backgroundHex(config) });
+			}
 			pipeline = pipeline.jpeg({ quality, mozjpeg: true });
 			break;
 		case 'png':
@@ -170,51 +152,30 @@ export async function encodeVariant(
 	const result = await pipeline.toBuffer({ resolveWithObject: true });
 
 	return {
-		name: resized.name,
+		name: config.name,
 		data: result.data,
 		width: result.info.width,
 		height: result.info.height,
-		mime_type: FORMAT_MIME[resized.format],
+		mime_type: FORMAT_MIME[config.format],
 		file_size: result.data.byteLength,
 		is_animated: false,
-		fit: resized.fit,
-		watermarked,
+		fit,
+		watermarked: !!watermark,
 	};
 }
 
-/**
- * Generate resized + encoded output variants from the source image.
- * Handles fit strategies, format encoding, quality, variant skipping, and compressed original.
- * NOTE: For watermark support, use resizeVariants() + encodeVariant() separately.
- */
-export async function generateVariants(
+/** Every variant asked for, from one still picture. `input` is never enlarged. */
+export async function renderVariants(
 	input: Buffer,
-	metadata: MetadataResult,
+	metadata: Pick<MetadataResult, 'width' | 'height' | 'has_transparency'>,
 	configs: VariantConfig[],
-	options: {
-		compress_original: boolean;
-		keep_original: boolean;
-		strip_original_metadata?: boolean;
-	},
+	watermark_images?: Map<string, ArrayBuffer>,
 ): Promise<GeneratedVariant[]> {
-	const resized = await resizeVariants(input, metadata, configs);
-	const results: GeneratedVariant[] = [];
-
-	for (const r of resized) {
-		results.push(await encodeVariant(r, false));
+	const variants: GeneratedVariant[] = [];
+	for (const config of configs) {
+		variants.push(await renderVariant(input, metadata, config, watermark_images));
 	}
-
-	// Compressed original
-	if (options.compress_original && options.keep_original) {
-		const compressed = await generateCompressedOriginal(
-			input,
-			metadata.is_animated,
-			options.strip_original_metadata ?? true,
-		);
-		results.push(compressed);
-	}
-
-	return results;
+	return variants;
 }
 
 /**

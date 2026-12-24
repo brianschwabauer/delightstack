@@ -31,6 +31,8 @@ COPY . .
 # Stage 2: Runtime
 FROM oven/bun:1-alpine
 
+# font-liberation: the image has no fonts of its own, and without one the text in
+# an SVG or a watermark is drawn as empty boxes
 RUN apk add --no-cache \
     vips \
     glib \
@@ -48,7 +50,8 @@ RUN apk add --no-cache \
     lcms2 \
     libexif \
     tiff \
-    cgif
+    cgif \
+    font-liberation
 
 WORKDIR /app
 COPY --from=builder /app/node_modules ./node_modules

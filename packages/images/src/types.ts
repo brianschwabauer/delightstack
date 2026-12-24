@@ -66,7 +66,11 @@ export interface VariantConfig {
 	/** Maximum dimension in pixels. Behavior depends on `fit`. */
 	max_dimension: number;
 
-	/** Output format. For animated inputs, 'avif' automatically falls back to 'webp'. */
+	/**
+	 * Output format. An animated input stays animated only as 'webp'; the other
+	 * formats get a still of its first frame. (Without any `variants` the default
+	 * AVIF ones become animated WebP.)
+	 */
 	format: 'avif' | 'webp' | 'jpeg' | 'png';
 
 	/** Quality (1-100). Default: 50 for AVIF, 75 for WebP, 80 for JPEG, lossless for PNG */
@@ -81,6 +85,13 @@ export interface VariantConfig {
 	 * - 'cover': The short edge fits within max_dimension (no crop). Default for max_dimension <= 1024.
 	 */
 	fit?: 'inside' | 'cover';
+
+	/**
+	 * What shows through the see-through parts of a 'jpeg' variant, as any CSS
+	 * color. JPEG has no transparency; the other formats keep it and ignore
+	 * this. Default: '#ffffff'
+	 */
+	background?: string;
 
 	/**
 	 * Watermark to composite on top of this variant.
@@ -534,4 +545,11 @@ export interface ImageProcessingOptions {
 
 	/** R2 key prefix. Default: 'images' */
 	prefix?: string;
+
+	/**
+	 * How many pictures to process at once. Each runs on its own container
+	 * instance, so keep this at or below `max_instances` in the wrangler config.
+	 * The instances are shared by every database of the app. Default: 3
+	 */
+	concurrency?: number;
 }

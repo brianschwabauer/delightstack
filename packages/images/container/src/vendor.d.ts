@@ -15,5 +15,6 @@ declare module 'culori' {
 	}
 
 	function parse(input: string): Color | undefined;
+	function formatHex(color: Color | undefined): string | undefined;
 	function oklch(color: Color | undefined): OklchColor | undefined;
 }

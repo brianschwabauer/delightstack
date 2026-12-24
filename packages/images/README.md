@@ -10,7 +10,7 @@ Cloudflare Container-based image processing for Cloudflare Workers. Upload an im
 - **ThumbHash placeholders** -- ~33 char base64 hash decoded to a blurred ~32x32 preview; supports transparency and aspect ratio
 - **Face-aware avatar cropping** -- MediaPipe BlazeFace detection for intelligent square crops
 - **Watermarks** -- Text or image overlays with repeat/center/corner layouts, opacity, rotation, and gap control
-- **Special format handling** -- SVG sanitization, PDF first-page rendering, animated GIF/WebP/APNG preservation
+- **Special format handling** -- SVG sanitization and rendering, animated GIF/WebP preservation, first-frame stills
 - **CDN serving** -- SvelteKit hook with ETag/304, immutable caching, an image-only content-type allow-list, and SVG 404 placeholder
 - **Svelte 5 component** -- Three-tier progressive loading with background color, ThumbHash blur-up, and smooth fade
 - **Two integration modes** -- Async database-backed processing (Mode 1) or synchronous standalone calls (Mode 2)
@@ -52,7 +52,7 @@ The package has two halves: **worker-side code** (runs in your Cloudflare Worker
 
 ### Why this architecture?
 
-**Why a separate Docker container?** Cloudflare Workers can't run native code like Sharp/libvips. Cloudflare Containers run full Docker images with native library access, giving us the entire Sharp ecosystem (AVIF, HEIC, RAW, PDF rendering via Poppler, face detection via MediaPipe). The container scales to zero when idle (~2-3s cold start) and has no internet access for security.
+**Why a separate Docker container?** Cloudflare Workers can't run native code like Sharp/libvips. Cloudflare Containers run full Docker images with native library access, giving us the Sharp ecosystem (AVIF, SVG rendering, face detection via MediaPipe). The container scales to zero when idle (~2-3s cold start) and has no internet access for security.
 
 **Why a Container DO wrapping the container?** The Container DO manages the lifecycle -- it boots the container on first request and provides a stable RPC interface. It also pre-fetches watermark images from R2 before sending them to the container (which has no network access).
 
@@ -138,7 +138,18 @@ Options that decide what happens to the original (set them on `imageProcessing()
 | `strip_original_metadata` | `true`  | Drop EXIF (including GPS) and XMP from the re-encoded original, keeping its ICC profile and applying its orientation. `false` keeps all metadata                     |
 | `avatar`                  | `false` | Face-aware square crop with a single 640px `thumbnail` and no original. Options you pass explicitly still apply; the `imageProcessing()` defaults do not override it |
 
-The `original` variant is public to anyone with the image ID. Metadata extracted into the record (`date_taken`, `gps`) is captured before stripping and is unaffected by `strip_original_metadata`. With `compress_original: false` the original is the uploaded file itself, metadata included.
+The `original` variant is public to anyone with the image ID. Metadata extracted into the record (`date_taken`, `gps`) is captured before stripping and is unaffected by `strip_original_metadata`. With `compress_original: false` the original is the uploaded file itself, metadata included. An SVG's `original` is always its sanitized SVG, whatever these options say.
+
+**Processing several pictures at once.** `concurrency` on `imageProcessing()` (default `3`) is how many pictures an alarm works on at the same time. Each runs on a container instance of its own, so keep it at or below `max_instances` in the wrangler config. The instance names are fixed (`image-processor`, `image-processor-2`, ...), so all databases of an app share the same few instances instead of starting some each. If an extra instance can't start, its picture goes back and is processed on one that did, without using up a try. Files are taken in turns when they are too large to hold in memory together.
+
+```typescript
+imageProcessing(this, {
+	container: () => env.IMAGE_PROCESSOR,
+	bucket: () => env.MEDIA_BUCKET,
+	storage: ctx.storage,
+	concurrency: 5, // with max_instances = 5
+});
+```
 
 **5. Serve via CDN hook:**
 
@@ -178,7 +189,7 @@ upload(file, opts)
          ▼
 processAlarm()
   │
-  ├── 1. Query pending images from SQLite
+  ├── 1. Query pending images from SQLite, then for up to `concurrency` at once:
   ├── 2. Update status to 'processing'
   ├── 3. Check the raw upload's size (over 100 MB fails without reading it)
   ├── 4. Send the raw bytes to the image processing container via RPC
@@ -189,7 +200,7 @@ processAlarm()
   └── 9. If more pending images exist, schedule another alarm
 ```
 
-Failed attempts are retried up to 5 times. When an image fails for good because of the file itself (too large, unsupported, corrupt, unsafe SVG), its raw upload is deleted. When it fails for a transient reason (container unavailable, timeout), the raw upload is kept and `retry(id)` starts a fresh set of attempts; `retry()` throws `FILE_NOT_FOUND` once the upload is gone.
+An image that can't be processed because of the file itself (`FILE_TOO_LARGE`, `DIMENSIONS_TOO_LARGE`, `UNSUPPORTED_FORMAT`, `TOO_MANY_FRAMES`, `CORRUPTED_FILE`, `SVG_MALICIOUS`) is marked `failed` on the first attempt and its raw upload is deleted. Any other failure (container unavailable, timeout) is tried up to 5 times; after the last one the raw upload is kept and `retry(id)` starts a fresh set of attempts; `retry()` throws `FILE_NOT_FOUND` once the upload is gone.
 
 Uploads stored by earlier versions at `{prefix}/{id}/original` that are still pending are read from there.
 
@@ -237,6 +248,8 @@ GET /cdn/image/{id}/{variant}
 Only objects stored as `image/jpeg`, `image/png`, `image/webp`, `image/avif`, `image/gif` or `image/svg+xml` are served inline. Anything else under the prefix, such as an original kept as HEIC, TIFF or RAW, or one an older version stored as `application/octet-stream`, is sent as a download: `Content-Type: application/octet-stream`, `Content-Disposition: attachment` with the stored filename, and `X-Content-Type-Options: nosniff`. Raw uploads at `{prefix}-raw/{id}` are outside the served tree, so they are never served as an image or inline. With a nested upload prefix the raw key can fall under a shorter handle prefix (`images/avatars-raw/{id}` under a handle serving `images`), where it is reachable only as such a download.
 
 The 404 placeholder uses `Cache-Control: no-cache` so the browser retries once processing completes. Once the image exists, it gets `immutable` caching -- the ID is unique, so the content never changes.
+
+When R2 or your `bucket()` function throws, the answer is JSON with `Cache-Control: no-store`. A 4xx keeps its message; from 500 up the browser gets a fixed sentence and the error itself goes to the server log.
 
 ## Image Component
 
@@ -302,14 +315,11 @@ Input file
   │    ├── Sanitize (remove scripts, event handlers, external refs, DOCTYPE;
   │    │   repeat until stable, then refuse anything dangerous left or any DTD entity)
   │    ├── Extract dimensions from viewBox/width/height
-  │    ├── Generate ThumbHash (rasterize to 100px, resize to 32x32)
-  │    └── Store sanitized SVG as-is (no variant encoding)
+  │    ├── Draw it once, large enough for the largest variant
+  │    ├── Resize, watermark and encode every variant from that drawing
+  │    └── Store the sanitized SVG as 'original'
   │
-  ├─── PDF?
-  │    ├── Render first page to PNG (150 DPI via Poppler)
-  │    └── Resize, watermark and encode the rendered page like a static image
-  │
-  └─── Image (JPEG, PNG, WebP, AVIF, HEIC, GIF, APNG, TIFF, RAW...)
+  └─── Image (JPEG, PNG, WebP, AVIF, GIF, TIFF)
        │
        ├── Extract metadata (Sharp: dimensions, orientation, EXIF, GPS, ICC)
        ├── Extract colors (1x1 resize → background OKLCH, node-vibrant → accent OKLCH)
@@ -321,8 +331,8 @@ Input file
        │
        ├── For each variant config:
        │   ├── Resize (inside or cover fit)
-       │   ├── Animated? Resize all frames, encode as WebP (not AVIF)
-       │   ├── Has transparency? Preserve alpha channel, skip JPEG
+       │   ├── Animated? WebP keeps every frame, other formats get the first frame
+       │   ├── Has transparency? Kept, except in a JPEG, which gets a `background`
        │   ├── Apply watermark if configured
        │   └── Encode to target format
        │
@@ -341,6 +351,25 @@ When no custom variants are specified:
 
 Plus an `original` variant when `keep_original` is on: a full-resolution AVIF re-encode by default, or the uploaded file as-is with `compress_original: false`. Watermarks apply to the configured variants, not to `original`.
 
+### What each format can hold
+
+| Variant `format` | Animated input                    | See-through input                       |
+| ---------------- | --------------------------------- | --------------------------------------- |
+| `webp`           | Stays animated                    | Stays see-through                       |
+| `avif`, `png`    | Still picture of the first frame  | Stays see-through                       |
+| `jpeg`           | Still picture of the first frame  | Filled with `background` (white if unset) |
+
+- **Animations.** For an animation _and_ a small AVIF for photos, ask for WebP: a variant with `format: 'avif'` is a still. When you name no variants at all, the two default ones become animated WebP for an animated upload.
+- **JPEG has no transparency.** Set `background` on the variant to any CSS color to choose what shows through instead of white. The other formats ignore it.
+- **SVG.** A drawing has no size of its own to stay under, so its variants are always as large as `max_dimension` asks, even for a 24px icon. With `fit: 'cover'` the long edge stops at 4096px. Text is drawn in Liberation Sans, Serif or Mono, since the container has no other fonts.
+
+```typescript
+variants: [
+	{ name: 'default', max_dimension: 2048, format: 'webp' },
+	{ name: 'share', max_dimension: 1200, format: 'jpeg', background: 'oklch(0.97 0.01 90)' },
+];
+```
+
 **Fit strategies:**
 
 - `inside` -- The long edge fits within `max_dimension`. An 8000x6000 photo at max 2048 becomes 2048x1536. Good for detail views.
@@ -350,17 +379,16 @@ Plus an `original` variant when `keep_original` is on: a full-resolution AVIF re
 
 **Input formats:**
 
-| Category     | Formats                                                                                                                        |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| Common       | JPEG, PNG, WebP, AVIF, GIF                                                                                                     |
-| Apple/Mobile | HEIC, HEIF                                                                                                                     |
-| Professional | TIFF                                                                                                                           |
-| Camera RAW   | NEF (Nikon), CR2/CR3 (Canon), ARW (Sony), ORF (Olympus), RW2 (Panasonic), RAF (Fuji), PEF (Pentax), SRW (Samsung), DNG (Adobe) |
-| Vector       | SVG (sanitized)                                                                                                                |
-| Document     | PDF (first page)                                                                                                               |
-| Animated     | GIF, APNG, animated WebP                                                                                                       |
+| Category | Formats                                 |
+| -------- | --------------------------------------- |
+| Common   | JPEG, PNG, WebP, AVIF, GIF              |
+| Other    | TIFF                                    |
+| Vector   | SVG (sanitized; variants are drawn from it) |
+| Animated | GIF, animated WebP                      |
 
-**Output formats:** AVIF (default), WebP, JPEG, PNG. SVGs are stored as-is after sanitization.
+**Not supported yet:** HEIC photos from iPhones, PDF, camera RAW, BMP, ICO, JPEG 2000 and JPEG XL. The pipeline recognizes them, but the Sharp build in the container has no decoder for them, so they fail at once with `UNSUPPORTED_FORMAT`. (HEIC needs an HEVC decoder, which Sharp's prebuilt libvips leaves out.) Convert them before uploading.
+
+**Output formats:** AVIF (default), WebP, JPEG, PNG. A sanitized SVG is also stored as `original`.
 
 ## Input Limits
 
@@ -380,7 +408,7 @@ Plus an `original` variant when `keep_original` is on: a full-resolution AVIF re
 | `FILE_NOT_FOUND`        | 404    | R2 key doesn't exist                                       |
 | `FILE_TOO_LARGE`        | 400    | Exceeds size limit for its format (or 100 MB on upload)    |
 | `DIMENSIONS_TOO_LARGE`  | 400    | Exceeds pixel or single-side limit                         |
-| `UNSUPPORTED_FORMAT`    | 400    | Unrecognized or blocked MIME type                          |
+| `UNSUPPORTED_FORMAT`    | 400    | Unrecognized, or the container has no decoder for it       |
 | `TOO_MANY_FRAMES`       | 400    | Animated image exceeds frame limit                         |
 | `CORRUPTED_FILE`        | 400    | Can't decode the image data                                |
 | `SVG_MALICIOUS`         | 400    | SVG declares DTD entities, has javascript: URLs, or still holds scripts, handlers or external references after sanitizing |
@@ -392,7 +420,7 @@ Plus an `original` variant when `keep_original` is on: a full-resolution AVIF re
 
 ### Why AVIF as default output (not WebP or JPEG)
 
-AVIF at quality 50 matches JPEG at quality 80-85 perceptually, at roughly half the file size. It's ~20-30% smaller than WebP at equivalent visual quality. All modern browsers support AVIF (Chrome, Firefox, Safari 16+, Edge). For animated content, we fall back to WebP since AVIF animation support is still immature.
+AVIF at quality 50 matches JPEG at quality 80-85 perceptually, at roughly half the file size. It's ~20-30% smaller than WebP at equivalent visual quality. All modern browsers support AVIF (Chrome, Firefox, Safari 16+, Edge). For animated content the default variants fall back to WebP, since AVIF animation support is still immature.
 
 ### Why ThumbHash (not BlurHash)
 
@@ -465,6 +493,8 @@ packages/images/
 └── tests/
     ├── e2e-mode1.test.ts       # End-to-end: database integration flow
     ├── e2e-mode2.test.ts       # End-to-end: standalone processing flow
+    ├── exif.test.ts            # Metadata capture and stripping (needs container/node_modules)
+    ├── formats.test.ts         # What each input gives in each format (needs container/node_modules)
     ├── handle.test.ts          # CDN hook tests
     └── image-helpers.test.ts   # Helper utility tests
 ```
@@ -477,11 +507,8 @@ packages/images/
 | ------------------------- | ------ | ----- |
 | JPEG photo (12MP)         | 5 MB   | 1-3s  |
 | PNG with transparency     | 10 MB  | 2-4s  |
-| HEIC from iPhone (48MP)   | 8 MB   | 3-5s  |
-| Camera RAW (45MP)         | 50 MB  | 5-10s |
 | Animated GIF (100 frames) | 20 MB  | 5-15s |
-| PDF (first page)          | 10 MB  | 2-5s  |
-| SVG (metadata only)       | 100 KB | <0.5s |
+| SVG                       | 100 KB | <1s   |
 
 Add ~2-3s for cold start if the container was sleeping.
 
