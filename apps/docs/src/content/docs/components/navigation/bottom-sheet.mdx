@@ -234,4 +234,5 @@ The sheet sets these on its root element (handy for morphing headers and custom 
 - Body scroll is locked when `blocking` is true
 - Spring-physics animation with rubber banding past the top snap and velocity-based flick dismissal
 - Scroll-aware drag: the content scrolls at the top snap and seamlessly hands off to a sheet drag when pulled down from its scroll top
+- A press that starts on something with its own drag leaves the sheet still: a `Range` or a native range input, and anything with `touch-action: none` or a `data-no-drag` attribute (a drag grip, a scrubber)
 - Respects `prefers-reduced-motion` (snaps instantly instead of animating)

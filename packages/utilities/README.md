@@ -32,6 +32,23 @@ const err = DelightError.from(unknown);
 return err.toResponse(); // → Response
 ```
 
+For routes that answer a browser:
+
+- `publicError(error, context)` returns the error that is safe to send. Below 500 it is the error
+  itself. From 500 up the original is logged as `[context]` and the result keeps only its status and
+  code, with the message `SERVER_ERROR_MESSAGE` ("Something went wrong on our side. Try again in a
+  moment."). The handles in the auth, database, images and stripe packages answer with it.
+- `readJson(request)` reads a JSON body and throws a 400 (`invalid_json`) when it can't be parsed.
+
+```ts
+try {
+	const body = await readJson(request);
+	return Response.json(await save(body));
+} catch (error) {
+	return publicError(error, 'my-app').toResponse();
+}
+```
+
 ## IDs
 
 `generateTimestampID()` returns a lexicographically sortable, URL-safe, alphanumeric ID modeled
@@ -140,6 +157,9 @@ Also here: `slugify`, `clamp`, `escapeHtml`.
 
 Works for lists of uneven rows, rows of tiles and grids. Style the lifted item with
 `[data-dragging]`. It never moves elements itself: change your data in `onsort`.
+
+A finger drags by the `handle` at once; without a `handle` it holds an item for a moment first,
+so a swipe still scrolls.
 
 ## Documentation
 

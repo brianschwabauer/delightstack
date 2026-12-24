@@ -4,7 +4,9 @@
  * A press holds the sheet where it is, even mid-move: the opening move stops
  * under the finger instead of starting again at once and fighting the drag,
  * and finishes once a press that never became a drag lets go. A closing sheet
- * finishes closing: a press used to stop it part-way down for good.
+ * finishes closing: a press used to stop it part-way down for good. A press on
+ * something with its own drag leaves the sheet alone, and a snap set mid-move
+ * is where the sheet ends up.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
@@ -84,10 +86,10 @@ const offset = () =>
 			.style.getPropertyValue('--offset'),
 	);
 
-async function openSheet() {
+async function openSheet(props: Record<string, unknown> = {}) {
 	const target = document.createElement('div');
 	document.body.append(target);
-	component = mount(Harness, { target, props: {} });
+	component = mount(Harness, { target, props });
 	flushSync();
 	target.querySelector<HTMLButtonElement>('.opener')!.click();
 	flushSync();
@@ -97,8 +99,12 @@ async function openSheet() {
 	flushSync();
 }
 
-function press(el: Element, type: 'pointerdown' | 'pointerup') {
-	const init = { pointerId: 1, bubbles: true, clientX: 10, clientY: 500, button: 0 };
+function press(
+	el: Element,
+	type: 'pointerdown' | 'pointermove' | 'pointerup',
+	clientY = 500,
+) {
+	const init = { pointerId: 1, bubbles: true, clientX: 10, clientY, button: 0 };
 	(type === 'pointerdown' ? el : window).dispatchEvent(new PointerEvent(type, init));
 	flushSync();
 }
@@ -133,5 +139,35 @@ describe('BottomSheet under a press', () => {
 		press(panel()!, 'pointerup');
 		advance(400);
 		expect(panel()).toBeNull();
+	});
+
+	it('stays put when the press starts on something with its own drag', async () => {
+		await openSheet();
+		advance(600);
+
+		const dragTo = (selector: string) => {
+			press(document.querySelector(selector)!, 'pointerdown');
+			press(panel()!, 'pointermove', 560);
+			const dragged = offset();
+			// Back up, or letting go would flick the sheet away
+			press(panel()!, 'pointermove', 500);
+			press(panel()!, 'pointerup', 500);
+			advance(600);
+			return dragged;
+		};
+		expect(dragTo('.grip')).toBe(PANEL_HEIGHT);
+		expect(dragTo('.dots')).toBe(PANEL_HEIGHT);
+		expect(dragTo('.scrubber')).toBe(PANEL_HEIGHT);
+		expect(dragTo('.text')).toBe(PANEL_HEIGHT - 60);
+		expect(dragTo('.handle')).toBeLessThan(PANEL_HEIGHT);
+	});
+
+	it('goes to a snap that was set while it was moving', async () => {
+		await openSheet({ snap_points: [100, 300] });
+		advance(100);
+		document.querySelector<HTMLButtonElement>('.small')!.click();
+		flushSync();
+		advance(1200);
+		expect(offset()).toBe(100);
 	});
 });

@@ -523,6 +523,7 @@
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div
 		class="range-wrapper"
+		data-no-drag
 		onpointerdown={onTrackPointerDown}
 		onpointermove={onTrackPointerMove}
 		onpointerup={onTrackPointerUp}

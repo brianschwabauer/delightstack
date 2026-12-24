@@ -294,11 +294,14 @@
 	}
 
 	// --- React to external snap changes ---
+	const isOtherSnap = (s: number) =>
+		s !== current_snap && s >= 0 && s < snap_heights.length;
 	$effect(() => {
 		const s = snap;
 		untrack(() => {
+			// Mid-move, it waits: `settle()` goes there once the move ends
 			if (!open || dragging || animating) return;
-			if (s !== current_snap && s >= 0 && s < snap_heights.length) snapTo(s);
+			if (isOtherSnap(s)) snapTo(s);
 		});
 	});
 
@@ -307,7 +310,7 @@
 	// the snap points moved: a sheet at rest settles at its snap's new height
 	// instead of staying where the old one was.
 	// A change that lands mid-animation (new content mounting as a snap starts)
-	// is caught when the animation ends, which calls `followSnap()` too. Not
+	// is caught when the animation ends, which calls `settle()`. Not
 	// tracking `animating` here: a press stops the animation, and an effect that
 	// woke on that started the move again at once, fighting the drag.
 	function followSnap() {
@@ -315,6 +318,11 @@
 		const height = snap_heights[current_snap];
 		if (height == null) return;
 		if (Math.abs(offset - height) > 1) animateSheet(height, 450, expoOut);
+	}
+	/** At the end of a move: on to a `snap` that was set during it, else to the current snap's height */
+	function settle() {
+		if (open && !dragging && !animating && isOtherSnap(snap)) snapTo(snap);
+		else followSnap();
 	}
 	$effect(() => {
 		void snap_heights[current_snap];
@@ -375,11 +383,11 @@
 	): Promise<void> {
 		return new Promise((resolve) => {
 			cancelAnimationFrame(raf_id);
+			animating = false;
 			const from = untrack(() => offset);
 			if (from === target) return resolve();
 			if (prefersReducedMotion()) {
 				offset = target;
-				animating = false;
 				return resolve();
 			}
 			animating = true;
@@ -395,7 +403,7 @@
 					offset = target;
 					animating = false;
 					resolve();
-					followSnap();
+					settle();
 				}
 			}
 			raf_id = requestAnimationFrame(step);
@@ -427,6 +435,21 @@
 		}
 		return content_el ?? null;
 	}
+	/**
+	 * Whether a press lands on something with its own drag (a grip, a slider, a
+	 * number scrubber): it, or an element between it and the sheet's own handle,
+	 * header or content, takes no touch gestures or is marked `data-no-drag`.
+	 */
+	function hasOwnDrag(target: EventTarget | null) {
+		let el = target instanceof Element ? target : null;
+		while (el && el !== panel_el && el.parentElement !== panel_el) {
+			if (el.hasAttribute('data-no-drag')) return true;
+			if (el instanceof HTMLInputElement && el.type === 'range') return true;
+			if (getComputedStyle(el).touchAction === 'none') return true;
+			el = el.parentElement;
+		}
+		return false;
+	}
 	const scrolledFromTop = () => (press_scroller?.scrollTop ?? 0) > 0;
 
 	function onPanelPointerDown(e: PointerEvent) {
@@ -434,6 +457,7 @@
 		// `open` already false nothing started it again, so the sheet stayed
 		// part-way down and `onclose` never came
 		if (!open || e.button === 2 || active_pointer !== null) return;
+		if (hasOwnDrag(e.target)) return;
 		drag_from_content = isWithinContent(e.target);
 		drag_from_handle = isWithinHandle(e.target);
 		press_scroller = drag_from_content ? scrollerFor(e.target) : null;
@@ -528,7 +552,7 @@
 		} else {
 			// A press that never became a drag stopped the sheet where it was; let
 			// it finish its move
-			followSnap();
+			settle();
 		}
 	}
 

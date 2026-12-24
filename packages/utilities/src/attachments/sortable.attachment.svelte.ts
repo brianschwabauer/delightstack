@@ -20,7 +20,10 @@ export interface SortableOptions {
 
 /** How far (px) the mouse moves before a press becomes a drag */
 const DISTANCE = 5;
-/** How long (ms) a finger rests on an item before it lifts, so a swipe still scrolls */
+/**
+ * How long (ms) a finger rests on an item before it lifts, so a swipe still scrolls.
+ * A `handle` isn't something to scroll by, so a finger drags it like a mouse does.
+ */
 const HOLD = 240;
 /** Within this many px of the scroll area's edge, a drag scrolls it */
 const EDGE = 48;
@@ -40,8 +43,8 @@ interface Slot {
 /**
  * Drag to reorder a container's children: a list, a row or a grid. The other items
  * make room while one is dragged, and it settles into its place when it's dropped.
- * With a mouse a drag starts at once, on touch after a short hold. Escape puts the
- * item back.
+ * With a mouse or on a `handle` a drag starts at once, with a finger elsewhere after
+ * a short hold. Escape puts the item back.
  *
  * The dragged item has a `data-dragging` attribute to style it by. Key the `{#each}`,
  * and give people a way to reorder without a pointer too (a menu, or the arrow keys on
@@ -83,6 +86,7 @@ export function sortable(options: SortableOptions): Attachment<HTMLElement> {
 
 		function press(down: PointerEvent, element: HTMLElement) {
 			const touch = down.pointerType !== 'mouse';
+			const holds = touch && !options.handle;
 			let drag: ReturnType<typeof lift> | undefined;
 			let hold: ReturnType<typeof setTimeout> | undefined;
 			const listeners = new AbortController();
@@ -101,7 +105,7 @@ export function sortable(options: SortableOptions): Attachment<HTMLElement> {
 				drag?.drop(false);
 			};
 
-			if (touch) hold = setTimeout(start, HOLD);
+			if (holds) hold = setTimeout(start, HOLD);
 
 			window.addEventListener(
 				'pointermove',
@@ -114,7 +118,7 @@ export function sortable(options: SortableOptions): Attachment<HTMLElement> {
 						);
 						if (moved < DISTANCE) return;
 						// A finger that moves before the hold is scrolling
-						if (touch) return end();
+						if (holds) return end();
 						start();
 					}
 					drag?.move(event.clientX, event.clientY);
