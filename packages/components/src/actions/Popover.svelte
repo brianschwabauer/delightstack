@@ -14,6 +14,14 @@
 		| 'right-end';
 	export type PopoverStrategy = 'fixed' | 'absolute';
 	type Corner = 'tl' | 'tr' | 'br' | 'bl';
+
+	/** Not in TypeScript's DOM types yet */
+	declare const CloseWatcher:
+		| undefined
+		| (new () => { onclose: (() => void) | null; destroy(): void });
+
+	/** How many open popovers have a close watcher */
+	let watching = 0;
 </script>
 
 <script lang="ts">
@@ -22,6 +30,7 @@
 	import { focusTrap, preloadFocusTrap } from '@delightstack/utilities';
 	import { onMount, tick, untrack, type Snippet } from 'svelte';
 	import Portal from './Portal.svelte';
+	import { hasOpenOverlay } from './overlay-stack.js';
 	import { scrollbar } from './scrollbar.js';
 
 	const propId = $props.id();
@@ -855,6 +864,34 @@
 		return () => {
 			clearTimeout(timeout);
 			document.removeEventListener('pointerdown', onDocumentPointerDown);
+		};
+	});
+
+	/**
+	 * Android's Back closes an open popover instead of leaving the page, through a close
+	 * watcher where the browser has one (the newest watcher gets the press, so nested
+	 * popovers close innermost first). Escape is a close request too, but only one no
+	 * keydown handler took, so the popover's and a dialog's own handling comes first; a
+	 * popover that ignores Escape gets no watcher.
+	 *
+	 * Without a recent click or key press the browser ties a new watcher to the one
+	 * before it, and one Back would close both. So such a popover (opened by a timer or
+	 * a hover) gets one only when nothing else is open.
+	 */
+	$effect(() => {
+		if (!opened || !close_on_escape_key || typeof CloseWatcher === 'undefined') return;
+		const alone =
+			watching === 0 && !hasOpenOverlay() && !document.querySelector('dialog[open]');
+		if (!navigator.userActivation?.isActive && !alone) return;
+		const watcher = new CloseWatcher();
+		watching++;
+		watcher.onclose = () => {
+			opened = false;
+			forcedOpened = false;
+		};
+		return () => {
+			watching--;
+			watcher.destroy();
 		};
 	});
 
