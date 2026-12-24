@@ -14,6 +14,7 @@ export type {
 } from '../server/sql.database.js';
 export type {
 	ScopedDatabase,
+	UpdateOptions,
 	WriteOptions,
 	CreateOptions,
 	OperationKind,

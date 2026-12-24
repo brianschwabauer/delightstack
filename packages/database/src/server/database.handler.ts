@@ -1,7 +1,7 @@
 import type { Handle, RequestEvent } from '@sveltejs/kit';
 import type { Database } from '../schema/schema.js';
 import type { DatabaseSyncResponse } from './db.server.js';
-import { DelightError } from '@delightstack/utilities';
+import { DelightError, publicError, readJson } from '@delightstack/utilities';
 import { decodeSearchQuery } from '../search-query.js';
 
 /**
@@ -179,6 +179,8 @@ interface DatabaseRouteConfig {
 	table: Database.Table;
 	/** Optional lifecycle hooks */
 	hooks?: DatabaseRouteHooks<Database.Table>;
+	/** The field an update may not find changed, see `DatabaseHandleOptions.version_fields` */
+	version_field?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +205,18 @@ export interface DatabaseHandleOptions<
 
 	/** Per-entity lifecycle hooks, keyed by entity name. */
 	hooks?: { [K in keyof Tables]?: DatabaseRouteHooks<Tables[K]> };
+
+	/**
+	 * The field that says which version of a row this is, per entity, e.g.
+	 * `{ document: 'rev' }`. `beforeUpdate` decides on a row read before the write;
+	 * with this set, the write only goes through while the row still has the value of
+	 * this field the hook saw. Otherwise it answers a 409 (`entity_changed`) and
+	 * writes nothing, so of two updates made from the same version one is refused.
+	 *
+	 * Every write that matters must change the field: a counter the hook raises, or
+	 * `updated_at`, which every change to the row moves.
+	 */
+	version_fields?: { [K in keyof Tables]?: keyof Database.Entity<Tables[K]> & string };
 
 	/**
 	 * Require an authenticated session (`event.locals.session`) for
@@ -262,6 +276,7 @@ interface DatabaseRpc {
 interface DatabaseWriteOptions {
 	op_id?: string;
 	preserve_id?: boolean;
+	expected?: Record<string, unknown>;
 }
 
 /**
@@ -380,7 +395,16 @@ function jsonResponse(data: unknown, status = 200): Response {
 }
 
 function errorResponse(error: unknown): Response {
-	return DelightError.from(error).toResponse();
+	return publicError(error, '@delightstack/database').toResponse();
+}
+
+/** Reads a create or update body: a JSON object, anything else is a 400 */
+async function readObject(event: RequestEvent): Promise<Record<string, unknown>> {
+	const body = await readJson(event.request);
+	if (!body || typeof body !== 'object' || Array.isArray(body)) {
+		throw DelightError.badRequest('Request body must be a JSON object');
+	}
+	return body as Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -487,10 +511,7 @@ async function handleCreate(
 	route: DatabaseRouteConfig,
 	event: RequestEvent,
 ): Promise<Response> {
-	const raw_body = await event.request.json().catch(() => undefined);
-	if (!raw_body || typeof raw_body !== 'object') {
-		throw DelightError.badRequest('Request body must be a JSON object');
-	}
+	const raw_body = await readObject(event);
 
 	// A client-minted primary key is honoured rather than stripped. An offline
 	// create has to know its row's identity before it reaches the server,
@@ -499,9 +520,9 @@ async function handleCreate(
 	const primary_key = route.table.config.primary_key || 'id';
 	const supplied_key =
 		route.table.config.primary_key_type === 'string' &&
-		typeof (raw_body as Record<string, unknown>)[primary_key] === 'string' &&
-		((raw_body as Record<string, unknown>)[primary_key] as string).length > 0
-			? ((raw_body as Record<string, unknown>)[primary_key] as string)
+		typeof raw_body[primary_key] === 'string' &&
+		(raw_body[primary_key] as string).length > 0
+			? (raw_body[primary_key] as string)
 			: undefined;
 
 	// Parse through the table's schema for an early 400 without an RPC round trip
@@ -575,20 +596,22 @@ async function handleUpdate(
 	id: string,
 	event: RequestEvent,
 ): Promise<Response> {
-	let data = (await event.request.json().catch(() => undefined)) as
-		| Record<string, unknown>
-		| undefined;
-	if (!data || typeof data !== 'object') {
-		throw DelightError.badRequest('Request body must be a JSON object');
-	}
+	let data = await readObject(event);
 	// Before the hooks: what a hook returns is the app's own choice, not the client's
 	checkClientFiles(route.table, data);
 
 	// The existing entity is only needed by the hook (commonly for ownership
 	// checks) — without one, fetching it would be a wasted RPC round trip:
 	// db.update() re-reads the current row itself and 404s when it's missing.
+	let expected: Record<string, unknown> | undefined;
 	if (route.hooks?.beforeUpdate) {
-		const existing = await db.get(route.entity, id);
+		const existing = (await db.get(route.entity, id)) as
+			| Record<string, unknown>
+			| undefined;
+		// Taken before the hook runs, which may write to the object it is given. `null`
+		// and not `undefined`, which a JSON hop (the dev RPC bridge) would drop.
+		const { version_field } = route;
+		if (version_field) expected = { [version_field]: existing?.[version_field] ?? null };
 		const result = await route.hooks.beforeUpdate({
 			id,
 			data,
@@ -600,7 +623,10 @@ async function handleUpdate(
 		}
 	}
 
-	const updated = await db.update(route.entity, id, data, { op_id: requestOpId(event) });
+	const updated = await db.update(route.entity, id, data, {
+		op_id: requestOpId(event),
+		...(expected ? { expected } : {}),
+	});
 
 	if (route.hooks?.afterUpdate) {
 		await route.hooks.afterUpdate({
@@ -678,7 +704,9 @@ async function handleSync(
 	}
 
 	let query: Record<string, unknown> = {};
-	const body = await event.request.json().catch(() => undefined);
+	// No body at all asks for everything
+	const text = await event.request.text();
+	const body = text.trim() ? await readJson(new Response(text)) : {};
 	if (body && typeof body === 'object') {
 		query = body as Record<string, unknown>;
 	}
@@ -762,11 +790,17 @@ export function createDatabaseHandle<
 			const hooks: DatabaseRouteHooks<Database.Table> = require_auth
 				? { ...withAuthGuards(user_hooks) }
 				: user_hooks;
+			const version_field: string | undefined = options.version_fields?.[entity];
+			const fields: Record<string, unknown> = (table as Database.Table)._;
+			if (version_field && version_field !== 'updated_at' && !(version_field in fields)) {
+				throw new Error(`version_fields: '${entity}' has no field '${version_field}'`);
+			}
 			return {
 				route: `/api/${entity}`,
 				entity,
 				table: table as Database.Table,
 				hooks,
+				version_field,
 			};
 		},
 	);

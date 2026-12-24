@@ -610,7 +610,7 @@ export interface ChangeLogEntry {
  * public `update()` signature: restoring a readonly column is legitimate only
  * because the row demonstrably held that value before.
  */
-interface InternalWriteOptions extends WriteOptions {
+interface InternalWriteOptions extends UpdateOptions {
 	allow_readonly?: boolean;
 }
 
@@ -688,6 +688,19 @@ export interface CreateOptions extends WriteOptions {
 	 * the database's to assign.
 	 */
 	preserve_id?: boolean;
+}
+
+/** Options accepted by {@link DatabaseServer.update}. */
+export interface UpdateOptions extends WriteOptions {
+	/**
+	 * Field values the row must still hold for the update to apply, compared inside
+	 * the transaction that writes it. A difference is a `409` (`entity_changed`) and
+	 * nothing is written. `null` and `undefined` both stand for "no value".
+	 *
+	 * For a caller that read the row in an earlier call and decided on what it saw:
+	 * another write can land between the two calls, and this is what notices.
+	 */
+	expected?: Record<string, unknown>;
 }
 
 /** Options for {@link DatabaseServer.history} */
@@ -873,6 +886,8 @@ export type DatabaseServerTransaction<
 				id: string | number;
 				/** The data to update the entity with */
 				data: any;
+				/** Refuse the update unless the row still holds these values, see {@link UpdateOptions.expected} */
+				expected?: Record<string, unknown>;
 			};
 	  }
 	| {
@@ -5837,6 +5852,7 @@ export class DatabaseServer<
 							type: entity_type,
 							id,
 							data: unsafe_data,
+							...(options?.expected ? { expected: options.expected } : {}),
 							...(options?.allow_readonly ? { allow_readonly: true } : {}),
 						},
 					},
@@ -6740,7 +6756,13 @@ export class DatabaseServer<
 				}
 
 				if ('update' in op) {
-					const { type: entity_type, id, data: unsafe_data, allow_readonly } = op.update;
+					const {
+						type: entity_type,
+						id,
+						data: unsafe_data,
+						allow_readonly,
+						expected,
+					} = op.update;
 					const table = this.config[entity_type];
 					if (!table || !this.isSearchIndexed(entity_type)) {
 						throw new DelightError({
@@ -6777,6 +6799,23 @@ export class DatabaseServer<
 						throw new DelightError({
 							message: `${sanitized_table} not found`,
 							status: 404,
+						});
+					}
+					// The read above and the write below are one transaction, so a row
+					// that passes here can't change before it is written.
+					const changed_field = Object.keys(expected ?? {}).find(
+						(field) =>
+							!deepEqual(
+								(current_data as Record<string, unknown>)[field] ?? null,
+								expected![field] ?? null,
+							),
+					);
+					if (changed_field) {
+						throw new DelightError({
+							message: `This ${entity_type} changed since it was read`,
+							status: 409,
+							code: 'entity_changed',
+							detail: changed_field,
 						});
 					}
 					// The previously-indexed sparse doc, for the store's `df`/field-stat

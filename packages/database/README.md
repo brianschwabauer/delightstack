@@ -809,6 +809,14 @@ All CRUD methods are **synchronous** (SQLite in Durable Objects is synchronous).
 
 `update()` is a **deep merge**, which has one consequence worth stating plainly: an `undefined` value means "leave this field alone", not "clear it". To clear an optional field, pass `null`.
 
+`update()` also takes `{ expected }`: field values the row must still hold. The comparison happens inside the transaction that writes, so for code that read a row in an earlier call and decided on what it saw, a write that landed in between is a 409 (`entity_changed`, `detail` = the field) instead of being overwritten.
+
+```typescript
+const post = await db.get('post', id);
+// ... decide something from `post` ...
+await db.update('post', id, data, { expected: { rev: post.rev } });
+```
+
 The trailing `options` is `WriteOptions` — currently just `{ actor }`, threaded into the [change log](#change-log--history). `transaction()`, `batch()` and `revert()` take the same trailing argument. See [Actor attribution](#actor-attribution).
 
 ### Search & List
@@ -1449,6 +1457,7 @@ Options:
 - **`getDatabase(event)`** — returns the `DatabaseServer` stub for the request (return `undefined` when none is available, e.g. no org selected → 500 response).
 - **`tables`** — the table map; a CRUD route is generated at `/api/${entity}` for each key.
 - **`hooks`** — per-entity lifecycle hooks, keyed by entity name.
+- **`version_fields`** — the field that says which version of a row this is, per entity: `{ document: 'rev' }`. See [Refusing a stale update](#refusing-a-stale-update).
 - **`requireAuth`** — defaults to **`true`**: create/update/delete (and the sync endpoint) are rejected with a **401** unless `event.locals.session` is set. If you are not using `@delightstack/auth` (or your session lives elsewhere), pass `requireAuth: false` or you will get surprise 401s on every write. Read operations are unaffected — guard them via `beforeGet`/`beforeList`.
 - **`sync`** — **defaults to `true`**, exposing `POST /api/sync` (the client's sync, backfill, and local search depend on it). Pass `false` to disable, or `{ path?, beforeSync? }` to customize the path / add per-user authorization. **Security note:** the sync endpoint returns the sparse (searchable) fields of ALL entities — row-level restrictions in `beforeList` hooks do NOT apply to it. `requireAuth` gates it behind a session; for entities with per-user visibility use `beforeSync` or opt them out of syncing with `search_mode: 'server'`.
 
@@ -1484,6 +1493,33 @@ Hooks are typed per entity — inside `hooks.post.beforeUpdate`, `existing` is `
 
 > **The handler does not attribute writes.** Hook context carries no `actor`, and the handler calls the stub without `WriteOptions`, so every mutation served by these routes is recorded in the [change log](#change-log--history) as `'system'`. To attribute HTTP writes today, call `locals.db.create(…, { actor })` from your own endpoint rather than relying on the generated routes. Threading the actor through the hooks is still to be built.
 
+### Refusing a stale update
+
+`beforeUpdate` decides on a row that was read before the write, so two updates sent at the same moment can both see the same `existing` and both pass its checks. Name the field that changes with every version in `version_fields`, and the write only goes through while the row still has the value the hook saw:
+
+```typescript
+createDatabaseHandle({
+	getDatabase: (event) => event.locals.db,
+	tables,
+	version_fields: { document: 'rev' },
+	hooks: {
+		document: {
+			beforeUpdate: ({ data, existing }) => {
+				if (data.rev !== existing.rev) {
+					throw new DelightError({
+						message: 'This document changed somewhere else',
+						status: 409,
+					});
+				}
+				return { ...data, rev: existing.rev + 1 };
+			},
+		},
+	},
+});
+```
+
+The update that comes second gets a 409 with code `entity_changed`, and nothing of it is written. `updated_at` works as the field too: every change to the row moves it.
+
 ### List Query Parameters
 
 `GET` requests to collection routes decode URL search params via `decodeSearchQuery` — the symmetric counterpart of the client's `encodeSearchQuery`:
@@ -1504,7 +1540,9 @@ Only the canonical spellings are read — `q`, `distinctOn`, `properties`, and o
 
 ### Error Handling
 
-All errors are normalized through `DelightError.from()` and returned as JSON: `{ "message": "Not authorized", "status": 403 }`.
+Errors are returned as JSON: `{ "message": "Not authorized", "status": 403 }`. Below 500 the message and code are the ones that were thrown. From 500 up the browser gets "Something went wrong on our side. Try again in a moment." with the status and code, and the error itself goes to the server log (`[@delightstack/database]`), so SQL and stack details stay on the server.
+
+A body that isn't JSON is a 400 (`invalid_json`, "The request couldn't be read.").
 
 ## Form Generation
 
@@ -2148,6 +2186,7 @@ The root entry never drags server code into a client or worker bundle: the Svelt
 | `scoped`                                      | `scoped(db, actor, operation?)` → an actor-attributed (and optionally grouped) write handle (see [Actor attribution](#actor-attribution)) |
 | `DEFAULT_ACTOR`                               | The actor recorded for an unattributed write — `'system'`                      |
 | `ScopedDatabase`, `WriteOptions` *(types)*    | The scoped write surface and the trailing `{ actor, operation }` option            |
+| `UpdateOptions` *(type)*                      | `WriteOptions` plus `expected`, for `update()`                                      |
 | `ChangeLogEntry`, `HistoryOptions`, `ChangesSinceOptions`, `OperationChangesOptions` *(types)* | The [change log](#change-log--history) read API's shapes |
 | `PendingFileDeletion`, `PendingFileDeletionsOptions` *(types)* | The [file deletion queue](#file-deletion-queue)'s shapes       |
 | `DatabaseSyncRequest`, `DatabaseSyncResponse`, `DatabaseServerTransaction`, `DatabaseServerTransactionResult` *(types)* | Sync and transaction shapes |
