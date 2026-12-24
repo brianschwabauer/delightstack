@@ -244,7 +244,11 @@ interface CommandOption {
 
 The palette uses a built-in fuzzy search engine that scores matches across `title`, `description`, `category`, and `keywords` fields. Matching characters in the title are highlighted in the results.
 
-Scoring priority: exact match > starts with > word boundary match > contains > fuzzy character match. Title matches are weighted highest, followed by keywords, description, and category.
+Title matches rank above keywords, keywords above the category, and the category above the description. Within a field: exact match > starts with > word boundary match > contains > fuzzy character match.
+
+- **Title**: letters match in order anywhere (`cmdp` finds "Command palette"). When they don't start at the start of a word, the command ranks last.
+- **Keywords and category**: as a whole (`board` finds `keyboard`), or by letters in order from the start of a word (`kbd` finds `keyboard`, `dm` finds `dark mode`).
+- **Description**: only as a whole, since a long sentence contains almost any letters in order.
 
 ## Recent Commands
 

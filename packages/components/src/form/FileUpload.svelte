@@ -85,7 +85,7 @@
 		/** Custom class name */
 		class: class_name = '',
 
-		/** Called when files are selected */
+		/** Called with the files just picked or dropped, not those already in the list (`files` has them all) */
 		onselect = undefined as ((detail: { files: File[] }) => void) | undefined,
 
 		/** Called when a file is removed */
@@ -250,11 +250,12 @@
 		}
 
 		let new_files: File[];
+		let added = [valid_files[0]];
 		if (multiple) {
 			// A file picked again (same name, size and date) is already in the list
 			const same = (a: File, b: File) =>
 				a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
-			const added: File[] = [];
+			added = [];
 			for (const file of valid_files) {
 				if (![...files, ...added].some((other) => same(file, other))) added.push(file);
 			}
@@ -266,14 +267,15 @@
 				for (const file of excess) reject(file, `Maximum of ${max_files} files allowed`);
 				rejection = [...reasons].join('. ');
 				new_files = new_files.slice(0, max_files);
+				added = added.filter((file) => new_files.includes(file));
 			}
 		} else {
-			new_files = [valid_files[0]];
+			new_files = added;
 		}
 
 		files = new_files;
 		syncPreviewUrls(new_files);
-		onselect?.({ files: new_files });
+		if (added.length > 0) onselect?.({ files: added });
 	}
 
 	function removeFile(index: number) {

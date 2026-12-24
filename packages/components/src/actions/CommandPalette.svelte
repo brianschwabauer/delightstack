@@ -87,6 +87,9 @@
 		title_segments: TextSegment[];
 	}
 
+	/** What separates the words of a title or a keyword */
+	const WORD_BREAK = /[\s\-_]+/;
+
 	/** Check if characters of query appear in order within target (fuzzy) */
 	function fuzzyMatch(
 		query: string,
@@ -107,6 +110,63 @@
 		const spread = indices.length > 1 ? indices[indices.length - 1] - indices[0] : 0;
 		const score = Math.max(1, 10 - spread);
 		return { matched: true, score, indices };
+	}
+
+	/**
+	 * Whether the query's letters start at the start of a word in `target` and go on in
+	 * order, moving to a later word only at its start: "kbd" and "dm" match
+	 * "keyboard" and "dark mode", but "ard" doesn't.
+	 */
+	function matchesFromWordStart(query: string, target: string): boolean {
+		const lower_query = query.toLowerCase();
+		const words = target.toLowerCase().split(WORD_BREAK);
+		function matchesFrom(query_index: number, word_index: number): boolean {
+			for (let wi = word_index; wi < words.length; wi++) {
+				let qi = query_index;
+				for (let ti = 0; ti < words[wi].length && qi < lower_query.length; ti++) {
+					if (words[wi][ti] === lower_query[qi]) qi++;
+					else if (ti === 0) break;
+				}
+				if (qi === lower_query.length) return true;
+				// The next letters may belong to a later word instead of this one
+				for (; qi > query_index; qi--) if (matchesFrom(qi, wi + 1)) return true;
+			}
+			return false;
+		}
+		return matchesFrom(0, 0);
+	}
+
+	/**
+	 * How well a query word matches a command, and which letters of the title it hit.
+	 * The title ranks over the keywords, then the category, then the description. The
+	 * title matches its letters in any place, but when they don't start at a word that is
+	 * a guess, so it ranks last. Keywords and the category match from the start of a word
+	 * or as a whole; a description is long enough to contain almost any letters in order,
+	 * so only as a whole.
+	 */
+	function scoreCommand(
+		word: string,
+		command: CommandOption,
+	): { score: number; title_indices: number[] } {
+		const title = scoreField(word, command.title);
+		if (title.score >= 40 || matchesFromWordStart(word, command.title))
+			return { score: 300 + title.score, title_indices: title.indices };
+
+		const scoreWords = (field: string) => {
+			const { score } = scoreField(word, field);
+			return score >= 40 || matchesFromWordStart(word, field) ? score : 0;
+		};
+		const keyword_score = Math.max(0, ...(command.keywords ?? []).map(scoreWords));
+		if (keyword_score) return { score: 200 + keyword_score, title_indices: [] };
+
+		const category_score = scoreWords(command.category ?? '');
+		if (category_score) return { score: 150 + category_score / 2, title_indices: [] };
+
+		const description_score = scoreField(word, command.description ?? '').score;
+		if (description_score >= 40)
+			return { score: 50 + description_score / 2, title_indices: [] };
+
+		return { score: title.score, title_indices: title.indices };
 	}
 
 	/** Score a single field against a single query word */
@@ -210,46 +270,13 @@
 			const title_indices = new Set<number>();
 
 			for (const word of words) {
-				let best_score = 0;
-
-				// Score against title
-				const title_result = scoreField(word, command.title);
-				if (title_result.score > best_score) {
-					best_score = title_result.score;
-					for (const idx of title_result.indices) title_indices.add(idx);
-				}
-
-				// Score against description
-				if (command.description) {
-					const desc_result = scoreField(word, command.description);
-					if (desc_result.score * 0.8 > best_score) {
-						best_score = desc_result.score * 0.8;
-					}
-				}
-
-				// Score against category
-				if (command.category) {
-					const cat_result = scoreField(word, command.category);
-					if (cat_result.score * 0.6 > best_score) {
-						best_score = cat_result.score * 0.6;
-					}
-				}
-
-				// Score against keywords
-				if (command.keywords) {
-					for (const kw of command.keywords) {
-						const kw_result = scoreField(word, kw);
-						if (kw_result.score * 0.7 > best_score) {
-							best_score = kw_result.score * 0.7;
-						}
-					}
-				}
-
-				if (best_score === 0) {
+				const { score, title_indices: hits } = scoreCommand(word, command);
+				if (score === 0) {
 					all_words_matched = false;
 					break;
 				}
-				total_score += best_score;
+				for (const idx of hits) title_indices.add(idx);
+				total_score += score;
 			}
 
 			if (all_words_matched && total_score > 0) {

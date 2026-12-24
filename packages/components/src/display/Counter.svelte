@@ -72,14 +72,16 @@
 	// svelte-ignore state_referenced_locally
 	const server_rendered =
 		typeof document !== 'undefined' && document.getElementById(id) !== null;
-	/** The server draws the real number: it is what a crawler, a reader without
-	 *  JavaScript and the first paint see. The client then counts up from 0, except
-	 *  where the server's number is already on screen (see the reveal effect). The
-	 *  true value is always exposed via `aria-label` for assistive tech. */
-	// svelte-ignore state_referenced_locally
-	let display_value = $state(
-		typeof document === 'undefined' || server_rendered ? (value ?? 0) : 0,
-	);
+	/** Whether the count is still to come. Until it starts the counter shows its real
+	 *  number: it is what a crawler, a reader without JavaScript, a printed page and the
+	 *  first paint see. The true value is always exposed via `aria-label` for assistive
+	 *  tech. */
+	let waiting = $state(true);
+	/** The number on screen once the count has started */
+	let display_value = $state(0);
+	/** While counting, the counter keeps the width of its final number, so what is
+	 *  beside it stays put, with the shorter numbers where the text's alignment has them */
+	let held_box = $state<{ width: string; align: string }>();
 	let counter_el = $state<HTMLElement>();
 	let raf_id = $state(0);
 
@@ -112,13 +114,23 @@
 		return new Intl.NumberFormat(locale, options).format(n);
 	}
 
-	const formatted_value = $derived(formatNumber(display_value));
+	const formatted_value = $derived(formatNumber(waiting ? (value ?? 0) : display_value));
 
 	const aria_label_text = $derived(
 		value == null
 			? 'Loading'
 			: (prefix ?? '') + formatNumber(value) + (suffix ? ` ${suffix}` : ''),
 	);
+
+	/** Swaps the final number for the start of the count, holding its place */
+	function startFromZero() {
+		if (waiting && counter_el) {
+			const { width, textAlign } = getComputedStyle(counter_el);
+			held_box = { width, align: textAlign };
+		}
+		waiting = false;
+		display_value = 0;
+	}
 
 	function animateCount(from: number, to: number) {
 		if (raf_id) cancelAnimationFrame(raf_id);
@@ -138,14 +150,20 @@
 			if (progress < 1) {
 				raf_id = requestAnimationFrame(step);
 			} else {
-				display_value = to;
-				is_animating = false;
-				raf_id = 0;
-				oncomplete?.();
+				finish(to);
 			}
 		}
 
 		raf_id = requestAnimationFrame(step);
+	}
+
+	function finish(to: number) {
+		waiting = false;
+		display_value = to;
+		held_box = undefined;
+		is_animating = false;
+		raf_id = 0;
+		oncomplete?.();
 	}
 
 	function startAnimation() {
@@ -153,22 +171,42 @@
 		has_animated = true;
 
 		if (prefers_reduced_motion) {
-			display_value = value;
-			oncomplete?.();
+			finish(value);
 			return;
 		}
 
+		startFromZero();
 		animateCount(0, value);
+	}
+
+	/** Paper has no count: a page printed before or during one gets the final number */
+	function onBeforePrint() {
+		if (value == null) return;
+		if (is_animating) {
+			cancelAnimationFrame(raf_id);
+			finish(value);
+		} else if (!has_animated) {
+			held_box = undefined;
+			waiting = true;
+		}
 	}
 
 	// A server-drawn number that is on screen stays as it is: people are already
 	// reading it, and dropping it to 0 to count up again would take it away. One
-	// further down the page still counts up when it scrolls into view.
+	// drawn in the browser on screen goes to 0 before it is painted, since its count is
+	// about to start. One further down the page keeps its number until it scrolls into
+	// view.
 	$effect(() => {
-		if (!server_rendered || !counter_el || untrack(() => value) == null) return;
-		const rect = counter_el.getBoundingClientRect();
-		if (rect.bottom > 0 && rect.top < window.innerHeight) has_animated = true;
-		else display_value = 0;
+		untrack(() => {
+			if (!counter_el || value == null) return;
+			const rect = counter_el.getBoundingClientRect();
+			if (rect.bottom <= 0 || rect.top >= window.innerHeight) return;
+			if (server_rendered) {
+				has_animated = true;
+				waiting = false;
+				display_value = value;
+			} else if (!prefers_reduced_motion) startFromZero();
+		});
 	});
 
 	// Kick off the count-up once the counter is both on screen and has a real
@@ -177,7 +215,7 @@
 	// (and display_value), which would otherwise re-trigger this effect
 	// forever (effect_update_depth_exceeded).
 	$effect(() => {
-		if (!has_intersected || show_skeleton) return;
+		if (!has_intersected || value == null) return;
 		untrack(() => startAnimation());
 	});
 
@@ -205,18 +243,22 @@
 
 	export function restart() {
 		if (raf_id) cancelAnimationFrame(raf_id);
-		display_value = 0;
+		waiting = true;
 		has_animated = false;
 		is_animating = false;
 		startAnimation();
 	}
 </script>
 
+<svelte:window onbeforeprint={onBeforePrint} />
+
 <span
 	class={['counter', class_name].filter(Boolean).join(' ')}
 	class:skeleton={show_skeleton}
 	{id}
 	bind:this={counter_el}
+	style:min-width={held_box?.width}
+	style:justify-content={held_box?.align}
 	role="img"
 	aria-live="polite"
 	aria-busy={show_skeleton || undefined}

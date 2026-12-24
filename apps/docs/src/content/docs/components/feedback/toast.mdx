@@ -60,7 +60,7 @@ ${'  '}import { toast } from '@delightstack/components';
 
 ### With Action Button
 
-Toasts with an action automatically get 2 seconds of extra display time.
+Toasts with an action automatically get 2 seconds of extra display time. An error toast with an action stays until it is answered or dismissed, unless you give it a `duration`.
 
 <ComponentPreview code={`<script>
 ${'  '}import { toast } from '@delightstack/components';
@@ -178,7 +178,7 @@ The `<Toaster />` component accepts these configuration props.
 | `max_visible` | `number` | `3` | Toasts shown before older ones stack behind |
 | `gap` | `number` | `14` | Spacing between toasts when the stack is expanded (px) |
 | `width` | `number` | `356` | Toast width (px) |
-| `duration` | `number` | `4000` | Default auto-dismiss duration (ms) |
+| `duration` | `number` | `4000` | Default auto-dismiss duration (ms); errors stay at least 10 seconds |
 | `rich_colors` | `boolean` | `false` | Use saturated, variant-colored backgrounds |
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
@@ -192,7 +192,7 @@ Options passed to `toast()`, `toast.success()`, `toast.error()`, `toast.warning(
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `description` | `string` | - | Secondary line shown beneath the title |
-| `duration` | `number` | `4000` | Auto-dismiss time in ms |
+| `duration` | `number` | the Toaster's; errors `10000` | Auto-dismiss time in ms. An error with an `action` has none by default |
 | `dismissible` | `boolean` | `true` | Show close button (on hover) |
 | `success` | `boolean` | `false` | Success variant |
 | `warning` | `boolean` | `false` | Warning variant |

@@ -110,6 +110,7 @@ count-up starts the moment it arrives.
 - `role="img"` with a computed `aria-label` including prefix, value, and suffix
 - The true value is always exposed via `aria-label`, so assistive tech reads it regardless of the animated visual value
 - `prefers-reduced-motion` disables all animation — the final value is shown immediately
-- `font-variant-numeric: tabular-nums` prevents layout shift during animation
+- Until its count starts, the counter shows its final number, and a printed page always has the final number
+- `font-variant-numeric: tabular-nums` and the final number's width, held while it counts, keep what is beside it in place
 - Animation is triggered by `IntersectionObserver` — starts only when the element scrolls into view
 - The server renders the real number. If that number is already on screen when the page hydrates it stays put; one further down the page counts up when it scrolls into view

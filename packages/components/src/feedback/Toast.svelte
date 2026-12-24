@@ -13,7 +13,10 @@
 	export interface ToastOptions {
 		/** Optional secondary line shown beneath the title. */
 		description?: string;
-		/** Auto-dismiss delay in milliseconds (overrides the Toaster default) */
+		/**
+		 * Auto-dismiss delay in milliseconds. By default the Toaster's `duration`; an error
+		 * stays at least 10 seconds, and until it is dismissed when it has an `action`.
+		 */
 		duration?: number;
 		/** Whether the toast shows a close button */
 		dismissible?: boolean;
@@ -54,6 +57,8 @@
 	// Default auto-dismiss duration. Kept in sync with the primary <Toaster>'s
 	// `duration` prop (see the election effect below) so the prop actually works.
 	let default_duration = 4000;
+	/** The least time an error stays: it says what went wrong, and takes longer to read */
+	const ERROR_DURATION = 10_000;
 
 	// Single-instance election. Every <Toaster /> shares this one `toasts` store,
 	// so only the first-mounted instance ("primary") may render the stack and run
@@ -89,10 +94,21 @@
 		options?: ToastOptions,
 	): string {
 		const id = options?.id ?? generateId();
-		const base_duration = options?.duration ?? default_duration;
-		const effective_duration = options?.action ? base_duration + 2000 : base_duration;
-
 		const existing_index = toasts.findIndex((t) => t.id === id);
+		// An update keeps the action the toast already had
+		const action = options?.action ?? toasts[existing_index]?.options.action;
+		const is_error = variant === 'error';
+		const base_duration =
+			options?.duration ??
+			(is_error ? Math.max(default_duration, ERROR_DURATION) : default_duration);
+		// What an error offers to do (retry, undo) waits for an answer
+		const waits = is_error && !!action && options?.duration === undefined;
+		const effective_duration = waits
+			? Infinity
+			: action
+				? base_duration + 2000
+				: base_duration;
+
 		if (existing_index !== -1) {
 			toasts[existing_index].message = message;
 			toasts[existing_index].description =

@@ -108,6 +108,9 @@
 		/** Whether the button should take up the full height of its container */
 		full_height = false,
 
+		/** Whether a long label goes onto more lines where there isn't room for it, instead of running past it */
+		wrap = false,
+
 		/** Whether there should not be a ripple animation on click */
 		disable_ripple = false,
 
@@ -508,6 +511,7 @@
 		groupContext?.orientation === 'vertical'}
 	class:full-width={full_width}
 	class:full-height={full_height}
+	class:wrap
 	class:overlay
 	class:transparent={resolvedTransparent}
 	class:translucent={resolvedTranslucent}
@@ -1012,6 +1016,10 @@
 					background-color: var(--color-bg);
 				}
 			}
+		}
+		&.wrap > :is(button, a) {
+			white-space: normal;
+			overflow-wrap: break-word;
 		}
 		&.full-width {
 			width: 100%;
@@ -1780,6 +1788,16 @@
 		.button.option > button[aria-pressed='true'] {
 			outline: 2px solid Highlight;
 			outline-offset: -2px;
+		}
+		/* and the one that marks an active button. `!important` beats the hover,
+		   overlay and disabled colors, which would show through unforced */
+		.button.active > :is(button, a) {
+			forced-color-adjust: none;
+			background: Highlight !important;
+			color: HighlightText !important;
+			&:focus-visible {
+				outline-color: CanvasText !important;
+			}
 		}
 	}
 </style>
