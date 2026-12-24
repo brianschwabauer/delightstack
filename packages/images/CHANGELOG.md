@@ -1,5 +1,37 @@
 # @delightstack/images
 
+## 1.3.0
+
+### Minor Changes
+
+- c08d0d2: `imageProcessing()` works on three pictures at once instead of one, each on a container instance of its own. `concurrency` changes the number; keep it at or below the container's `max_instances`. All databases of an app share the same instances. An instance that can't start doesn't cost its picture a try, and files too large to hold in memory together take turns.
+
+  An alarm that runs while another upload is still being stored leaves that upload alone. It used to find no file and delete the new record. Pictures that an interrupted alarm left at `processing` are picked up again without waiting for the next upload.
+
+- c08d0d2: Every variant comes out in the format it asks for.
+
+  - **SVG:** all variants are drawn from the sanitized SVG at the size asked for, next to the `original`. Only the `original` was made before. The container has a font now, so text in an SVG or a watermark is no longer drawn as empty boxes.
+  - **Animations:** a `jpeg`, `png` or `avif` variant is a still of the first frame in that format. All of them were animated WebP before, whatever they asked for. **If your variants are AVIF and you want animations to keep moving, use `format: 'webp'`.** Without `variants`, the defaults still become animated WebP for an animated upload.
+  - **JPEG:** `background` on a variant sets the color behind see-through parts, as any CSS color. JPEG has no transparency; without `background` they are white, as before.
+
+### Patch Changes
+
+- c08d0d2: A picture that can't be processed because of the file itself fails on the first attempt: `CORRUPTED_FILE`, `UNSUPPORTED_FORMAT`, `DIMENSIONS_TOO_LARGE`, `TOO_MANY_FRAMES` and `SVG_MALICIOUS` join `FILE_TOO_LARGE`. They were tried five times. A file that is cut off halfway is now `CORRUPTED_FILE`, and one the container has no decoder for (HEIC from an iPhone, PDF, camera RAW) is `UNSUPPORTED_FORMAT`; both were `INTERNAL_ERROR`. An `INTERNAL_ERROR` is written to the server log.
+
+  `ImageRecord` has `error_code`.
+
+- 0475738: The routes of the database, auth, billing and image handles no longer send the text of a server failure to the browser. From status 500 up the answer is "Something went wrong on our side. Try again in a moment." with the status and code, and the error itself goes to the server log with the package's name in front. Below 500 the message and code are the ones that were thrown.
+
+  A request body that isn't valid JSON is a 400 (`invalid_json`, "The request couldn't be read.") in the auth, billing and database routes. In auth it was a 500.
+
+  `@delightstack/utilities` exports what they use: `publicError(error, context)` for the answer and the log, `readJson(request)` for the body, and `SERVER_ERROR_MESSAGE`.
+
+- Updated dependencies [91e6bbe]
+- Updated dependencies [0475738]
+- Updated dependencies [188db20]
+  - @delightstack/utilities@1.7.0
+  - @delightstack/database@3.3.0
+
 ## 1.2.8
 
 ### Patch Changes

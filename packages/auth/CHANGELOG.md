@@ -1,5 +1,19 @@
 # @delightstack/auth
 
+## 1.9.1
+
+### Patch Changes
+
+- 0475738: The routes of the database, auth, billing and image handles no longer send the text of a server failure to the browser. From status 500 up the answer is "Something went wrong on our side. Try again in a moment." with the status and code, and the error itself goes to the server log with the package's name in front. Below 500 the message and code are the ones that were thrown.
+
+  A request body that isn't valid JSON is a 400 (`invalid_json`, "The request couldn't be read.") in the auth, billing and database routes. In auth it was a 500.
+
+  `@delightstack/utilities` exports what they use: `publicError(error, context)` for the answer and the log, `readJson(request)` for the body, and `SERVER_ERROR_MESSAGE`.
+
+- Updated dependencies [91e6bbe]
+- Updated dependencies [0475738]
+  - @delightstack/utilities@1.7.0
+
 ## 1.9.0
 
 ### Minor Changes

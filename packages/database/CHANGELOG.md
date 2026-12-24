@@ -1,5 +1,25 @@
 # @delightstack/database
 
+## 3.3.0
+
+### Minor Changes
+
+- 188db20: `createDatabaseHandle` can refuse an update made from a stale row. Name the field that changes with every version, `version_fields: { document: 'rev' }`, and the write only goes through while the row still has the value `beforeUpdate` saw. Of two updates sent from the same version, the second gets a 409 (`entity_changed`) and nothing of it is written. Before, both could pass the hook's own check and the second silently overwrote the first.
+
+  `update()` takes the same check directly: `db.update(type, id, data, { expected: { rev: 3 } })` compares inside the transaction that writes. The options type is exported as `UpdateOptions`.
+
+### Patch Changes
+
+- 0475738: The routes of the database, auth, billing and image handles no longer send the text of a server failure to the browser. From status 500 up the answer is "Something went wrong on our side. Try again in a moment." with the status and code, and the error itself goes to the server log with the package's name in front. Below 500 the message and code are the ones that were thrown.
+
+  A request body that isn't valid JSON is a 400 (`invalid_json`, "The request couldn't be read.") in the auth, billing and database routes. In auth it was a 500.
+
+  `@delightstack/utilities` exports what they use: `publicError(error, context)` for the answer and the log, `readJson(request)` for the body, and `SERVER_ERROR_MESSAGE`.
+
+- Updated dependencies [91e6bbe]
+- Updated dependencies [0475738]
+  - @delightstack/utilities@1.7.0
+
 ## 3.2.7
 
 ### Patch Changes

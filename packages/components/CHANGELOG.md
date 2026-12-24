@@ -1,5 +1,28 @@
 # @delightstack/components
 
+## 2.10.0
+
+### Minor Changes
+
+- 8cfa242: Button has a `wrap` prop, which breaks a long label onto more lines where there isn't room for it.
+
+  An `active` Button shows in Windows high contrast (forced colors), in the system's highlight colors.
+
+### Patch Changes
+
+- 91e6bbe: A press in a BottomSheet that starts on something with its own drag no longer drags the sheet: a Range or a native range input, and anything with `touch-action: none` or a `data-no-drag` attribute. A `snap` set while the sheet is moving is where it goes once the move ends; before, it was lost.
+
+  `sortable` with a `handle` drags as soon as a finger moves on the handle, without the hold it needs on an item. A tap on the handle is still a click.
+
+- 8cfa242: CommandPalette finds what was typed instead of commands whose long description happens to contain its letters in order. A description matches only as a whole, a keyword or category as a whole or from the start of a word (`kbd` finds `keyboard`, `dm` finds `dark mode`), and a title by its letters in any place. Titles rank above keywords, and keywords above descriptions; letters scattered over a title rank last.
+- 8cfa242: Counter shows its real number until its count starts, so one further down the page never reads 0, and a printed page has the final number even mid-count. While it counts it keeps the width of the final number, so what is beside it stays in place. A `value` that arrives late shows without `skeleton` too.
+- 8cfa242: FileUpload's `onselect` gets the files just picked or dropped. It got every file chosen so far, so an app that uploads what it is handed uploaded the first pick again with the second. The whole list is in `bind:files`.
+- 869e2ba: Android's Back closes an open Popover, button menu or context menu instead of leaving the page, innermost first, in browsers with `CloseWatcher`. A popover with `close_on_escape_key={false}` leaves Back alone.
+- 8cfa242: An error toast stays 10 seconds by default, and until it is answered or dismissed when it has an action. A `duration` on the toast still decides.
+- Updated dependencies [91e6bbe]
+- Updated dependencies [0475738]
+  - @delightstack/utilities@1.7.0
+
 ## 2.9.2
 
 ### Patch Changes
