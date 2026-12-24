@@ -1,5 +1,12 @@
 # @delightstack/example-server
 
+## 0.0.48
+
+### Patch Changes
+
+- Updated dependencies [3980ccd]
+  - @delightstack/auth@1.9.0
+
 ## 0.0.47
 
 ### Patch Changes
