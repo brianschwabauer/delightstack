@@ -150,7 +150,7 @@ crdt.close(node_id);         // resident for 5 more minutes, then snapshotted an
 | `enforceQuota()` | async | LRU-sweep local storage back under `quota_bytes`. |
 | `sync_state` | `$state` | `synced` / `syncing` / `offline` / `error`. |
 | `last_error` | `$state` | Why `sync_state` is `error`: `{ code, message, node_id?, op_id? }`, or `null`. |
-| `pending_count` | `$state` | Local commits not yet acked, across all open documents. |
+| `pending_count` | `$state` | Local commits not yet acked, across all resident documents. |
 
 | Handle member | Sync? | What it does |
 |---|---|---|
@@ -268,8 +268,16 @@ Two different things, deliberately named differently:
 
 - **Memory eviction.** A document stays resident `idle_evict_ms` (default **5 minutes**) after
   its last reader closes it, then its snapshot is written and the Loro instance is dropped. A
-  later `open()` restores from storage. A document holding unacked commits is *not* evicted —
-  dropping it would leave nothing in memory to resend from.
+  later `open()` restores from storage. A document holding unacked commits is *not* evicted,
+  online or offline — dropping it would leave nothing in memory to resend from. It is tried
+  again after another idle window and goes once its commits are acked.
+- **Startup.** When the client is constructed it loads every stored document whose commits
+  were never acked (left on disk when the last tab closed, or evicted offline by an earlier
+  version), one at a time, and holds each with no readers. They are subscribed and resent like
+  any open document, count in `pending_count`, and are evicted normally once acked. A later
+  `open()` returns the same handle.
+- **After `destroy()`.** `open()` rejects with `client_destroyed`, including for a caller that
+  was waiting on startup's load of that document; nothing is loaded into a destroyed client.
 - **Quota eviction.** `quota_bytes` (default **2GB**) is a soft cap on total local body
   storage. `enforceQuota()` deletes whole documents, least-recently-used first. It never
   touches a resident document, and **never a document holding unacked local commits** — quota
@@ -553,9 +561,17 @@ restorePmDoc(binding, old);      // minimal forward-written operations
 
 ### Restrictions
 
-- **The second peer must import before it binds.** Two peers seeding an empty root container
-  concurrently is a last-write-wins race on one map key. In the app the bootstrap gate makes
-  this unreachable; in a test, import first.
+- **An empty document is seeded with the same operations on every peer.** The root's
+  `children` list sits at a map key, and two peers that each created their own would race
+  last-write-wins and lose everything under the losing list. The bootstrap gate cannot rule that
+  out: one device writes a new note offline, another opens it before that body reaches the
+  server, and both seed. So `attach()` imports a seed built from the schema's empty document
+  under a peer id hashed from the seed's own encoded operations, and reconciles the editor's
+  own document on top. The seed's peer id is kept below 2^32 so that it loses every tie: a whole-document write made without an
+  editor (`commitPmDoc` onto an empty root, as a capture does) beats a seed the other peer only
+  opened. What is still a race is two peers *writing* before either has seen the other, whether
+  both type into the seeded block (each creates that block's `children` list) or one types and
+  the other writes the whole document: one side's text there is lost.
 - **A detached (checked-out) document is not editable.** The plugin reports
   `editable: false` while time travel is on. Getting an old version back into the document
   is a restore, which writes forward — and `restorePmDoc` refuses a detached document with
@@ -566,7 +582,11 @@ restorePmDoc(binding, old);      // minimal forward-written operations
 - **The undo stack lives in the plugin's state.** Rebuilding the plugin array (rather than
   reconfiguring around the same plugin instances) mints a new `UndoManager` and drops the
   stack. Reconfiguring keeps the manager alive even though ProseMirror rebuilds every plugin
-  view; the plugin frees it when the editor view is destroyed or the state stops holding it.
+  view. The plugin counts the views built over a state and frees the manager once none has
+  held it for a microtask, so destroying a view and building another over the same state in
+  one go (`@delightstack/editor`'s `unmount()` then `mount()`) keeps the stack. A state with
+  no view is still safe to use: `canUndo` and `canRedo` answer `false`, `undo` and `redo` do
+  nothing, and the next view built over it starts a fresh stack.
 
 ---
 

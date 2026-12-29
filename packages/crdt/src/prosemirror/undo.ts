@@ -15,7 +15,7 @@
 
 import { DelightError } from '@delightstack/utilities';
 import { Plugin, PluginKey, type Command, type EditorState } from 'prosemirror-state';
-import { UndoManager } from '../loro.client.js';
+import { UndoManager, type LoroDoc } from '../loro.client.js';
 import { PM_INIT_ORIGIN, PM_STRUCTURE_ORIGIN } from './types.js';
 import { loroSyncKey } from './sync.js';
 
@@ -31,10 +31,88 @@ export interface LoroUndoOptions {
 }
 
 export interface LoroUndoState {
-	manager: UndoManager;
+	/**
+	 * The live manager, or `null` while it is released: every view of the state
+	 * has been destroyed and none has been built since. Building a view over the
+	 * state again makes a new one, with an empty stack.
+	 */
+	readonly manager: UndoManager | null;
 }
 
 export const loroUndoKey = new PluginKey<LoroUndoState>('delight_loro_undo');
+
+/**
+ * The manager, and how many views are holding it.
+ *
+ * It is a wasm object, so something has to free it, and the only teardown
+ * ProseMirror offers is a plugin view's `destroy`. But the manager lives in
+ * the plugin's *state*, and a state outlives its views: ProseMirror destroys
+ * and rebuilds every plugin view on a reconfigure, and `@delightstack/editor`
+ * keeps its state across `unmount()` and `mount()` and goes on applying
+ * transactions in between. Each of those reads `canUndo(state)`, and a manager
+ * freed under a state still in use answers `null pointer passed to rust`.
+ *
+ * So the views are counted, and a manager that a view has held is freed only
+ * once the count has stayed at zero until the microtasks queued with the last
+ * `destroy` have run — long enough for a reconfigure or an unmount-then-mount
+ * to have built the next view. A view built after that makes a new manager.
+ *
+ * Only a `destroy` frees it. A state that never gets a view keeps its manager,
+ * subscribed to the document, until the manager object is garbage collected:
+ * loro-crdt registers every `UndoManager` it constructs with a
+ * `FinalizationRegistry` that frees the wasm side, where the runtime has one.
+ * Tying the manager to the binding's attach and detach instead would close
+ * that gap.
+ */
+class UndoLifetime implements LoroUndoState {
+	readonly #doc: LoroDoc;
+	readonly #options: LoroUndoOptions;
+	#manager: UndoManager | null;
+	#views = 0;
+
+	constructor(doc: LoroDoc, options: LoroUndoOptions) {
+		this.#doc = doc;
+		this.#options = options;
+		// Made now rather than with the first view: an editor answers `can_undo`
+		// and runs commands before it is mounted, and a binding attached to a
+		// bare `PmHost` writes edits into the document with no plugin view at
+		// all, which this manager must record.
+		this.#manager = this.#create();
+	}
+
+	get manager(): UndoManager | null {
+		return this.#manager;
+	}
+
+	/** A view has been built over the state. */
+	hold(): void {
+		this.#views++;
+		this.#manager ??= this.#create();
+	}
+
+	/** A view of the state has been destroyed. */
+	release(): void {
+		this.#views--;
+		queueMicrotask(() => {
+			if (this.#views > 0 || !this.#manager) return;
+			this.#manager.free();
+			this.#manager = null;
+		});
+	}
+
+	#create(): UndoManager {
+		return new UndoManager(this.#doc, {
+			mergeInterval: this.#options.merge_interval_ms ?? DEFAULT_UNDO_MERGE_INTERVAL_MS,
+			maxUndoSteps: this.#options.max_steps ?? DEFAULT_MAX_UNDO_STEPS,
+			// Neither of these is an edit anybody made, and both create
+			// containers. Undoing a container's creation deletes it, and a
+			// deleted container takes every concurrent edit inside it —
+			// which is how a peer's paragraph disappears when you press
+			// Cmd+Z. See `createScaffolding` in `write.ts`.
+			excludeOriginPrefixes: [PM_INIT_ORIGIN, PM_STRUCTURE_ORIGIN],
+		});
+	}
+}
 
 /**
  * The undo plugin. Must be installed **after** {@link loroSync}, whose state it
@@ -54,70 +132,34 @@ export function loroUndo(options: LoroUndoOptions = {}): Plugin<LoroUndoState> {
 						detail: 'Install loroSync() before loroUndo(), or use loroPlugins().',
 					});
 				}
-				return {
-					manager: new UndoManager(sync.binding.crdt.doc, {
-						mergeInterval: options.merge_interval_ms ?? DEFAULT_UNDO_MERGE_INTERVAL_MS,
-						maxUndoSteps: options.max_steps ?? DEFAULT_MAX_UNDO_STEPS,
-						// Neither of these is an edit anybody made, and both create
-						// containers. Undoing a container's creation deletes it, and a
-						// deleted container takes every concurrent edit inside it —
-						// which is how a peer's paragraph disappears when you press
-						// Cmd+Z. See `createScaffolding` in `write.ts`.
-						excludeOriginPrefixes: [PM_INIT_ORIGIN, PM_STRUCTURE_ORIGIN],
-					}),
-				};
+				return new UndoLifetime(sync.binding.crdt.doc, options);
 			},
 			apply: (_tr, value) => value,
 		},
 		view: (view) => {
-			const manager = loroUndoKey.getState(view.state)?.manager;
-			return {
-				destroy: () => {
-					if (!manager) return;
-					// The manager holds a wasm object. Nothing else will drop it, and it
-					// outlives the document if it is not freed. But ProseMirror also
-					// destroys every plugin view whenever the plugin list changes and
-					// builds the new ones straight after, with this same manager still
-					// in the state when the plugin survived the reconfigure. So the
-					// decision waits until that has settled: free only when the view
-					// is gone or its state no longer holds this manager.
-					queueMicrotask(() => {
-						if (
-							view.isDestroyed ||
-							loroUndoKey.getState(view.state)?.manager !== manager
-						) {
-							freeManager(manager);
-						}
-					});
-				},
-			};
+			// The state's own object, which every state applied from it shares —
+			// not whatever `view.state` holds by the time this view is destroyed.
+			const lifetime = loroUndoKey.getState(view.state);
+			if (!(lifetime instanceof UndoLifetime)) return {};
+			lifetime.hold();
+			return { destroy: () => lifetime.release() };
 		},
 	});
 }
 
-/** Two plugin views can both decide to release the same manager. */
-const freed_managers = new WeakSet<UndoManager>();
-
-function freeManager(manager: UndoManager): void {
-	if (freed_managers.has(manager)) return;
-	freed_managers.add(manager);
-	manager.free();
-}
-
 function step(state: EditorState, kind: 'undo' | 'redo', dispatch: boolean): boolean {
-	const undo_state = loroUndoKey.getState(state);
+	const manager = loroUndoKey.getState(state)?.manager;
 	const sync_state = loroSyncKey.getState(state);
-	if (!undo_state || !sync_state) return false;
-	const available =
-		kind === 'undo' ? undo_state.manager.canUndo() : undo_state.manager.canRedo();
+	if (!manager || !sync_state) return false;
+	const available = kind === 'undo' ? manager.canUndo() : manager.canRedo();
 	if (!available) return false;
 	if (!dispatch) return true;
 	// Through `transact()`, not straight at the document: the resulting ops have
 	// to be persisted and sent like any other edit. The editor learns about them
 	// the same way it learns about a remote change — through the Loro event.
 	sync_state.binding.crdt.transact(() => {
-		if (kind === 'undo') undo_state.manager.undo();
-		else undo_state.manager.redo();
+		if (kind === 'undo') manager.undo();
+		else manager.redo();
 	});
 	return true;
 }
@@ -130,12 +172,14 @@ export const undo: Command = (state, dispatch) =>
 export const redo: Command = (state, dispatch) =>
 	step(state, 'redo', dispatch !== undefined);
 
+/** Whether there is a local edit to undo. `false` while no view holds the state. */
 export function canUndo(state: EditorState): boolean {
-	return loroUndoKey.getState(state)?.manager.canUndo() ?? false;
+	return loroUndoKey.getState(state)?.manager?.canUndo() ?? false;
 }
 
+/** Whether there is an undone edit to redo. `false` while no view holds the state. */
 export function canRedo(state: EditorState): boolean {
-	return loroUndoKey.getState(state)?.manager.canRedo() ?? false;
+	return loroUndoKey.getState(state)?.manager?.canRedo() ?? false;
 }
 
 /**

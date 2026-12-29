@@ -21,6 +21,7 @@ import type { Node as PmNode, Schema } from 'prosemirror-model';
 import { Plugin, PluginKey, TextSelection, type EditorState } from 'prosemirror-state';
 import type { Transaction } from 'prosemirror-state';
 import type { ContainerID, LoroDoc, LoroEventBatch } from 'loro-crdt';
+import { LoroDoc as ScratchDoc } from '../loro.client.js';
 import type { Actor } from '../types.js';
 import {
 	LoroPmMapping,
@@ -132,6 +133,108 @@ export function commitPmDoc(
 	}, write_opts);
 }
 
+/**
+ * Mixed into the hash that names the seed's peer. Bump it only to force every
+ * seed onto a new peer; a change to the operations moves the peer by itself.
+ */
+const SEED_TAG = 'delight:pm:seed:v1';
+
+/**
+ * The peer the seed is first built under, to be measured. Fixed, so the
+ * measurement is a function of the operations alone.
+ */
+const PROVISIONAL_SEED_PEER = 1n;
+
+/** One seed per schema: building it costs two scratch `LoroDoc`s. */
+const SEEDS = new WeakMap<Schema, Uint8Array | null>();
+
+/**
+ * An FNV-1a hash of {@link SEED_TAG} and the seed's own encoded operations,
+ * kept to its low 32 bits, as a Loro peer id.
+ *
+ * **Named by what it writes, not by what it was asked to write.** Loro treats a
+ * change it already holds under the same (peer, counter) as known and drops
+ * the second copy. A peer derived from the input — the empty document — would
+ * let two builds whose writer encodes that same document differently put two
+ * different operations under one id, and devices on the two builds would
+ * diverge without a word. Hashed from the operations, different operations
+ * are always a different peer: the two seeds are then merely concurrent, which
+ * is the old last-writer-wins race, never a silent split.
+ *
+ * **Small on purpose: a seed must lose every tie.** A whole-document write
+ * outside an editor — a quick capture, a template — onto a root this device
+ * never seeded creates its own `children` list, and if the other device only
+ * opened the note, all it holds there is the seed. Both lists were made by a
+ * first write into an empty document, so they carry the same Lamport stamp and
+ * Loro settles the key on the peer id, larger wins. Loro draws a device's peer
+ * id from all 64 bits, so below 2^32 the seed loses to a real write about
+ * every time (the odds against are one in four billion per device), and the
+ * capture survives the other device having opened the note. Two real writes
+ * still settle between themselves as before.
+ *
+ * Two different seeds colliding in 32 bits would put two contents under one
+ * id; the odds are one in four billion per pair.
+ */
+function seedPeerId(operations: Uint8Array): bigint {
+	const MASK = (1n << 64n) - 1n;
+	const PRIME = 0x100000001b3n;
+	let hash = 0xcbf29ce484222325n;
+	const step = (byte: number) => {
+		hash ^= BigInt(byte);
+		hash = (hash * PRIME) & MASK;
+	};
+	for (const byte of new TextEncoder().encode(`${SEED_TAG}\n`)) step(byte);
+	for (const byte of operations) step(byte);
+	const peer = hash & ((1n << 32n) - 1n);
+	// The provisional peer is spoken for.
+	return peer === PROVISIONAL_SEED_PEER ? PROVISIONAL_SEED_PEER + 1n : peer;
+}
+
+/** The writer's operations for `empty`, under `peer`, as one exported update. */
+function buildSeed(empty: PmNode, peer: bigint): Uint8Array {
+	const doc = new ScratchDoc();
+	doc.setPeerId(peer);
+	writePmDocToLoro(doc, empty);
+	doc.commit();
+	return doc.export({ mode: 'update' });
+}
+
+/**
+ * The operations that seed an empty document, identical on every device.
+ *
+ * **Why the seed cannot be each device's own write.** Seeding creates the
+ * root's `children` list, a container at a map key, and Loro settles a map key
+ * last-writer-wins. Two devices that each seed the same empty document before
+ * either has seen the other — one wrote a new note offline, the other opened
+ * it before that note's body reached the server — create two lists at one key,
+ * and the merge keeps one of them. Everything written under the other is gone,
+ * on both devices and on the server: about half the time, all of it.
+ *
+ * So the seed is built from the schema's empty document, never from an
+ * editor's (an editor's blocks carry freshly minted ids), and the caller
+ * imports it. It is built twice: once under a fixed provisional peer, to
+ * measure the operations, and again under a peer hashed from those bytes (see
+ * `seedPeerId`). Two devices whose builds produce the same operations — the
+ * same `write.ts` output for the same empty document, encoded the same way by
+ * the same Loro — therefore build identical changes under identical ids, Loro
+ * keeps one copy, and whatever each device writes afterwards lands inside the
+ * one list. Builds that produce different operations seed under different
+ * peers, and meet as the last-writer-wins race this replaced.
+ *
+ * `null` when the schema cannot build an empty document; the caller then seeds
+ * from the editor as before.
+ */
+export function seedUpdate(schema: Schema): Uint8Array | null {
+	const cached = SEEDS.get(schema);
+	if (cached !== undefined) return cached;
+	const empty = schema.topNodeType.createAndFill();
+	const seed = empty
+		? buildSeed(empty, seedPeerId(buildSeed(empty, PROVISIONAL_SEED_PEER)))
+		: null;
+	SEEDS.set(schema, seed);
+	return seed;
+}
+
 interface CaretState {
 	anchor: CaretAnchor | null;
 	head: CaretAnchor | null;
@@ -178,6 +281,9 @@ export class LoroPmBinding {
 	 * while a document is still opening, and seeding an empty CRDT from an empty
 	 * editor before the first sync is exactly the failure the bootstrap gate
 	 * exists to prevent.
+	 *
+	 * An empty document is seeded with {@link seedUpdate}, the same operations
+	 * on every device, and the editor's own document is reconciled on top.
 	 */
 	attach(host: PmHost): () => void {
 		if (this.#host)
@@ -188,10 +294,25 @@ export class LoroPmBinding {
 			});
 		this.#host = host;
 		configureTextStyle(this.crdt.doc, this.schema);
-		this.#unsubscribe = this.crdt.subscribe((event) => this.#onLoroEvent(event));
 
 		const root = this.crdt.doc.getMap(ROOT_KEY) as LoroNodeMap;
-		if (root.keys().length === 0) this.writeFromPm(host.state.doc, PM_INIT_ORIGIN);
+		const empty = root.keys().length === 0;
+		// Before the subscription, so the import is not projected over the
+		// editor's own document: the write below is what reconciles the two.
+		if (empty) {
+			const seed = seedUpdate(this.schema);
+			if (seed) {
+				this.crdt.transact(
+					(doc) => {
+						doc.import(seed);
+					},
+					this.#actor === undefined ? undefined : { actor: this.#actor },
+				);
+			}
+		}
+		this.#unsubscribe = this.crdt.subscribe((event) => this.#onLoroEvent(event));
+
+		if (empty) this.writeFromPm(host.state.doc, PM_INIT_ORIGIN);
 		else this.projectToPm();
 		this.captureCaret(host.state);
 
