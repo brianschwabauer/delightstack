@@ -24,4 +24,4 @@ A create or update whose server response leaves a derived field's indexed value 
 
 A worker call waiting on a callback whose worker-side copy was garbage-collected now rejects with a 410 `callback_released` instead of never settling.
 
-A synced document (`Database.SearchEntity`, and `IndexedDocument` under it) still accepts any key, but a key the schema doesn't declare now reads as `unknown` instead of `any`. Declared fields keep their types. Code that read an undeclared key and used it directly must check or cast it.
+A synced document (`Database.SearchEntity`, and `IndexedDocument` under it) still accepts any key, but a key the schema doesn't declare now reads as `unknown` instead of `any`. Declared fields keep their types. Code that read an undeclared key and used it directly must check or cast it. A table typed only as `Database.Table` (an image table from `defineImageTable()`) has no declared fields, so apart from `id`, `created_at` and `updated_at` every field of its documents reads as `unknown`.

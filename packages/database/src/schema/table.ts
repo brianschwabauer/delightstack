@@ -826,7 +826,11 @@ export namespace Database {
 		PrimaryKeyColumn extends keyof Table['_'] = {
 			[Key in keyof Table['_']]: IsPrimaryKey<Table['_'][Key]> extends true ? Key : never;
 		}[keyof Table['_']],
-	> = Partial<IndexedDocument<IndexSchemaConfig>> &
+	> = (string extends keyof Table['_']
+		? // Typed only as `Table` (what `defineImageTable()` returns): the fields
+			// aren't known, so any key may be there and none has a known type
+			Record<string, unknown>
+		: Partial<IndexedDocument<IndexSchemaConfig>>) &
 		// For a table typed only as `Table` the key is any `string`, and mapping
 		// that would say every field is a string, which no real table satisfies
 		(string extends PrimaryKeyColumn ? {} : { [Key in PrimaryKeyColumn]: string }) &
@@ -835,6 +839,9 @@ export namespace Database {
 			updated_at: number;
 		} & CarriedEntity<Table> &
 		ServerOnlyEntity<Table>;
+
+	/** The field names of a table, or `never` for one typed only as `Table`. */
+	type KnownKeys<Fields> = string extends keyof Fields ? never : keyof Fields;
 
 	/**
 	 * The server-only half of a {@link SearchEntity} — the fields that are
@@ -858,7 +865,7 @@ export namespace Database {
 			readonly _: Record<string, FieldGenerator>;
 		},
 	> = {
-		[Key in keyof Table['_'] as IsServerOnly<Table['_'][Key]> extends true
+		[Key in KnownKeys<Table['_']> as IsServerOnly<Table['_'][Key]> extends true
 			? Key
 			: never]?: never;
 	};
@@ -880,7 +887,7 @@ export namespace Database {
 			readonly _: Record<string, FieldGenerator>;
 		},
 	> = {
-		[Key in keyof Table['_'] as IsCarried<Table['_'][Key]> extends true
+		[Key in KnownKeys<Table['_']> as IsCarried<Table['_'][Key]> extends true
 			? Key
 			: never]?: FieldType<Table['_'][Key]>;
 	};

@@ -211,6 +211,19 @@ function assertUpdatePatch() {
 
 declare const erased: DatabaseClient<{ image: Database.Table }>;
 
+/** A table typed only as `Database.Table` still has readable documents. */
+function assertErasedTableDocumentsAreReadable() {
+	const doc = erased.list('image', { limit: 1 }).items[0];
+	const person_ids = doc.person_ids as string[];
+	const taken: unknown[] = [doc.taken_at];
+	const times = taken.filter((ms): ms is number => typeof ms === 'number');
+	const field: unknown = doc.anything;
+	// @ts-expect-error - nothing is known about the field, so it must be checked first
+	const wrong: string = doc.caption;
+	const created: number = doc.created_at;
+	return [person_ids, times, field, wrong, created];
+}
+
 /**
  * A server with its own tables fits where any database server is asked for,
  * which is how `imageProcessing(this)` and `aiProcessing(this)` take one.
@@ -245,6 +258,7 @@ describe('db.list document typing', () => {
 			assertWidenedQueryStaysSparse,
 			assertLoadMatchesHandle,
 			assertServerOnlyIsNotInTheSparseDocument,
-		]).toHaveLength(6);
+			assertErasedTableDocumentsAreReadable,
+		]).toHaveLength(7);
 	});
 });
