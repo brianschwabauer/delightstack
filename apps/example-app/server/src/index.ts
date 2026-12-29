@@ -24,10 +24,20 @@ export { RateLimiterServer, ImageProcessorContainer };
  */
 export class AuthDatabaseServer extends BaseAuthDatabaseServer {
 	constructor(ctx: DurableObjectState, env: Env) {
+		// The fallback is published in this repo, so it may only sign dev sessions.
+		const jwt_key_secret =
+			env.JWT_KEY_SECRET ||
+			(env.DEV
+				? 'dev-secret-change-me-in-production-min-64-chars-long-0123456789abcdef'
+				: undefined);
+		if (!jwt_key_secret) {
+			throw new DelightError({
+				message: 'JWT_KEY_SECRET is not set; it is required outside dev',
+				status: 500,
+			});
+		}
 		super(ctx, env, {
-			secret:
-				env.JWT_KEY_SECRET ||
-				'dev-secret-change-me-in-production-min-64-chars-long-0123456789abcdef',
+			secret: jwt_key_secret,
 			issuer: 'delightstack',
 			permissions: ['admin', 'editor', 'viewer'],
 			// Must be one of `permissions` — the default ('org:admin') is not in
@@ -57,12 +67,10 @@ export class OrgDatabaseServer extends DatabaseServer<typeof tables> {
 		this.images = imageProcessing(this, {
 			container: () => env.IMAGE_PROCESSOR,
 			bucket: () => env.R2,
-			storage: ctx.storage,
 		});
 
 		this.#ai = aiProcessing(this, {
 			ai: () => env.AI,
-			storage: ctx.storage,
 			ws: () => getWs(),
 			fields: [{ entity_type: 'post', source_fields: ['title', 'content', 'tags'] }],
 		});

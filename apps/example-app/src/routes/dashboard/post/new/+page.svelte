@@ -47,14 +47,14 @@
 	function askAi() {
 		if (!ai_prompt.trim() && !content.trim()) return;
 		const prompt = ai_prompt.trim() || `Help me improve this family story:\n\n${content}`;
+		// The AI handle refuses system messages from the browser, so the
+		// instruction leads the user message instead.
 		ai_stream = ai.chat({
 			messages: [
 				{
-					role: 'system',
-					content:
-						'You are a helpful writing assistant for a family stories app. Help the user write warm, engaging family stories and memories. Keep responses concise and natural.',
+					role: 'user',
+					content: `You are a helpful writing assistant for a family stories app. Help the user write warm, engaging family stories and memories. Keep responses concise and natural.\n\n${prompt}`,
 				},
-				{ role: 'user', content: prompt },
 			],
 			model: '@cf/meta/llama-3.1-8b-instruct',
 		});

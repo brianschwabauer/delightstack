@@ -86,6 +86,9 @@
 		{ value: 'jp', label: 'Japan' },
 		{ value: 'br', label: 'Brazil', description: 'América do Sul' },
 	];
+	// An Input suggestion types its `value` into the field, so the Input gets
+	// names as values; the Selects keep the codes.
+	const country_suggestions = countries.map((c) => ({ ...c, value: c.label }));
 
 	const fruitList = [
 		'Apple',
@@ -430,7 +433,7 @@
 		<div class="grid">
 			<figure>
 				<figcaption>static options</figcaption>
-				<Input label="Country" options={countries} bind:value={country} />
+				<Input label="Country" options={country_suggestions} bind:value={country} />
 			</figure>
 			<figure>
 				<figcaption>async filter (typeahead)</figcaption>

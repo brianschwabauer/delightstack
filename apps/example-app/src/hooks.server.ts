@@ -20,11 +20,22 @@ const DEV_WORKER_URL = 'http://localhost:5222';
 // ---------------------------------------------------------------------------
 // 1. Auth — JWT sessions, org resolution, /api/auth/* routes
 // ---------------------------------------------------------------------------
+// The fallback is published in this repo, so it may only sign dev sessions.
+const jwt_key_secret =
+	env.JWT_KEY_SECRET ??
+	(dev
+		? 'dev-secret-change-me-in-production-min-64-chars-long-0123456789abcdef'
+		: undefined);
+if (!jwt_key_secret) {
+	throw new DelightError({
+		message: 'JWT_KEY_SECRET is not set; it is required outside dev',
+		status: 500,
+	});
+}
+
 const authHandle = createAuthHandle({
 	config: {
-		secret:
-			env.JWT_KEY_SECRET ??
-			'dev-secret-change-me-in-production-min-64-chars-long-0123456789abcdef',
+		secret: jwt_key_secret,
 		issuer: 'delightstack',
 		permissions: ['admin', 'editor', 'viewer'] as const,
 		// Must match the DO's orgAdminPermission (server/src/index.ts).
@@ -45,12 +56,11 @@ const authHandle = createAuthHandle({
 // 2. WebSocket — upgrade requests to Durable Object
 // ---------------------------------------------------------------------------
 const websocketHandle = createWebsocketHandle({
-	getWebsocket: (event) => {
-		const locals = event.locals as AuthLocals & App.Locals;
-		if (!locals.org_id) return undefined;
+	getWebsocket: (event, session_meta) => {
+		if (!session_meta.room) return undefined;
 		const platform = event.platform as App.Platform | undefined;
 		if (!platform) return undefined;
-		return platform.env.WS.get(platform.env.WS.idFromName(locals.org_id));
+		return platform.env.WS.get(platform.env.WS.idFromName(session_meta.room));
 	},
 });
 
@@ -67,8 +77,9 @@ const imageHandle = createImageHandle({
 
 // ---------------------------------------------------------------------------
 // 4. Database — auto-generated CRUD routes for every table. `requireAuth`
-//    (default true) rejects CUD without a session; only per-entity extras
-//    (like stamping author_id on posts) need explicit hooks.
+//    (default true) rejects every request without a session, reads included;
+//    only per-entity extras (like stamping author_id on posts) need explicit
+//    hooks.
 // ---------------------------------------------------------------------------
 const databaseHandle = createDatabaseHandle({
 	getDatabase: (event) => event.locals.db,
@@ -210,6 +221,7 @@ const aiHandle = createAiHandle({
 	// The ai handle's minimal event type erases `locals`, so restore its type.
 	getAi: (event) => (event.locals as unknown as App.Locals).db?.ai,
 	authorize: (event) => !!event.locals.session,
+	models: ['@cf/meta/llama-3.1-8b-instruct'],
 });
 
 // ---------------------------------------------------------------------------

@@ -66,14 +66,14 @@
 		const prompt =
 			ai_prompt.trim() ||
 			`Improve this family story while keeping its personal tone:\n\n${post.value.content ?? ''}`;
+		// The AI handle refuses system messages from the browser, so the
+		// instruction leads the user message instead.
 		ai_stream = ai.chat({
 			messages: [
 				{
-					role: 'system',
-					content:
-						'You are a helpful writing assistant. Improve the given text while keeping its personal, family-oriented tone. Return only the improved text.',
+					role: 'user',
+					content: `You are a helpful writing assistant. Improve the given text while keeping its personal, family-oriented tone. Return only the improved text.\n\n${prompt}`,
 				},
-				{ role: 'user', content: prompt },
 			],
 			model: '@cf/meta/llama-3.1-8b-instruct',
 		});
