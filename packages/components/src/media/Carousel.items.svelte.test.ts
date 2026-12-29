@@ -67,4 +67,46 @@ describe('Carousel items', () => {
 		expect(target.querySelector('li.item.active')?.getAttribute('data-index')).toBe('2');
 		expect(props.slide).toBe(2);
 	});
+
+	// The items were checked against the slide being left, so a jump from the end
+	// of a long list to the start of a shorter one landed on its last slide.
+	it('goes to the slide handed over together with new items', async () => {
+		const props = $state({
+			inline: true,
+			slide: 4,
+			items: ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg'],
+		});
+		const target = document.createElement('div');
+		document.body.append(target);
+		component = mount(Carousel, { target, props });
+		await settle();
+		const live = () => target.querySelector('[aria-live]')!.textContent?.trim();
+
+		props.items = ['x.jpg', 'y.jpg', 'z.jpg'];
+		props.slide = 0;
+		await settle();
+		expect(live()).toBe('Media Item 1 of 3');
+		expect(target.querySelector('li.item.active')?.getAttribute('data-index')).toBe('0');
+		expect(props.slide).toBe(0);
+	});
+
+	it('shows the last slide when the slide handed over is past the new items', async () => {
+		const props = $state({
+			inline: true,
+			slide: 0,
+			items: ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg'],
+		});
+		const target = document.createElement('div');
+		document.body.append(target);
+		component = mount(Carousel, { target, props });
+		await settle();
+		const live = () => target.querySelector('[aria-live]')!.textContent?.trim();
+
+		props.items = ['x.jpg', 'y.jpg', 'z.jpg'];
+		props.slide = 4;
+		await settle();
+		expect(live()).toBe('Media Item 3 of 3');
+		expect(target.querySelector('li.item.active')?.getAttribute('data-index')).toBe('2');
+		expect(props.slide).toBe(2);
+	});
 });

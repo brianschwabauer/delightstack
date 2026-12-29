@@ -326,6 +326,9 @@
 	/** Whether or not the container is transitioning/animating */
 	let transitioning = $state(false);
 
+	/** Whether the container is sliding back into place after a drag that didn't change slides */
+	let settling = $state(false);
+
 	/** Whether or not the container is being dragged */
 	let dragging = $state(false);
 
@@ -426,6 +429,10 @@
 
 	async function initItems(rawItems: Array<string | Partial<CarouselItem>>) {
 		num_pages = 1;
+		// A `slide` handed over together with these items is where the carousel
+		// is going: the effect that follows `slide` runs after this one, so the
+		// new items are checked against that position, not the one being left.
+		const next_index = slide >= 0 && slide !== index ? slide : index;
 		const newList: DecodedCarouselItem[] = [];
 		for (const raw of rawItems) {
 			const item = normalizeCarouselItem(raw);
@@ -433,7 +440,7 @@
 			const id = item.id || item.src;
 			if (!id) continue;
 			const prevItem = list.find((v) => v.id === id);
-			const normalDistance = Math.abs(newList.length - index);
+			const normalDistance = Math.abs(newList.length - next_index);
 			const distance = Math.min(normalDistance, rawItems.length - normalDistance);
 			const shouldLoad = distance <= 0;
 			const initialResolution = Math.max(0, ...getLoadedResolutions(id));
@@ -486,14 +493,20 @@
 				],
 			});
 		}
-		// Fewer items than the shown slide's index (it was removed from the end):
-		// show the last one and report it. Keeping the old index left no slide
-		// active, so the carousel went blank while announcing "5 of 3".
-		if (newList.length && index >= newList.length) {
+		// Fewer items than the slide being shown or handed over (it was removed
+		// from the end): show the last one and report it. Keeping the old index
+		// left no slide active, so the carousel went blank while announcing "5 of 3".
+		if (newList.length && next_index >= newList.length) {
 			const last = newList.length - 1;
 			newList[last].shouldLoad = true;
 			index = last;
 			slide = last;
+			_page = 0;
+			page = 0;
+		} else if (newList.length && index >= newList.length) {
+			// The slide being left is gone, so there is nothing to slide from:
+			// go straight to the new position.
+			index = next_index;
 			_page = 0;
 			page = 0;
 		}
@@ -694,6 +707,8 @@
 					prevEl.style.transform = `translate3d(-100%, 0, 0)`;
 				}
 				prevEl.style.zIndex = `2`;
+				// The outgoing slide is no longer active, which hides it at rest
+				prevEl.style.visibility = 'visible';
 				nextEl.style.opacity = `0`;
 				prevEl.style.opacity = `1`;
 				prevEl.style.filter = `blur(0px)`;
@@ -720,6 +735,7 @@
 						prevEl.style.removeProperty('opacity');
 						prevEl.style.removeProperty('transform');
 						prevEl.style.removeProperty('filter');
+						prevEl.style.removeProperty('visibility');
 					});
 			}
 			containerTransform = `translate3d(${offset * -100}%, 0px, 0px)`;
@@ -1237,7 +1253,7 @@
 
 		// Check if we're on a sane browser that doesn't have a mission to ruin the web
 		if (!navigator.vendor.match(/apple/i)) {
-			updateGalleryContainerClass();
+			updateGalleryContainerClass(type);
 			await animateElement(container, {
 				transform: `translate3d(${offset * -100}%, 0px, 0px)`,
 				easing: type === 'reset' ? 'back-out' : 'cubic-bezier(0.22, 1, 0.36, 1)',
@@ -2099,18 +2115,27 @@
 		num_pages = list[index]?.pages?.length || 1;
 	}
 
-	/** Adds/removes the 'transitioning' class to the carousel container */
-	async function updateGalleryContainerClass(): Promise<void> {
+	/**
+	 * Adds/removes the carousel container's class for its running animations:
+	 * 'transitioning' for `slide` animations, 'settling' for `reset` ones
+	 */
+	async function updateGalleryContainerClass(
+		type: 'reset' | 'slide' = 'slide',
+	): Promise<void> {
 		if (!container) return;
 		const isActive = (animation: Animation) =>
-			animation.id.startsWith('slide') && animation.playState === 'running';
+			animation.id.startsWith(type) && animation.playState === 'running';
 		const animations = container.getAnimations().filter(isActive);
-		if (animations.length && !transitioning) transitioning = true;
+		if (animations.length) {
+			if (type === 'slide' && !transitioning) transitioning = true;
+			if (type === 'reset' && !settling) settling = true;
+		}
 		await Promise.all(animations.map((animation) => animation.finished.catch(() => {})));
 		if (!container) return;
 		const stillHasAnimations = container.getAnimations().some(isActive);
-		if (stillHasAnimations) return updateGalleryContainerClass();
-		if (transitioning) transitioning = false;
+		if (stillHasAnimations) return updateGalleryContainerClass(type);
+		if (type === 'slide' && transitioning) transitioning = false;
+		if (type === 'reset' && settling) settling = false;
 	}
 
 	/** Initializes the event listeners when the carousel is shown */
@@ -2159,6 +2184,7 @@
 		class:dragging
 		class:swiping
 		class:transitioning
+		class:settling
 		class:animating={animation && animation !== 'none'}
 		style:transform={containerTransform}
 		{style}>
@@ -2411,6 +2437,13 @@
 					overflow: visible;
 				}
 			}
+			/* At rest only the active slide paints. A neighbor sits exactly at the
+			   clip edge, so a carousel box at a fractional position showed one
+			   pixel column of it. */
+			&:not(.dragging, .swiping, .transitioning, .settling, .animating)
+				> .item:not(.active) {
+				visibility: hidden;
+			}
 			&::after {
 				content: '';
 				position: relative;
@@ -2439,6 +2472,9 @@
 		-webkit-backface-visibility: hidden;
 		z-index: 1;
 		overflow: hidden;
+		/* The cqw units below measure the slide, not the window. Inline-size
+		   only: a carousel that takes its height from its content keeps it. */
+		container-type: inline-size;
 		> .preview {
 			grid-row: 1;
 			grid-column: 1;
@@ -2450,8 +2486,11 @@
 				grid-row: 1;
 				grid-column: 1;
 			}
+			/* Sized by its ratio, like the loaded image below: no block-axis
+			   container exists, so a cqh unit would measure the window. */
 			&.explicit-size {
-				width: calc(100cqh * var(--ratio, 1)) !important;
+				width: auto !important;
+				aspect-ratio: var(--ratio, 1);
 			}
 		}
 		> :global(iframe) {
