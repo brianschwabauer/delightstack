@@ -1,0 +1,125 @@
+---
+title: Diff
+description: Zero-dependency word-level and line-level text diffs, plus a key-based structural diff that detects moves. Runs the same in a browser, a Worker and Node.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`@delightstack/diff` compares two texts, or two lists of keyed items. It is plain TypeScript with no
+dependencies, not even `@delightstack/utilities`, and it never touches the DOM or the network, so it
+runs the same in a browser, a Cloudflare Worker and Node. The
+[`DiffViewer`](/components/display/diff-viewer/) component is built on it.
+
+## Features
+
+- `diffWords()` for prose. A rewrapped paragraph gives a small local diff, and a rewritten sentence
+  comes back as phrases, not alternating single words.
+- `diffLines()` for code, logs and configuration.
+- `diffTokens()`, the engine under both, for your own tokenizer.
+- `diffStructured()` diffs lists by a stable key and reports which items moved.
+- `renderDiffHTML()` escapes every op's text and checks tag names, so its output is safe to inject.
+- The ops always rebuild both original texts exactly. A property test enforces it.
+- Linear space: 50,000 words diff in tens of milliseconds.
+
+## Install
+
+```bash
+pnpm add @delightstack/diff
+```
+
+## Quick start
+
+```typescript
+import { diffWords, renderDiffHTML } from '@delightstack/diff';
+
+const ops = diffWords('the quick brown fox', 'the quick red fox');
+// [
+//   { type: 'equal',  text: 'the quick ' },
+//   { type: 'delete', text: 'brown' },
+//   { type: 'insert', text: 'red' },
+//   { type: 'equal',  text: ' fox' },
+// ]
+
+renderDiffHTML(ops, { insert_class: 'added', delete_class: 'removed' });
+// 'the quick <del class="removed">brown</del><ins class="added">red</ins> fox'
+```
+
+## Text diffs
+
+`diffWords(old_text, new_text, options?)`, `diffLines(old_text, new_text, options?)` and
+`diffTokens(old_tokens, new_tokens, options?)` all return a flat list of spans:
+
+```typescript
+interface DiffOp {
+	type: 'equal' | 'insert' | 'delete';
+	text: string;
+}
+```
+
+- Adjacent ops always differ in `type`, and no op has empty `text`.
+- In a changed region the `delete` comes before the `insert`.
+- Identical inputs return one `equal` op (or `[]` for two empty strings), so
+  `ops.length === 1 && ops[0].type === 'equal'` is the cheap "nothing changed" check.
+
+Word tokens are Unicode-aware. Han and Kana are diffed per character, Thai, Lao, Khmer, Myanmar and
+Korean split at word boundaries through `Intl.Segmenter`, and an emoji stays one token. In
+`diffLines`, each line keeps its own terminator, so converting LF to CRLF changes every line. Use
+`diffWords` to ignore line endings.
+
+`tokenizeWords(text)` and `tokenizeLines(text)` are exported, so you can tokenize once and diff one
+document against several others.
+
+`options.max_edit_distance` (default `DEFAULT_MAX_EDIT_DISTANCE`, 8192) caps how much work one search
+may do. Past it, the diff is still correct and fine-grained, but it may not be minimal near the cut.
+Lower it to bound the time spent on untrusted input.
+
+## Structural diffs
+
+A text diff cannot see a move: swap two paragraphs and it reports a delete and an insert.
+`diffStructured(old_items, new_items, key, options?)` matches items by key instead:
+
+```typescript
+import { diffStructured } from '@delightstack/diff';
+
+const result = diffStructured(old_blocks, new_blocks, (block) => block.id);
+
+for (const change of result.changes) {
+	if (change.type === 'moved') {
+		console.log(change.key, change.old_index, change.new_index);
+	}
+}
+```
+
+Each change is `unchanged`, `moved`, `inserted` or `deleted`, and `changes` is already in render
+order. `result.counts` holds a count per type, and `result.changed` is `false` when both lists have
+the same keys in the same order.
+
+`unchanged` means the key is unchanged, not the content. Compare `old_item` and `new_item` yourself,
+for example with `diffWords`, to see whether a block's text changed.
+
+A repeated key throws a `DiffError` with code `duplicate_key`. Pass `{ duplicate_keys: 'index' }` to
+match the nth repeat on one side with the nth on the other instead.
+
+## Rendering and errors
+
+```typescript
+renderDiffHTML(ops, {
+	insert_tag: 'ins', // '' renders bare text
+	delete_tag: 'del',
+	equal_tag: '',
+	insert_class: 'added',
+	delete_class: 'removed',
+	break_lines: false, // turn \n into <br> after escaping
+});
+```
+
+`escapeHTML(text)` is the escaper it uses, exported for your own renderer.
+
+`DiffError` has the same shape as `DelightError` (`message`, `status`, `code`), and `status` is
+always 400. Only two things throw: a duplicate key in `diffStructured()`, and an invalid tag name in
+`renderDiffHTML()` (`invalid_tag_name`).
+
+<Aside>
+The [package README](https://github.com/brianschwabauer/delightstack/tree/main/packages/diff) covers
+the tokenizer rules, the edit-distance guard, the structural algorithm and the performance numbers.
+</Aside>

@@ -40,7 +40,7 @@ function makeRandom(seed: number): () => number {
 /** Reference LCS length via a naive DP table — only ever run on tiny inputs. */
 function lcsLength(a: string[], b: string[]): number {
 	const table: number[][] = Array.from({ length: a.length + 1 }, () =>
-		new Array<number>(b.length + 1).fill(0),
+		Array.from({ length: b.length + 1 }, () => 0),
 	);
 	for (let i = 1; i <= a.length; i++) {
 		for (let j = 1; j <= b.length; j++) {

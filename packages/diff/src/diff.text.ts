@@ -8,7 +8,10 @@
  *     same holds for `tokenizeLines`.
  *   - The diff is the greedy O(ND) Myers algorithm in its linear-space (divide & conquer
  *     middle-snake) refinement, so memory is O(n + m) rather than O(n * m).
- *   - A `max_edit_distance` guard bounds pathological inputs (see `DEFAULT_MAX_EDIT_DISTANCE`).
+ *   - A `max_edit_distance` guard bounds the cost of each search (see `DEFAULT_MAX_EDIT_DISTANCE`),
+ *     and a budget of a few such searches bounds the whole diff (see `SEARCH_BUDGET_MULTIPLE`).
+ *   - `diffWords` folds short equal spans between changes into the changes, so a rewritten
+ *     sentence reads as phrases instead of alternating single words.
  */
 
 /** What a single span of the diff represents. */
@@ -35,20 +38,38 @@ export interface DiffOp {
 
 export interface DiffOptions {
 	/**
-	 * Upper bound on the Myers edit distance explored inside any one recursion.
-	 * When exceeded, that region degrades to a single delete + insert pair
-	 * (still correct, just coarser). Defaults to `DEFAULT_MAX_EDIT_DISTANCE`.
+	 * How many edits each direction of one middle-snake search may spend, so a
+	 * search gives up past an edit distance of about twice this. A search that gives
+	 * up cuts its region at the furthest points it reached and diffs the parts
+	 * separately: still correct and still fine-grained, just no longer guaranteed
+	 * minimal. The whole diff may spend three capped searches' worth of work, which
+	 * keeps it fine-grained up to an edit distance of about three times this; once that
+	 * is gone, the region being searched and each region not yet diffed has its common
+	 * start and end reported as equal and the rest as one delete plus one insert. The
+	 * result round-trips either way. Defaults to `DEFAULT_MAX_EDIT_DISTANCE`.
 	 */
 	max_edit_distance?: number;
 }
 
 /**
- * Default edit-distance ceiling. Two 20k-word documents that share most of their
- * content have an edit distance in the hundreds, so this never trips in practice;
- * it only fires on inputs that are effectively unrelated, where a coarse
- * "replace everything" answer is the useful answer anyway.
+ * Default per-direction search ceiling. A region whose edit distance stays under about
+ * twice this (16,384 token insertions plus deletions) gets a minimal diff; a larger
+ * one is cut into parts at the furthest points the search reached.
  */
 export const DEFAULT_MAX_EDIT_DISTANCE = 8192;
+
+/**
+ * Search steps one whole diff may spend, as a multiple of what one search that hits
+ * `max_edit_distance` costs (about cap² steps for its two directions). Once a search
+ * gives up, its parts are searched again, so without a total limit two unrelated texts
+ * cost about their length times the cap, all of it wasted: the result still folds back
+ * into one replace. The multiple is the smallest of 3 to 6 that keeps a 50,000-word
+ * document with one word in five changed fine-grained (at least 60% of its unchanged
+ * text reported as equal) at the default cap: that diff spends about 2.1× and comes out
+ * fully fine-grained at 3, while 2 already leaves a fifth of it in replaces. Unrelated
+ * texts then cost under 4× a single capped search.
+ */
+const SEARCH_BUDGET_MULTIPLE = 3;
 
 /**
  * Characters that are written without spaces between them, so a run of them must be
@@ -71,14 +92,24 @@ const SEGMENTED_CLASS =
 const HAN_KANA_CLASS = '\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}';
 
 /**
+ * Code points that belong to the character before them: combining marks (which include
+ * every variation selector, U+FE00-FE0F and U+E0100-E01EF) and tag characters
+ * (U+E0020-E007F, which spell out subdivision flags such as England's after 🏴).
+ */
+const EXTEND = '[\\p{M}\\u{E0020}-\\u{E007F}]';
+
+/**
  * Ordered alternation, first match wins:
  *   1. a run of whitespace
  *   2. a regional-indicator pair (flag emoji)
- *   3. a pictographic grapheme cluster (emoji + variation selectors, ZWJ joins, skin tones)
+ *   3. a pictographic grapheme cluster (emoji + variation selectors, ZWJ joins, skin
+ *      tones, tag sequences)
  *   4. (with a segmenter) a run of Thai / Lao / Khmer / Myanmar / Hangul, split afterwards
- *   5. a single CJK / Kana character (and Hangul, without a segmenter)
+ *   5. a single CJK / Kana character with its marks and selectors (and Hangul, without a
+ *      segmenter)
  *   6. a run of word characters (letters, marks, digits, `_`, intra-word apostrophes)
- *   7. any other single code point (punctuation, symbols, stray surrogates)
+ *   7. any other single code point (punctuation, symbols, stray surrogates) with its
+ *      marks and selectors
  */
 function tokenPattern(segmented: boolean): RegExp {
 	const per_character = segmented ? HAN_KANA_CLASS : CJK_CLASS;
@@ -88,11 +119,11 @@ function tokenPattern(segmented: boolean): RegExp {
 		[
 			'\\s+',
 			'\\p{RI}\\p{RI}',
-			'\\p{Extended_Pictographic}(?:[\\uFE0E\\uFE0F\\p{Mn}\\p{Me}]|\\u200D\\p{Extended_Pictographic}[\\uFE0E\\uFE0F]?|[\\u{1F3FB}-\\u{1F3FF}])*',
+			'\\p{Extended_Pictographic}(?:[\\uFE0E\\uFE0F\\p{Mn}\\p{Me}\\u{E0020}-\\u{E007F}]|\\u200D\\p{Extended_Pictographic}[\\uFE0E\\uFE0F]?|[\\u{1F3FB}-\\u{1F3FF}])*',
 			...(segmented ? [`[${SEGMENTED_CLASS}]+`] : []),
-			`[${per_character}]`,
+			`[${per_character}]${EXTEND}*`,
 			`${word_character}+(?:['\\u2019]${word_character}+)*`,
-			'[\\s\\S]',
+			`[\\s\\S]${EXTEND}*`,
 		].join('|'),
 		'gu',
 	);
@@ -172,13 +203,17 @@ export function tokenizeLines(text: string): string[] {
  * Returns a merged list of `DiffOp`s covering both texts in order. Word-level rather than
  * line-level because prose reflows: rewrapping a paragraph moves whitespace tokens, not
  * word tokens, so it produces a tiny local diff instead of two entirely changed lines.
+ *
+ * Short equal spans between changes are folded into the changes (see
+ * {@link cleanupSemantic}), so a rewritten sentence reads as one replaced phrase rather
+ * than single words alternating with the spaces they still share.
  */
 export function diffWords(
 	old_text: string,
 	new_text: string,
 	options: DiffOptions = {},
 ): DiffOp[] {
-	return diffWithTokenizer(old_text, new_text, tokenizeWords, options);
+	return cleanupSemantic(diffWithTokenizer(old_text, new_text, tokenizeWords, options));
 }
 
 /**
@@ -237,16 +272,10 @@ export function diffTokens(
 	const new_ids = encodeTokens(new_tokens, token_ids);
 
 	const spans: DiffSpan[] = [];
-	diffRange(
-		old_ids,
-		new_ids,
-		0,
-		old_ids.length,
-		0,
-		new_ids.length,
-		max_edit_distance,
-		spans,
-	);
+	const budget: SearchBudget = {
+		steps_left: SEARCH_BUDGET_MULTIPLE * max_edit_distance * max_edit_distance,
+	};
+	diffRange(old_ids, new_ids, max_edit_distance, budget, spans);
 	return materializeSpans(spans, old_tokens, new_tokens);
 }
 
@@ -275,81 +304,119 @@ function encodeTokens(tokens: string[], token_ids: Map<string, number>): Int32Ar
 	return ids;
 }
 
+/** A region `a[a_lo, a_hi)` × `b[b_lo, b_hi)` still waiting to be diffed. */
+interface DiffRangeTask {
+	type: 'range';
+	a_lo: number;
+	a_hi: number;
+	b_lo: number;
+	b_hi: number;
+}
+
+/** Search steps (diagonals visited) the rest of one diff may still spend. */
+interface SearchBudget {
+	steps_left: number;
+}
+
 /**
- * Diff `a[a_lo, a_hi)` against `b[b_lo, b_hi)`, appending spans in order.
+ * Diff all of `a` against all of `b`, appending spans in order.
  *
- * Trims the common prefix and suffix, then recurses around the middle snake.
- * Iterative-in-spirit but written recursively; recursion depth is O(log D) on
- * realistic inputs and is bounded in practice by the edit-distance guard.
+ * Each region has its common prefix and suffix trimmed, then is split at the middle
+ * snake and both halves are diffed the same way. The work is an explicit stack rather
+ * than recursion: when the edit-distance guard trips, the split lands at the edge of
+ * what the search reached, so one half can be almost the whole region again, and a
+ * long chain of such splits would otherwise grow the call stack with the input.
+ *
+ * Once the budget runs out, the region being searched and every region still on the
+ * stack is trimmed and reported as one delete plus one insert.
  */
 function diffRange(
 	a: Int32Array,
 	b: Int32Array,
-	a_lo: number,
-	a_hi: number,
-	b_lo: number,
-	b_hi: number,
 	max_edit_distance: number,
+	budget: SearchBudget,
 	out: DiffSpan[],
 ): void {
-	// Common prefix.
-	let prefix = 0;
-	while (
-		a_lo + prefix < a_hi &&
-		b_lo + prefix < b_hi &&
-		a[a_lo + prefix] === b[b_lo + prefix]
-	) {
-		prefix++;
-	}
-	if (prefix > 0) {
-		out.push({
-			type: 'equal',
-			old_start: a_lo,
-			old_end: a_lo + prefix,
-			new_start: b_lo,
-			new_end: b_lo + prefix,
-		});
-		a_lo += prefix;
-		b_lo += prefix;
-	}
+	// Last in, first out: a split pushes the held-back suffix, then the right half,
+	// then the left half, so they come off the stack in document order.
+	const stack: (DiffSpan | DiffRangeTask)[] = [
+		{ type: 'range', a_lo: 0, a_hi: a.length, b_lo: 0, b_hi: b.length },
+	];
+	for (let task = stack.pop(); task !== undefined; task = stack.pop()) {
+		if (task.type !== 'range') {
+			out.push(task);
+			continue;
+		}
+		let { a_lo, a_hi, b_lo, b_hi } = task;
 
-	// Common suffix — held back and emitted after the middle.
-	let suffix = 0;
-	while (
-		a_hi - suffix > a_lo &&
-		b_hi - suffix > b_lo &&
-		a[a_hi - suffix - 1] === b[b_hi - suffix - 1]
-	) {
-		suffix++;
-	}
-	const suffix_a_start = a_hi - suffix;
-	const suffix_b_start = b_hi - suffix;
-	a_hi = suffix_a_start;
-	b_hi = suffix_b_start;
+		// Common prefix.
+		let prefix = 0;
+		while (
+			a_lo + prefix < a_hi &&
+			b_lo + prefix < b_hi &&
+			a[a_lo + prefix] === b[b_lo + prefix]
+		) {
+			prefix++;
+		}
+		if (prefix > 0) {
+			out.push({
+				type: 'equal',
+				old_start: a_lo,
+				old_end: a_lo + prefix,
+				new_start: b_lo,
+				new_end: b_lo + prefix,
+			});
+			a_lo += prefix;
+			b_lo += prefix;
+		}
 
-	const n = a_hi - a_lo;
-	const m = b_hi - b_lo;
+		// Common suffix — held back and emitted after the middle.
+		let suffix = 0;
+		while (
+			a_hi - suffix > a_lo &&
+			b_hi - suffix > b_lo &&
+			a[a_hi - suffix - 1] === b[b_hi - suffix - 1]
+		) {
+			suffix++;
+		}
+		a_hi -= suffix;
+		b_hi -= suffix;
+		const suffix_span: DiffSpan | null =
+			suffix > 0
+				? {
+						type: 'equal',
+						old_start: a_hi,
+						old_end: a_hi + suffix,
+						new_start: b_hi,
+						new_end: b_hi + suffix,
+					}
+				: null;
 
-	if (n === 0 && m > 0) {
-		out.push({
-			type: 'insert',
-			old_start: a_lo,
-			old_end: a_lo,
-			new_start: b_lo,
-			new_end: b_hi,
-		});
-	} else if (m === 0 && n > 0) {
-		out.push({
-			type: 'delete',
-			old_start: a_lo,
-			old_end: a_hi,
-			new_start: b_lo,
-			new_end: b_lo,
-		});
-	} else if (n > 0 && m > 0) {
-		const split = findMiddleSnake(a, b, a_lo, a_hi, b_lo, b_hi, max_edit_distance);
-		if (split === null) {
-			// Guard tripped: fall back to a coarse replace for this region.
+		const n = a_hi - a_lo;
+		const m = b_hi - b_lo;
+
+		const split =
+			n > 0 && m > 0 && budget.steps_left > 0
+				? findMiddleSnake(a, b, a_lo, a_hi, b_lo, b_hi, max_edit_distance, budget)
+				: null;
+		// A search that could not finish has spent the budget: nothing after it searches.
+		if (split === null && n > 0 && m > 0) budget.steps_left = 0;
+		if (split !== null) {
+			if (suffix_span !== null) stack.push(suffix_span);
+			stack.push({ type: 'range', a_lo: split.right_a, a_hi, b_lo: split.right_b, b_hi });
+			if (split.right_a > split.left_a || split.right_b > split.left_b) {
+				stack.push({
+					type: 'range',
+					a_lo: split.left_a,
+					a_hi: split.right_a,
+					b_lo: split.left_b,
+					b_hi: split.right_b,
+				});
+			}
+			stack.push({ type: 'range', a_lo, a_hi: split.left_a, b_lo, b_hi: split.left_b });
+			continue;
+		}
+		if (n > 0) {
 			out.push({
 				type: 'delete',
 				old_start: a_lo,
@@ -357,34 +424,30 @@ function diffRange(
 				new_start: b_lo,
 				new_end: b_lo,
 			});
+		}
+		if (m > 0) {
 			out.push({
 				type: 'insert',
-				old_start: a_hi,
-				old_end: a_hi,
+				old_start: a_lo,
+				old_end: a_lo,
 				new_start: b_lo,
 				new_end: b_hi,
 			});
-		} else {
-			diffRange(a, b, a_lo, split.a, b_lo, split.b, max_edit_distance, out);
-			diffRange(a, b, split.a, a_hi, split.b, b_hi, max_edit_distance, out);
 		}
-	}
-
-	if (suffix > 0) {
-		out.push({
-			type: 'equal',
-			old_start: suffix_a_start,
-			old_end: suffix_a_start + suffix,
-			new_start: suffix_b_start,
-			new_end: suffix_b_start + suffix,
-		});
+		if (suffix_span !== null) out.push(suffix_span);
 	}
 }
 
-/** The point at which the two halves of a linear-space Myers diff meet. */
+/**
+ * Where a region is cut. The left part ends at `(left_a, left_b)` and the right part
+ * starts at `(right_a, right_b)`; when the two points differ, the stretch between them
+ * is a third region diffed on its own.
+ */
 interface SnakeSplit {
-	a: number;
-	b: number;
+	left_a: number;
+	left_b: number;
+	right_a: number;
+	right_b: number;
 }
 
 /**
@@ -393,7 +456,14 @@ interface SnakeSplit {
  * point where the two searches overlap. Only two 1-D frontier arrays are held, so
  * space is O(n + m).
  *
- * Returns `null` if the edit distance exceeds `max_edit_distance`.
+ * If each search has spent `max_edit_distance` edits without meeting, cut at the
+ * furthest points they reached instead (the ends of the snakes covering the most of
+ * both texts): at both, when the forward point lies before the backward one, otherwise
+ * at whichever reached further. Those cuts are valid, just not provably minimal, and
+ * every part they leave is strictly smaller than the region.
+ *
+ * Every diagonal visited is charged to the diff-wide `budget`. Returns `null`, having
+ * charged nothing for the level it could not afford, when the budget runs out first.
  */
 function findMiddleSnake(
 	a: Int32Array,
@@ -403,6 +473,7 @@ function findMiddleSnake(
 	b_lo: number,
 	b_hi: number,
 	max_edit_distance: number,
+	budget: SearchBudget,
 ): SnakeSplit | null {
 	const n = a_hi - a_lo;
 	const m = b_hi - b_lo;
@@ -425,7 +496,19 @@ function findMiddleSnake(
 	let r_start = 0;
 	let r_end = 0;
 
+	// Furthest in-bounds point each search has reached, measured as x + y from its own
+	// corner. Used only when the guard trips.
+	let best_forward_x = 0;
+	let best_forward_y = 0;
+	let best_reverse_x = 0;
+	let best_reverse_y = 0;
+
 	for (let d = 0; d <= max_d; d++) {
+		// Charge the whole level up front, one step per diagonal, so running out lands
+		// on the same level every time.
+		const forward_steps = Math.max(0, (2 * d - f_start - f_end) / 2 + 1);
+		if (forward_steps > budget.steps_left) return null;
+		budget.steps_left -= forward_steps;
 		for (let k = -d + f_start; k <= d - f_end; k += 2) {
 			const k_index = offset + k;
 			let x: number;
@@ -442,15 +525,24 @@ function findMiddleSnake(
 				f_end += 2;
 			} else if (y > m) {
 				f_start += 2;
-			} else if (check_forward) {
-				const mirror = offset + delta - k;
-				if (mirror >= 0 && mirror < width && reverse[mirror] !== -1) {
-					const reverse_x = n - reverse[mirror];
-					if (x >= reverse_x) return { a: a_lo + x, b: b_lo + y };
+			} else {
+				if (x + y > best_forward_x + best_forward_y) {
+					best_forward_x = x;
+					best_forward_y = y;
+				}
+				if (check_forward) {
+					const mirror = offset + delta - k;
+					if (mirror >= 0 && mirror < width && reverse[mirror] !== -1) {
+						const reverse_x = n - reverse[mirror];
+						if (x >= reverse_x) return cutAt(a_lo + x, b_lo + y);
+					}
 				}
 			}
 		}
 
+		const reverse_steps = Math.max(0, (2 * d - r_start - r_end) / 2 + 1);
+		if (reverse_steps > budget.steps_left) return null;
+		budget.steps_left -= reverse_steps;
 		for (let k = -d + r_start; k <= d - r_end; k += 2) {
 			const k_index = offset + k;
 			let x: number;
@@ -467,18 +559,46 @@ function findMiddleSnake(
 				r_end += 2;
 			} else if (y > m) {
 				r_start += 2;
-			} else if (!check_forward) {
-				const mirror = offset + delta - k;
-				if (mirror >= 0 && mirror < width && forward[mirror] !== -1) {
-					const forward_x = forward[mirror];
-					const forward_y = forward_x - (delta - k);
-					if (forward_x >= n - x) return { a: a_lo + forward_x, b: b_lo + forward_y };
+			} else {
+				if (x + y > best_reverse_x + best_reverse_y) {
+					best_reverse_x = x;
+					best_reverse_y = y;
+				}
+				if (!check_forward) {
+					const mirror = offset + delta - k;
+					if (mirror >= 0 && mirror < width && forward[mirror] !== -1) {
+						const forward_x = forward[mirror];
+						const forward_y = forward_x - (delta - k);
+						if (forward_x >= n - x) return cutAt(a_lo + forward_x, b_lo + forward_y);
+					}
 				}
 			}
 		}
 	}
 
-	return null;
+	// Guard tripped. Neither search can have reached the far corner (the searches would
+	// have met first), and each has taken at least one step, so 0 < x + y < n + m for
+	// both points and every part is strictly smaller than this region.
+	const forward_a = a_lo + best_forward_x;
+	const forward_b = b_lo + best_forward_y;
+	const reverse_a = a_hi - best_reverse_x;
+	const reverse_b = b_hi - best_reverse_y;
+	if (forward_a <= reverse_a && forward_b <= reverse_b) {
+		return {
+			left_a: forward_a,
+			left_b: forward_b,
+			right_a: reverse_a,
+			right_b: reverse_b,
+		};
+	}
+	if (best_forward_x + best_forward_y >= best_reverse_x + best_reverse_y) {
+		return cutAt(forward_a, forward_b);
+	}
+	return cutAt(reverse_a, reverse_b);
+}
+
+function cutAt(a: number, b: number): SnakeSplit {
+	return { left_a: a, left_b: b, right_a: a, right_b: b };
 }
 
 /**
@@ -526,4 +646,81 @@ function materializeSpans(
 	flush();
 
 	return ops;
+}
+
+/** Everything deleted and everything inserted between two equal spans. */
+interface ChangeRun {
+	type: 'change';
+	deleted: string;
+	inserted: string;
+}
+
+interface EqualRun {
+	type: 'equal';
+	text: string;
+}
+
+const WHITESPACE_ONLY = /^\s+$/;
+
+/**
+ * Fold equal spans that only break up a change into that change.
+ *
+ * Whitespace tokens almost always match, so a rewritten sentence otherwise comes out as
+ * one-word deletes and inserts alternating with the spaces between them. An equal span
+ * that sits between two changes is folded in when it is whitespace only, or when it is
+ * no longer than the larger side (deleted or inserted) of the change on each side of it,
+ * which is the rule diff-match-patch's `cleanupSemantic` uses. A folded span is deleted
+ * and inserted again, so both projections still rebuild the original texts, and the
+ * merged change keeps its delete before its insert.
+ */
+function cleanupSemantic(ops: DiffOp[]): DiffOp[] {
+	const runs: (ChangeRun | EqualRun)[] = [];
+
+	// Called once the change at the top of the stack is complete. Folding grows that
+	// change, which can make the equal span before it foldable too, hence the loop.
+	const foldBack = (): void => {
+		while (runs.length >= 3) {
+			const right = runs[runs.length - 1];
+			const equal = runs[runs.length - 2];
+			const left = runs[runs.length - 3];
+			if (right.type !== 'change' || equal.type !== 'equal' || left.type !== 'change')
+				return;
+			const length = equal.text.length;
+			const foldable =
+				WHITESPACE_ONLY.test(equal.text) ||
+				(length <= Math.max(left.deleted.length, left.inserted.length) &&
+					length <= Math.max(right.deleted.length, right.inserted.length));
+			if (!foldable) return;
+			runs.length -= 2;
+			left.deleted += equal.text + right.deleted;
+			left.inserted += equal.text + right.inserted;
+		}
+	};
+
+	for (const op of ops) {
+		if (op.type === 'equal') {
+			foldBack();
+			runs.push({ type: 'equal', text: op.text });
+			continue;
+		}
+		let change = runs[runs.length - 1];
+		if (change === undefined || change.type !== 'change') {
+			change = { type: 'change', deleted: '', inserted: '' };
+			runs.push(change);
+		}
+		if (op.type === 'delete') change.deleted += op.text;
+		else change.inserted += op.text;
+	}
+	foldBack();
+
+	const cleaned: DiffOp[] = [];
+	for (const run of runs) {
+		if (run.type === 'equal') {
+			cleaned.push({ type: 'equal', text: run.text });
+			continue;
+		}
+		if (run.deleted !== '') cleaned.push({ type: 'delete', text: run.deleted });
+		if (run.inserted !== '') cleaned.push({ type: 'insert', text: run.inserted });
+	}
+	return cleaned;
 }

@@ -6,7 +6,7 @@ Nothing here touches the DOM, the network, or any other package — it is plain 
 
 ## Features
 
-- **Word-level text diff** — `diffWords()` tokenizes prose so a rewrapped paragraph produces a tiny local diff instead of two entirely changed lines. Unicode-aware: Han and Kana per character, Thai, Lao, Khmer, Myanmar and Korean at word boundaries (via `Intl.Segmenter`), emoji per grapheme cluster.
+- **Word-level text diff** — `diffWords()` tokenizes prose so a rewrapped paragraph produces a tiny local diff instead of two entirely changed lines, and reports a rewritten sentence as phrases rather than alternating single words. Unicode-aware: Han and Kana per character, Thai, Lao, Khmer, Myanmar and Korean at word boundaries (via `Intl.Segmenter`), emoji per grapheme cluster.
 - **Line-level text diff** — `diffLines()` for code, logs and configuration, where the line is the unit a reader thinks in.
 - **Bring your own tokenizer** — `diffTokens()` is the engine underneath both, exported directly.
 - **Structural diff with move detection** — `diffStructured()` diffs two sequences by stable key and tells you which items moved, which a text diff fundamentally cannot.
@@ -78,17 +78,31 @@ Word-level diff. Prefer this for prose.
 
 Line diffs are wrong for prose because prose reflows: change one word near the top of a paragraph and every subsequent line shifts, so a line diff reports the whole paragraph as replaced. A word diff sees only the word — whitespace tokens absorb the reflow.
 
+Because whitespace almost always matches, a raw word diff of a rewritten sentence alternates one-word deletes and inserts with the spaces between them. `diffWords` cleans that up: an equal span between two changes is folded into them when it is whitespace only, or when it is no longer than the larger side of the change on each side of it (the rule of diff-match-patch's `cleanupSemantic`). The folded text appears in both the `delete` and the `insert`, so the round-trip invariants still hold:
+
+```typescript
+diffWords(
+	'We will send the invoice at the start of each month.',
+	'Our team emails every invoice on the first day of the month.',
+);
+// delete 'We will send the'   insert 'Our team emails every'   equal ' invoice '
+// delete 'at'                 insert 'on'                      equal ' the '
+// delete 'start of each'      insert 'first day of the'        equal ' month.'
+```
+
+A one-word change inside a long sentence still reports just that word. `diffLines` and `diffTokens` do no cleanup, so `diffTokens` over `tokenizeWords` output gives the raw, minimal word diff.
+
 Tokenization (`tokenizeWords`) is lossless — `tokenizeWords(text).join('') === text` for every input — and ordered so the first matching rule wins:
 
 1. a run of whitespace
 2. a regional-indicator pair (flag emoji)
-3. a pictographic grapheme cluster — emoji with variation selectors, ZWJ joins, skin tones
+3. a pictographic grapheme cluster — emoji with variation selectors, ZWJ joins, skin tones, and tag sequences (the England and Scotland flags)
 4. a run of Thai / Lao / Khmer / Myanmar / Hangul, split into words by `Intl.Segmenter` (only when the runtime has it)
-5. a single Han / Kana character (and Hangul, without `Intl.Segmenter`)
+5. a single Han / Kana character with any combining marks and variation selectors after it (and Hangul, without `Intl.Segmenter`)
 6. a run of word characters (letters, marks, digits, `_`, intra-word apostrophes)
-7. any other single code point (punctuation, symbols, stray surrogates)
+7. any other single code point (punctuation, symbols, stray surrogates), with any combining marks, variation selectors and tag characters after it, so a keycap like `#️⃣` stays whole
 
-So a Latin word is one token, a ZWJ family emoji is one indivisible token, and Chinese and Japanese — written without word separators — are diffed per character. Thai, Lao, Khmer and Myanmar also have no spaces between words, and Korean does, so those go to `Intl.Segmenter`, which knows each script's word boundaries. Without it they fall back to the pattern: Hangul per character, the other four one token per space-separated run. Whitespace and punctuation are their own tokens, which is what keeps reflow cheap.
+So a Latin word is one token, a ZWJ family emoji is one indivisible token, a variation selector never ends up alone inside a change, and Chinese and Japanese — written without word separators — are diffed per character. Thai, Lao, Khmer and Myanmar also have no spaces between words, and Korean does, so those go to `Intl.Segmenter`, which knows each script's word boundaries. Without it they fall back to the pattern: Hangul per character, the other four one token per space-separated run. Whitespace and punctuation are their own tokens, which is what keeps reflow cheap.
 
 ### `diffLines(old_text, new_text, options?)`
 
@@ -114,15 +128,19 @@ Exported so you can pre-tokenize once and diff a document against several others
 
 ```typescript
 interface DiffOptions {
-	max_edit_distance?: number; // default: DEFAULT_MAX_EDIT_DISTANCE (8192)
+	max_edit_distance?: number; // default: DEFAULT_MAX_EDIT_DISTANCE (8192), per search direction
 }
 ```
 
 Myers' running time is O(ND) — proportional to the *size* of the edit script, not the input. That is exactly what you want for two versions of the same document, and exactly what you don't want for two unrelated ones, where D approaches N + M and the diff degenerates towards quadratic.
 
-`max_edit_distance` bounds the edit distance explored inside any one recursion. When the ceiling is hit, that region degrades to a single `delete` + `insert` pair — **still correct**, and still satisfying every round-trip invariant, just coarser. The rest of the diff is unaffected: the guard fires per recursion, not globally, so the common prefix/suffix and every other region keep their fine-grained alignment.
+Each region is split at a "middle snake" found by two searches, one from each end, that run until they meet. `max_edit_distance` caps the edits **each** search may spend, so a single search gives up once the region's edit distance passes about twice the cap: 16,384 token insertions plus deletions at the default. That is reachable in real documents: a 50,000-word document with one word in five rewritten is past it.
 
-The default of `8192` never trips on real edits — two 20,000-word documents that share most of their content have an edit distance in the hundreds. It fires only on inputs that are effectively unrelated, where "replace everything" is the useful answer anyway. Lower it to bound worst-case latency on untrusted input; raise it if you genuinely need fine-grained alignment between two very different texts and can afford the time.
+A search that gives up does not collapse its region. The region is cut at the furthest points the two searches reached, and each part is diffed the same way, so unchanged text is still reported as equal. What it gives up is the guarantee that the edit script is minimal near the cuts.
+
+Searching the parts costs more work, so the whole diff also has a budget: three times what one search that hits the cap spends, roughly `3 × cap²` steps shared by every search. That keeps a diff fine-grained up to an edit distance of about three times the cap. Past that the budget runs out, and the region being searched and every region not yet diffed each become one delete followed by one insert, after their common start and end are reported as equal. Two unrelated texts therefore stop searching after a few capped searches' worth of work instead of costing more as they get longer.
+
+Whether or not the budget runs out, the result is **still correct** and satisfies every round-trip invariant. Lower the cap to bound worst-case latency on untrusted input, or raise it if you want fine-grained, minimal diffs of very different texts and can afford the time.
 
 `DEFAULT_MAX_EDIT_DISTANCE` is exported so you can reason about it rather than hard-code `8192`.
 
@@ -290,4 +308,4 @@ With unique keys they produce the same spine, and LIS is O(n log n) against LCS'
 A string works in a Worker, in a Svelte `{@html}`, in an email, and in a test assertion. Callers who want nodes have `DiffOp[]` and can build whatever they like — the renderer is a convenience, not the API's centre of gravity.
 
 **Why an edit-distance guard rather than a timeout?**
-A timeout makes the output non-deterministic: the same two inputs could diff differently on a loaded machine, and a diff that changes between runs is impossible to test or cache. The distance guard degrades at exactly the same point every time, on every machine, and the degraded output is still a correct diff.
+A timeout makes the output non-deterministic: the same two inputs could diff differently on a loaded machine, and a diff that changes between runs is impossible to test or cache. The guard and the diff-wide budget count search steps, not time, so they stop at exactly the same points every time, on every machine, and the result is always a correct diff.

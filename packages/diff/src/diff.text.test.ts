@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
 	diffLines,
+	diffTokens,
 	diffWords,
 	tokenizeLines,
 	tokenizeWords,
@@ -33,6 +34,11 @@ function expectWellFormed(ops: DiffOp[], old_text: string, new_text: string): vo
 		if (ops[i].type === 'delete') expect(ops[i - 1].type).not.toBe('insert');
 	}
 }
+
+/** 🏴 followed by the tag characters spelling "gbeng", then CANCEL TAG. */
+const ENGLAND = '🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}';
+/** 🏴 followed by the tag characters spelling "gbsct", then CANCEL TAG. */
+const SCOTLAND = '🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}';
 
 /** Deterministic PRNG (mulberry32) — no Math.random anywhere in this suite. */
 function makeRandom(seed: number): () => number {
@@ -90,6 +96,18 @@ describe('tokenizeWords', () => {
 		expect(tokenizeWords('👍🏽')).toEqual(['👍🏽']);
 		expect(tokenizeWords('🇺🇸')).toEqual(['🇺🇸']);
 		expect(tokenizeWords('a🎉b')).toEqual(['a', '🎉', 'b']);
+	});
+
+	it('keeps tag-sequence flags, variation selectors and marks on the character before them', () => {
+		expect(tokenizeWords(`${ENGLAND} ${SCOTLAND}`)).toEqual([ENGLAND, ' ', SCOTLAND]);
+		// Ideographic variation selectors (VS17, VS18) and a combining mark after Han.
+		expect(tokenizeWords('漢\u{E0100}字\u{E0101}')).toEqual([
+			'漢\u{E0100}',
+			'字\u{E0101}',
+		]);
+		expect(tokenizeWords('漢\u0301字')).toEqual(['漢\u0301', '字']);
+		// A keycap: a symbol, an emoji presentation selector and an enclosing mark.
+		expect(tokenizeWords('#\uFE0F\u20E3!')).toEqual(['#\uFE0F\u20E3', '!']);
 	});
 
 	it('splits Thai, Lao, Khmer and Myanmar at word boundaries, not per phrase', () => {
@@ -159,8 +177,8 @@ describe('diffWords — degenerate inputs', () => {
 	it('handles a complete replacement with no shared tokens', () => {
 		const ops = diffWords('alpha beta gamma', 'delta epsilon zeta');
 		expectWellFormed(ops, 'alpha beta gamma', 'delta epsilon zeta');
-		// Whitespace tokens are shared, so a few equal spans are expected; the
-		// point is that no source word survives.
+		// Whitespace tokens are shared (the semantic cleanup folds them into the
+		// change); the point is that no source word survives.
 		const equal_words = ops
 			.filter((op) => op.type === 'equal')
 			.map((op) => op.text)
@@ -267,6 +285,145 @@ describe('diffWords — realistic prose edit', () => {
 	});
 });
 
+describe('diffWords — semantic cleanup', () => {
+	it('reports a rewritten sentence as phrases, not alternating single words', () => {
+		const old_text = 'We will send the invoice at the start of each month.';
+		const new_text = 'Our team emails every invoice on the first day of the month.';
+		const ops = diffWords(old_text, new_text);
+		expectWellFormed(ops, old_text, new_text);
+		// Without the cleanup this is 23 ops: ten one-word changes glued by single spaces.
+		expect(ops).toEqual([
+			{ type: 'delete', text: 'We will send the' },
+			{ type: 'insert', text: 'Our team emails every' },
+			{ type: 'equal', text: ' invoice ' },
+			{ type: 'delete', text: 'at' },
+			{ type: 'insert', text: 'on' },
+			{ type: 'equal', text: ' the ' },
+			{ type: 'delete', text: 'start of each' },
+			{ type: 'insert', text: 'first day of the' },
+			{ type: 'equal', text: ' month.' },
+		]);
+		for (const op of ops) {
+			if (op.type === 'equal') expect(op.text.trim()).not.toBe('');
+		}
+	});
+
+	it('still reports a one-word change inside a long sentence as just that word', () => {
+		const old_text =
+			'The quick brown fox jumps over the lazy dog sleeping by the river bank.';
+		const new_text =
+			'The quick brown fox jumps over the sleepy dog sleeping by the river bank.';
+		const ops = diffWords(old_text, new_text);
+		expectWellFormed(ops, old_text, new_text);
+		expect(ops).toEqual([
+			{ type: 'equal', text: 'The quick brown fox jumps over the ' },
+			{ type: 'delete', text: 'lazy' },
+			{ type: 'insert', text: 'sleepy' },
+			{ type: 'equal', text: ' dog sleeping by the river bank.' },
+		]);
+	});
+
+	it('folds an equal span no longer than the changes on both sides of it', () => {
+		const ops = diffWords('alpha to omega', 'gamma to delta');
+		expect(ops).toEqual([
+			{ type: 'delete', text: 'alpha to omega' },
+			{ type: 'insert', text: 'gamma to delta' },
+		]);
+	});
+
+	it('leaves the line and token diffs alone', () => {
+		const old_tokens = ['a', ' ', 'b'];
+		const new_tokens = ['c', ' ', 'd'];
+		expect(diffTokens(old_tokens, new_tokens)).toEqual([
+			{ type: 'delete', text: 'a' },
+			{ type: 'insert', text: 'c' },
+			{ type: 'equal', text: ' ' },
+			{ type: 'delete', text: 'b' },
+			{ type: 'insert', text: 'd' },
+		]);
+		expect(
+			diffLines('a\nx\nb\n', 'c\nx\nd\n').filter((op) => op.type === 'equal'),
+		).toEqual([{ type: 'equal', text: 'x\n' }]);
+	});
+});
+
+describe('diffTokens — edit-distance guard', () => {
+	/** Random lowercase words, so unrelated words almost never collide. */
+	function randomWords(random: () => number, count: number): string[] {
+		const words: string[] = [];
+		for (let i = 0; i < count; i++) {
+			const length = 3 + Math.floor(random() * 6);
+			let word = '';
+			for (let j = 0; j < length; j++)
+				word += String.fromCharCode(97 + Math.floor(random() * 26));
+			words.push(word);
+		}
+		return words;
+	}
+
+	it('keeps a heavily edited 20,000-token document fine-grained when the guard trips', () => {
+		const random = makeRandom(0x20_2020);
+		const old_tokens = randomWords(random, 20_000);
+		const changed = old_tokens.map(() => random() < 0.2);
+		const new_tokens = old_tokens.map((token, index) =>
+			changed[index] ? `${token}x` : token,
+		);
+		const unchanged_length = old_tokens
+			.filter((_token, index) => !changed[index])
+			.reduce((total, token) => total + token.length, 0);
+
+		// About 4,000 replacements is an edit distance near 8,000, so a guard of 3,000 per
+		// direction trips at the top level, and the diff-wide budget of three such searches
+		// is enough to diff the parts fine-grained.
+		const started_at = performance.now();
+		const ops = diffTokens(old_tokens, new_tokens, { max_edit_distance: 3000 });
+		const elapsed_ms = performance.now() - started_at;
+
+		expectWellFormed(ops, old_tokens.join(''), new_tokens.join(''));
+		const equal_length = ops
+			.filter((op) => op.type === 'equal')
+			.reduce((total, op) => total + op.text.length, 0);
+		expect(equal_length).toBeGreaterThanOrEqual(unchanged_length * 0.6);
+		expect(elapsed_ms).toBeLessThan(5_000);
+	});
+
+	it('survives a guard of one on a long document without overflowing the stack', () => {
+		const random = makeRandom(0x0001);
+		const old_tokens = randomWords(random, 20_000);
+		const new_tokens = old_tokens.map((token) => (random() < 0.2 ? `${token}x` : token));
+		const ops = diffTokens(old_tokens, new_tokens, { max_edit_distance: 1 });
+		expectWellFormed(ops, old_tokens.join(''), new_tokens.join(''));
+	});
+
+	it('stops searching unrelated texts once the diff-wide budget is spent', () => {
+		// Eight-letter alphabet: two unrelated texts still share about half their tokens,
+		// so searching them to the end would find thousands of short equal spans.
+		const alphabet = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+		const old_random = makeRandom(0xa1);
+		const new_random = makeRandom(0xb2);
+		const old_tokens = Array.from(
+			{ length: 20_000 },
+			() => alphabet[Math.floor(old_random() * alphabet.length)],
+		);
+		const new_tokens = Array.from(
+			{ length: 20_000 },
+			() => alphabet[Math.floor(new_random() * alphabet.length)],
+		);
+
+		const ops = diffTokens(old_tokens, new_tokens, { max_edit_distance: 16 });
+
+		expectWellFormed(ops, old_tokens.join(''), new_tokens.join(''));
+		// The budget is a few hundred steps, which finds a handful of equal spans near the
+		// start; every region after that is one delete plus one insert. Without the budget
+		// this is about 16,000 ops.
+		expect(ops.length).toBeLessThan(100);
+		const deleted = ops.filter((op) => op.type === 'delete').map((op) => op.text.length);
+		const inserted = ops.filter((op) => op.type === 'insert').map((op) => op.text.length);
+		expect(Math.max(...deleted)).toBeGreaterThan(19_000);
+		expect(Math.max(...inserted)).toBeGreaterThan(19_000);
+	});
+});
+
 describe('diffWords — markdown structure', () => {
 	it('keeps unchanged headings and list items equal', () => {
 		const old_text = '# Notes\n\n- first item\n- second item\n- third item\n';
@@ -322,6 +479,31 @@ describe('diffWords — unicode', () => {
 		expectWellFormed(ops, old_text, new_text);
 		expect(ops.filter((op) => op.type === 'delete').map((op) => op.text)).toEqual(['👍🏽']);
 		expect(ops.filter((op) => op.type === 'insert').map((op) => op.text)).toEqual(['👍🏻']);
+	});
+
+	it('replaces a tag-sequence flag as a whole flag', () => {
+		const old_text = `cheering for ${ENGLAND} tonight`;
+		const new_text = `cheering for ${SCOTLAND} tonight`;
+		const ops = diffWords(old_text, new_text);
+		expectWellFormed(ops, old_text, new_text);
+		expect(ops).toEqual([
+			{ type: 'equal', text: 'cheering for ' },
+			{ type: 'delete', text: ENGLAND },
+			{ type: 'insert', text: SCOTLAND },
+			{ type: 'equal', text: ' tonight' },
+		]);
+	});
+
+	it('replaces a Han character with a different variation selector as a whole cluster', () => {
+		const old_text = '漢\u{E0100}字';
+		const new_text = '漢\u{E0101}字';
+		const ops = diffWords(old_text, new_text);
+		expectWellFormed(ops, old_text, new_text);
+		expect(ops).toEqual([
+			{ type: 'delete', text: '漢\u{E0100}' },
+			{ type: 'insert', text: '漢\u{E0101}' },
+			{ type: 'equal', text: '字' },
+		]);
 	});
 
 	it('handles combining marks inside words', () => {
@@ -415,7 +597,7 @@ describe('diffWords — randomized round-trip property', () => {
 	/** Reference LCS length via a naive DP table — only ever run on tiny inputs. */
 	function lcsLength(a: string[], b: string[]): number {
 		const table: number[][] = Array.from({ length: a.length + 1 }, () =>
-			new Array<number>(b.length + 1).fill(0),
+			Array.from({ length: b.length + 1 }, () => 0),
 		);
 		for (let i = 1; i <= a.length; i++) {
 			for (let j = 1; j <= b.length; j++) {
@@ -428,6 +610,8 @@ describe('diffWords — randomized round-trip property', () => {
 		return table[a.length][b.length];
 	}
 
+	// Run on the engine, not diffWords: the word diff's semantic cleanup deliberately
+	// gives up short equal spans, so its equal count is below the LCS by design.
 	it('produces a minimal edit script (matches a naive LCS reference)', () => {
 		const random = makeRandom(0xbeef_0001);
 		for (let case_index = 0; case_index < 200; case_index++) {
@@ -436,7 +620,7 @@ describe('diffWords — randomized round-trip property', () => {
 				case_index % 2 === 0 ? mutate(random, old_text) : randomText(random, 14);
 			const old_tokens = tokenizeWords(old_text);
 			const new_tokens = tokenizeWords(new_text);
-			const ops = diffWords(old_text, new_text);
+			const ops = diffTokens(old_tokens, new_tokens);
 			expectWellFormed(ops, old_text, new_text);
 
 			const equal_tokens = ops
