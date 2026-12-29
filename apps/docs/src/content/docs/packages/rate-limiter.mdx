@@ -18,8 +18,12 @@ runtime dependencies — it only imports `cloudflare:workers`.
 - **Native DO RPC** — `consumeIfAllowed()`, `consume()`, `check()`, `getStatus()`, `setOptions()`,
   `reset()` called directly, no fetch handlers.
 - **Header-ready status** — `getStatus()` returns `remaining`, `limit`, and `reset_in_ms`.
-- **In-memory only** — state isn't persisted; limits reset if the DO is evicted (ideal for rate
-  limiting — no storage latency, transient state is fine).
+- **Survives eviction and deploys** — a bucket whose full refill takes longer than a minute
+  (`max_tokens * refill_every_seconds > 60`) is written to Durable Object storage on each
+  `consume()` that changes it, so an evicted or redeployed limiter does not hand out a fresh budget.
+  Faster limits are full again before an eviction could reset them, so they stay in memory and cost
+  no storage. A Durable Object alarm deletes stored buckets once they are full again, including ones
+  whose key never comes back.
 
 ## Install
 

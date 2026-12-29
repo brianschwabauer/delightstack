@@ -30,10 +30,50 @@ interface TokenBucket {
 	last_refill: number;
 }
 
+/** A token bucket as written to storage */
+interface StoredBucket extends TokenBucket {
+	/** When the bucket will be full again, under the options in effect when it was written */
+	full_at: number;
+}
+
 /** Options with every field resolved */
 interface BucketOptions {
 	max_tokens: number;
 	refill_every_seconds: number;
+}
+
+/**
+ * A bucket is written to storage only when a full refill takes longer than this
+ * many seconds. A Durable Object is evicted after about a minute idle, so a
+ * bucket that refills completely within that time is full again before an
+ * eviction could reset it: storing it would cost a billed write per request
+ * and buy nothing.
+ */
+const PERSIST_MIN_REFILL_SECONDS = 60;
+
+/**
+ * The cleanup alarm is never set sooner than this, so a limiter that writes
+ * many buckets cleans them up in batches instead of waking for each one.
+ */
+const MIN_ALARM_DELAY_MS = 60_000;
+
+const STORAGE_PREFIX = 'bucket:';
+
+/** The Durable Object storage key a bucket is persisted under */
+function storageKey(key: string) {
+	return `${STORAGE_PREFIX}${key}`;
+}
+
+/** Whether buckets under these options are written to storage */
+function isPersisted({ max_tokens, refill_every_seconds }: BucketOptions) {
+	return max_tokens * refill_every_seconds > PERSIST_MIN_REFILL_SECONDS;
+}
+
+function assertValidCost(cost: number) {
+	// A NaN cost would poison the bucket and a negative one would refill it
+	if (!Number.isFinite(cost) || cost < 0) {
+		throw new RangeError(`Rate limiter cost must be a non-negative number, got ${cost}`);
+	}
 }
 
 /**
@@ -86,7 +126,10 @@ export function rateLimitKey(ip: string): string {
  * A Durable Object that implements a rate limiter using a 'token bucket' algorithm.
  * A bucket is filled at a constant rate and can hold a maximum number of tokens.
  * Each request consumes a token (cost), and requests are rejected if the bucket is empty.
- * State is held in-memory only — when the Durable Object is evicted, all buckets reset.
+ * Buckets are kept in memory. A bucket whose full refill takes longer than a minute
+ * is also written to Durable Object storage on every change, so it survives eviction
+ * and deploys; it is read back the first time its key is used after a cold start, and
+ * an alarm deletes stored buckets once they are full again.
  *
  * Options can be passed per call (and are then remembered for that key), so
  * different usage patterns can share one instance without overwriting each
@@ -107,8 +150,14 @@ export class RateLimiterServer extends DurableObject {
 	/** The rate at which the bucket refills (adds one token every X seconds) */
 	private refill_every_seconds = 10;
 
-	/** In-memory storage for token buckets (intentionally not persisted) */
+	/** Working copy of the token buckets; storage holds the persisted ones too */
 	private buckets = new Map<string, TokenBucket>();
+
+	/** Keys already read from storage since this instance started, bucket or not */
+	private loaded_keys = new Set<string>();
+
+	/** Whether a cleanup alarm is pending; undefined until read after a cold start */
+	private alarm_pending: boolean | undefined;
 
 	/** Options last passed for each key (keys without an entry use the instance default) */
 	private key_options = new Map<string, BucketOptions>();
@@ -151,13 +200,34 @@ export class RateLimiterServer extends DurableObject {
 		);
 	}
 
+	/**
+	 * Reads a key's bucket from storage the first time the key is used after a
+	 * cold start, if its options are ones that persist. A stored bucket that is
+	 * already full again is deleted instead of loaded.
+	 */
+	private async load(
+		key: string,
+		options: RateLimiterOptions | undefined,
+	): Promise<void> {
+		if (this.buckets.has(key) || this.loaded_keys.has(key)) return;
+		if (!isPersisted(this.optionsFor(key, options))) return;
+		const stored = await this.ctx.storage.get<StoredBucket>(storageKey(key));
+		// Another call loaded or created the bucket while this read was pending;
+		// its state is newer than this read
+		if (this.buckets.has(key) || this.loaded_keys.has(key)) return;
+		this.loaded_keys.add(key);
+		if (!stored) return;
+		if (stored.full_at <= Date.now()) {
+			await this.ctx.storage.delete(storageKey(key));
+			return;
+		}
+		this.buckets.set(key, { count: stored.count, last_refill: stored.last_refill });
+	}
+
 	/** Returns true if there are at least `cost` tokens available in the bucket for the given key */
-	check(key: string, cost: number, options?: RateLimiterOptions): boolean {
-		// A NaN cost would poison the bucket and a negative one would refill it
-		if (!Number.isFinite(cost) || cost < 0)
-			throw new RangeError(
-				`Rate limiter cost must be a non-negative number, got ${cost}`,
-			);
+	async check(key: string, cost: number, options?: RateLimiterOptions): Promise<boolean> {
+		assertValidCost(cost);
+		await this.load(key, options);
 		const { max_tokens, refill_every_seconds } = this.optionsFor(key, options);
 		const bucket = this.buckets.get(key);
 		if (!bucket) return cost <= max_tokens;
@@ -178,52 +248,58 @@ export class RateLimiterServer extends DurableObject {
 	 * Occasionally evicts buckets that have fully refilled — a full bucket is
 	 * indistinguishable from no bucket, so this bounds memory on long-lived
 	 * Durable Objects that see many unique keys (e.g. rotating IPs).
+	 * @returns the persisted keys whose buckets were removed, to delete from storage
 	 */
-	private maybeSweep(now: number) {
+	private maybeSweep(now: number): string[] {
 		this.ops_since_sweep += 1;
 		if (
 			this.ops_since_sweep < 1000 &&
 			this.buckets.size < 10_000 &&
-			this.key_options.size < 10_000
+			this.key_options.size < 10_000 &&
+			this.loaded_keys.size < 10_000
 		) {
-			return;
+			return [];
 		}
 		this.ops_since_sweep = 0;
+		const swept: string[] = [];
 		for (const [key, bucket] of this.buckets) {
-			const { max_tokens, refill_every_seconds } = this.optionsFor(key, undefined);
+			const key_options = this.optionsFor(key, undefined);
+			const { max_tokens, refill_every_seconds } = key_options;
 			const refills = Math.floor(
 				(now - bucket.last_refill) / (refill_every_seconds * 1000),
 			);
-			if (bucket.count + refills >= max_tokens) this.buckets.delete(key);
+			if (bucket.count + refills >= max_tokens) {
+				this.buckets.delete(key);
+				if (isPersisted(key_options)) swept.push(key);
+			}
 		}
 		// A key without a bucket is full; callers that pass options per call
 		// get them back on their next call
 		for (const key of this.key_options.keys()) {
 			if (!this.buckets.has(key)) this.key_options.delete(key);
 		}
+		// Keys with a bucket count as loaded anyway; the rest are read again
+		// (and found empty) if they come back
+		this.loaded_keys.clear();
+		return swept;
 	}
 
 	/**
-	 * Consumes `cost` tokens from the bucket for the given key.
-	 * @returns true if the tokens were consumed, false if there were not enough tokens
+	 * Takes `cost` tokens from the in-memory bucket. Synchronous, so nothing
+	 * can run between reading the bucket and updating it.
 	 */
-	consume(key: string, cost: number, options?: RateLimiterOptions): boolean {
-		// A NaN cost would poison the bucket and a negative one would refill it
-		if (!Number.isFinite(cost) || cost < 0)
-			throw new RangeError(
-				`Rate limiter cost must be a non-negative number, got ${cost}`,
-			);
+	private take(key: string, cost: number, options: RateLimiterOptions | undefined) {
 		// Sweep first, so it cannot drop this key's bucket or options mid-call
 		const now = Date.now();
-		this.maybeSweep(now);
+		const swept = this.maybeSweep(now);
 		const { max_tokens, refill_every_seconds } = this.optionsFor(key, options);
 		let bucket = this.buckets.get(key);
 
 		if (!bucket) {
-			if (cost > max_tokens) return false;
+			if (cost > max_tokens) return { allowed: false, changed: false, swept };
 			bucket = { count: max_tokens - cost, last_refill: now };
 			this.buckets.set(key, bucket);
-			return true;
+			return { allowed: true, changed: true, swept };
 		}
 
 		const refill_interval_ms = refill_every_seconds * 1000;
@@ -233,9 +309,111 @@ export class RateLimiterServer extends DurableObject {
 			bucket.last_refill += refills * refill_interval_ms;
 		}
 
-		if (bucket.count < cost) return false;
+		if (bucket.count < cost) return { allowed: false, changed: refills > 0, swept };
 		bucket.count -= cost;
-		return true;
+		return { allowed: true, changed: refills > 0 || cost > 0, swept };
+	}
+
+	/**
+	 * Deletes the swept buckets from storage, then writes the key's bucket if it
+	 * changed and its options persist, and makes sure a cleanup alarm is pending.
+	 * Storage applies them in call order, so a key that was swept and then
+	 * recreated by this call ends up stored.
+	 */
+	private async persist(key: string, changed: boolean, swept: string[]): Promise<void> {
+		const writes: Promise<unknown>[] = swept.map((swept_key) =>
+			this.ctx.storage.delete(storageKey(swept_key)),
+		);
+		const bucket = this.buckets.get(key);
+		const { max_tokens, refill_every_seconds } = this.optionsFor(key, undefined);
+		if (changed && bucket && isPersisted({ max_tokens, refill_every_seconds })) {
+			const full_at =
+				bucket.last_refill + (max_tokens - bucket.count) * refill_every_seconds * 1000;
+			writes.push(
+				this.ctx.storage.put<StoredBucket>(storageKey(key), {
+					count: bucket.count,
+					last_refill: bucket.last_refill,
+					full_at,
+				}),
+				this.armAlarm(full_at),
+			);
+		}
+		await Promise.all(writes);
+	}
+
+	/** Sets the cleanup alarm for `full_at` unless one is already pending */
+	private async armAlarm(full_at: number): Promise<void> {
+		if (this.alarm_pending === undefined) {
+			const pending = (await this.ctx.storage.getAlarm()) !== null;
+			// A concurrent call may have read it, or set one, in the meantime
+			this.alarm_pending ??= pending;
+		}
+		if (this.alarm_pending) return;
+		this.alarm_pending = true;
+		await this.ctx.storage.setAlarm(Math.max(full_at, Date.now() + MIN_ALARM_DELAY_MS));
+	}
+
+	/**
+	 * Deletes every stored bucket that is full again, in memory too, and
+	 * re-arms for the earliest one still refilling. This is what removes
+	 * buckets for keys that never come back after an eviction.
+	 */
+	async alarm(): Promise<void> {
+		// The alarm that is running no longer counts as pending
+		this.alarm_pending = false;
+		const now = Date.now();
+		let earliest_full_at = Number.POSITIVE_INFINITY;
+		let start_after: string | undefined;
+		for (;;) {
+			const page = await this.ctx.storage.list<StoredBucket>({
+				prefix: STORAGE_PREFIX,
+				limit: 1000,
+				startAfter: start_after,
+			});
+			const deletes: Promise<boolean>[] = [];
+			for (const [storage_key, stored] of page) {
+				start_after = storage_key;
+				if (stored.full_at > now) {
+					earliest_full_at = Math.min(earliest_full_at, stored.full_at);
+					continue;
+				}
+				deletes.push(this.ctx.storage.delete(storage_key));
+				const key = storage_key.slice(STORAGE_PREFIX.length);
+				const bucket = this.buckets.get(key);
+				// A bucket that differs from its stored copy changed without being
+				// written (its options no longer persist), so memory is newer
+				if (
+					bucket &&
+					bucket.count === stored.count &&
+					bucket.last_refill === stored.last_refill
+				) {
+					this.buckets.delete(key);
+				}
+			}
+			await Promise.all(deletes);
+			if (page.size < 1000) break;
+		}
+		if (earliest_full_at === Number.POSITIVE_INFINITY) return;
+		this.alarm_pending = true;
+		await this.ctx.storage.setAlarm(
+			Math.max(earliest_full_at, Date.now() + MIN_ALARM_DELAY_MS),
+		);
+	}
+
+	/**
+	 * Consumes `cost` tokens from the bucket for the given key.
+	 * @returns true if the tokens were consumed, false if there were not enough tokens
+	 */
+	async consume(
+		key: string,
+		cost: number,
+		options?: RateLimiterOptions,
+	): Promise<boolean> {
+		assertValidCost(cost);
+		await this.load(key, options);
+		const { allowed, changed, swept } = this.take(key, cost, options);
+		await this.persist(key, changed, swept);
+		return allowed;
 	}
 
 	/**
@@ -244,17 +422,29 @@ export class RateLimiterServer extends DurableObject {
 	 * limits: consume before every attempt, so parallel attempts cannot all
 	 * pass a `check()` before any of them is counted.
 	 */
-	consumeIfAllowed(
+	async consumeIfAllowed(
 		key: string,
 		cost = 1,
 		options?: RateLimiterOptions,
-	): RateLimiterResult {
-		const allowed = this.consume(key, cost, options);
-		return { allowed, ...this.getStatus(key) };
+	): Promise<RateLimiterResult> {
+		assertValidCost(cost);
+		await this.load(key, options);
+		const { allowed, changed, swept } = this.take(key, cost, options);
+		const status = this.statusOf(key, undefined);
+		await this.persist(key, changed, swept);
+		return { allowed, ...status };
 	}
 
 	/** Returns the current status of a rate limit bucket */
-	getStatus(key: string, options?: RateLimiterOptions): RateLimiterStatus {
+	async getStatus(key: string, options?: RateLimiterOptions): Promise<RateLimiterStatus> {
+		await this.load(key, options);
+		return this.statusOf(key, options);
+	}
+
+	private statusOf(
+		key: string,
+		options: RateLimiterOptions | undefined,
+	): RateLimiterStatus {
 		const { max_tokens, refill_every_seconds } = this.optionsFor(key, options);
 		const bucket = this.buckets.get(key);
 		const now = Date.now();
@@ -277,7 +467,9 @@ export class RateLimiterServer extends DurableObject {
 	}
 
 	/** Resets a rate limit bucket, restoring it to full capacity on next access */
-	reset(key: string): void {
+	async reset(key: string): Promise<void> {
 		this.buckets.delete(key);
+		this.loaded_keys.add(key);
+		await this.ctx.storage.delete(storageKey(key));
 	}
 }

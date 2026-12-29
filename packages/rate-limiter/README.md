@@ -8,7 +8,7 @@ Token bucket rate limiter for Cloudflare Workers, implemented as a Durable Objec
 - **Key-based tracking** -- Each Durable Object instance manages multiple independent buckets by key, so you can rate limit different actions (login, API calls, uploads) separately within the same limiter.
 - **Native DO RPC** -- All methods are called directly via Durable Object RPC. No fetch handlers, no serialization boilerplate.
 - **Status for response headers** -- `getStatus()` returns `remaining`, `limit`, and `reset_in_ms`, ready to populate `X-RateLimit-*` headers.
-- **In-memory only** -- Bucket state is intentionally not persisted. When the Durable Object is evicted from memory, all limits reset. This is appropriate for rate limiting because transient state is acceptable -- a brief reset after eviction is far better than the complexity and latency of durable storage.
+- **Survives eviction and deploys** -- Limits whose full refill takes longer than a minute are written to Durable Object storage, so an idle eviction or a deploy does not hand out a fresh budget. Faster limits stay in memory and cost no storage.
 - **Zero dependencies** -- Only imports `cloudflare:workers`. No external packages.
 
 ## Architecture
@@ -151,7 +151,7 @@ Sets the instance default, used for keys that never receive options per call. On
 await limiter.setOptions({ max_tokens: 100, refill_every_seconds: 0.6 });
 ```
 
-### `consumeIfAllowed(key: string, cost = 1, options?: RateLimiterOptions): RateLimiterResult`
+### `consumeIfAllowed(key: string, cost = 1, options?: RateLimiterOptions): Promise<RateLimiterResult>`
 
 Consumes `cost` tokens if the bucket has them, and returns the outcome together with the bucket's status in one RPC. Nothing is consumed when `allowed` is `false`. Use this for login-style limits: because the check and the consume happen in one call, parallel attempts cannot all pass a check before any of them is counted.
 
@@ -171,7 +171,7 @@ if (!result.allowed) {
 }
 ```
 
-### `check(key: string, cost: number, options?: RateLimiterOptions): boolean`
+### `check(key: string, cost: number, options?: RateLimiterOptions): Promise<boolean>`
 
 Returns `true` if the bucket has at least `cost` tokens available. Does **not** consume any tokens. Use this when you want to inspect the limit without affecting it. A `check()` followed by a separate `consume()` is two RPCs, and other requests can run in between; use `consumeIfAllowed()` to enforce a limit.
 
@@ -179,7 +179,7 @@ Returns `true` if the bucket has at least `cost` tokens available. Does **not** 
 const can_proceed = await limiter.check('export', 1, options);
 ```
 
-### `consume(key: string, cost: number, options?: RateLimiterOptions): boolean`
+### `consume(key: string, cost: number, options?: RateLimiterOptions): Promise<boolean>`
 
 Attempts to consume `cost` tokens from the bucket. Returns `true` if the tokens were consumed, `false` if there were not enough tokens (no tokens are consumed on failure).
 
@@ -190,7 +190,7 @@ if (!allowed) {
 }
 ```
 
-### `getStatus(key: string, options?: RateLimiterOptions): RateLimiterStatus`
+### `getStatus(key: string, options?: RateLimiterOptions): Promise<RateLimiterStatus>`
 
 Returns the current state of a bucket. Useful for populating rate-limit response headers.
 
@@ -212,9 +212,9 @@ response.headers.set('X-RateLimit-Remaining', String(status.remaining));
 response.headers.set('X-RateLimit-Reset', String(Math.ceil(status.reset_in_ms / 1000)));
 ```
 
-### `reset(key: string): void`
+### `reset(key: string): Promise<void>`
 
-Clears a bucket, restoring it to full capacity on the next access. Useful for unlocking a user after a password reset or admin action.
+Clears a bucket, in memory and in storage, restoring it to full capacity on the next access. Useful for unlocking a user after a password reset or admin action.
 
 ```typescript
 await limiter.reset('login');
@@ -291,13 +291,18 @@ await limiter.consumeIfAllowed('api', 10, options); // Bulk operation: 10 tokens
 
 ## Design Decisions
 
-### Why in-memory only (no persistence)
+### Why buckets are persisted
 
-Rate limiting is inherently temporal. Persisting bucket state to SQLite would add write latency on every request and create unnecessary I/O for data that is meant to expire. When a Durable Object is evicted (typically after 30-60 seconds of inactivity), all limits reset. This is acceptable because:
+A Durable Object is evicted after 30-60 seconds without requests, and on every deploy. If buckets lived only in memory, each eviction would reset every limit: with the login example above (5 attempts, one more every 5 minutes), an attacker could make 5 attempts, wait a minute for the eviction, and make 5 more.
 
-- If traffic stops long enough for eviction, the user has effectively waited out their rate limit anyway.
-- Cold-start penalty is negligible (~1-2ms for DO instantiation).
-- The simplicity of in-memory state eliminates an entire class of bugs around stale/corrupt persisted counters.
+So a slow bucket's `{ count, last_refill, full_at }` is written to the Durable Object's storage with the key-value API (`ctx.storage.get` / `put` / `delete` / `list`) and an alarm, which work for SQLite-backed and older Durable Object classes alike, so no migration is needed. `full_at` is when the bucket will be full again, worked out from the options in effect when it is written. The in-memory map stays the working copy:
+
+- **Only slow limits are stored:** a bucket is persisted only when its full refill takes longer than 60 seconds (`max_tokens * refill_every_seconds > 60`, with the options in effect for that key). A faster bucket is full again before an eviction could reset it, so storing it would cost a billed write per request and buy nothing. Those buckets stay in memory only: no reads, no writes, no stored entry. The login example (5 per 300 s) is stored; the 100-per-minute API example (`refill_every_seconds: 0.6`) refills in exactly 60 seconds and is not.
+- **Writes:** one storage write per `consume()` or `consumeIfAllowed()` that changes a stored bucket. A refused call that refills nothing writes nothing. `check()` and `getStatus()` never write.
+- **Reads:** the first call for a key after a cold start reads its bucket from storage; later calls use memory. A stored bucket whose `full_at` has passed is full, so it is deleted instead of loaded.
+- **Cleanup:** a full bucket is the same as no bucket. The periodic in-memory sweep drops full buckets and deletes their stored entries, but a key that never comes back after an eviction (one visitor's IP) is never in memory again, so the Durable Object alarm cleans up storage. When a bucket is written and no alarm is pending, one is set for that bucket's `full_at`. When it fires, it deletes every stored bucket whose `full_at` has passed and re-arms for the earliest one still refilling. The alarm is never set sooner than 60 seconds ahead, so cleanup runs in batches.
+
+Options passed per call and `setOptions()` defaults are not persisted. After a cold start, a key uses whatever options its next call passes, which is why every call should pass them.
 
 ### Why token bucket (not sliding window or fixed window)
 
@@ -305,7 +310,7 @@ Token bucket allows bursts up to the bucket capacity while maintaining a long-te
 
 ### Why lazy refill calculation (not timers)
 
-Tokens are not refilled in real-time. Instead, on each `check()` or `consume()` call, the elapsed time since `last_refill` is used to calculate how many tokens should have been added. This is mathematically equivalent to real-time refilling but avoids background timers, alarm scheduling, or periodic wake-ups. The DO can sleep freely and compute the correct state on demand.
+Tokens are not refilled in real-time. Instead, on each `check()` or `consume()` call, the elapsed time since `last_refill` is used to calculate how many tokens should have been added. This is mathematically equivalent to real-time refilling but needs no timer per bucket. The DO can sleep freely and compute the correct state on demand. Its one alarm only deletes stored buckets that are full again; it plays no part in refilling.
 
 ### Why one DO per identity (not one global DO)
 
