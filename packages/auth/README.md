@@ -439,7 +439,7 @@ All properties are reactive via `$state`/`$derived` runes:
 | `preferences` | `Record<string, unknown>`                | User preferences (persists across signouts) |
 | `org_state`   | `Record<string, unknown>`                | Per-org state (cache-only)                  |
 
-The client never holds the raw session token: it lives only in the HttpOnly cookie, so script on the page (an XSS included) can't read it. `auth_client_data` and `toJSON()` carry the decoded `session`, not the token. Sign-in methods still return `jwt` from the route response for callers that need it; the client doesn't keep it.
+The client never holds the raw session token: it lives only in the HttpOnly cookie, so script on the page (an XSS included) can't read it. `auth_client_data` and `toJSON()` carry the decoded `session`, not the token. The routes put `jwt` in their JSON only with `session.return_token: true`, meant for native clients that send it as a `Bearer` header.
 
 ### API Methods
 
