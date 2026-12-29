@@ -12,7 +12,7 @@ Cloudflare Container-based image processing for Cloudflare Workers. Upload an im
 - **Watermarks** -- Text or image overlays with repeat/center/corner layouts, opacity, rotation, and gap control
 - **Special format handling** -- SVG sanitization and rendering, animated GIF/WebP preservation, first-frame stills
 - **CDN serving** -- SvelteKit hook with ETag/304, immutable caching, an image-only content-type allow-list, and SVG 404 placeholder
-- **Svelte 5 component** -- Three-tier progressive loading with background color, ThumbHash blur-up, and smooth fade
+- **Display props** -- `toImageProps()` feeds `<Image>` from `@delightstack/components` its background color, ThumbHash blur-up and `srcset`
 - **Two integration modes** -- Async database-backed processing (Mode 1) or synchronous standalone calls (Mode 2)
 
 ## Architecture
@@ -56,7 +56,7 @@ The package has two halves: **worker-side code** (runs in your Cloudflare Worker
 
 **Why a Container DO wrapping the container?** The Container DO manages the lifecycle -- it boots the container on first request and provides a stable RPC interface. It also pre-fetches watermark images from R2 before sending them to the container (which has no network access).
 
-**Why alarms for async processing?** Durable Object alarms are durable timers that survive Worker restarts. When you upload an image, the DO schedules an alarm, stores processing options in SQLite, and returns immediately. The alarm fires, processes the image, and updates the database record. If processing fails, the alarm retries with exponential backoff. This is simpler and more reliable than queues or external job systems -- no extra infrastructure, no delivery guarantees to worry about, and the retry logic lives right next to the data.
+**Why alarms for async processing?** Durable Object alarms are durable timers that survive Worker restarts. When you upload an image, the DO schedules an alarm, stores processing options in SQLite, and returns immediately. The alarm fires, processes the image, and updates the database record. If processing fails for a reason other than the file itself, the picture is tried again 10 s later, then after 20 s, 40 s and 80 s, five attempts in all, so a container that is restarting or being rolled out has time to come back. This is simpler and more reliable than queues or external job systems -- no extra infrastructure, no delivery guarantees to worry about, and the retry logic lives right next to the data.
 
 **Why multipart/mixed responses?** The container needs to return JSON metadata alongside multiple binary image variants in a single HTTP response. Multipart/mixed avoids base64-encoding overhead and lets us stream binary data directly. The worker-side code parses the boundary-delimited parts and uploads each variant to R2.
 
@@ -97,26 +97,30 @@ bucket_name = "my-media"
 **3. Wire into your database Durable Object:**
 
 ```typescript
-import { DatabaseServer } from '@delightstack/database';
-import {
-	ImageProcessorContainer,
-	imageProcessing,
-	defineImageTable,
-} from '@delightstack/images';
+// Worker entry point
+import { DatabaseServer } from '@delightstack/database/worker';
+import { imageProcessing, defineImageTable } from '@delightstack/images';
+import { ImageProcessorContainer } from '@delightstack/images/worker';
 
+// Re-export the Container Durable Object so wrangler finds it
 export { ImageProcessorContainer };
 
-export class AppDatabase extends DatabaseServer<typeof dbConfig> {
-	readonly images = imageProcessing(this, {
-		container: () => this.env.IMAGE_PROCESSOR,
-		bucket: () => this.env.MEDIA_BUCKET,
-	});
+const tables = { image: defineImageTable() /* , ...your other tables */ };
 
-	async alarm() {
-		await this.images.processAlarm();
+export class AppDatabase extends DatabaseServer<typeof tables> {
+	readonly images;
+
+	constructor(ctx: DurableObjectState, env: Env) {
+		super(tables, () => undefined /* or your WebSocket DO */, ctx, env);
+		this.images = imageProcessing(this, {
+			container: () => env.IMAGE_PROCESSOR,
+			bucket: () => env.MEDIA_BUCKET,
+		});
 	}
 }
 ```
+
+`ImageProcessorContainer` comes from `@delightstack/images/worker`, because it needs `cloudflare:workers`; the main entry only exports its type, so SvelteKit code can import `@delightstack/images` safely. Don't override `alarm()`: `imageProcessing()` registers its own handler with `DatabaseServer`, whose `alarm()` runs every registered handler. A subclass that does override `alarm()` must call `super.alarm()`, or uploads (and the database's own alarm work) stop running.
 
 **4. Upload in your worker (or sveltekit app):**
 
@@ -146,7 +150,6 @@ The `original` variant is public to anyone with the image ID. Metadata extracted
 imageProcessing(this, {
 	container: () => env.IMAGE_PROCESSOR,
 	bucket: () => env.MEDIA_BUCKET,
-	storage: ctx.storage,
 	concurrency: 5, // with max_instances = 5
 });
 ```
@@ -165,14 +168,15 @@ const imageHandle = createImageHandle({
 export const handle = sequence(imageHandle, ...otherHandles);
 ```
 
-**6. Display with the Svelte component:**
+**6. Display with `<Image>` from `@delightstack/components`:**
 
 ```svelte
 <script>
-	import Image from '@delightstack/images/component';
+	import { Image } from '@delightstack/components/media';
+	import { toImageProps } from '@delightstack/images';
 </script>
 
-<Image image={photo} />
+<Image {...toImageProps(photo)} />
 ```
 
 ### Mode 1 processing flow
@@ -197,10 +201,11 @@ processAlarm()
   ├── 6. Upload each variant to R2 (parallel)
   ├── 7. Delete the raw upload
   ├── 8. Update database record with all metadata, status 'processed'
-  └── 9. If more pending images exist, schedule another alarm
+  └── 9. Arm the alarm again: now if more pending images are due, or for when
+         the soonest failed one may be tried again
 ```
 
-An image that can't be processed because of the file itself (`FILE_TOO_LARGE`, `DIMENSIONS_TOO_LARGE`, `UNSUPPORTED_FORMAT`, `TOO_MANY_FRAMES`, `CORRUPTED_FILE`, `SVG_MALICIOUS`) is marked `failed` on the first attempt and its raw upload is deleted. Any other failure (container unavailable, timeout) is tried up to 5 times; after the last one the raw upload is kept and `retry(id)` starts a fresh set of attempts; `retry()` throws `FILE_NOT_FOUND` once the upload is gone.
+An image that can't be processed because of the file itself (`FILE_TOO_LARGE`, `DIMENSIONS_TOO_LARGE`, `UNSUPPORTED_FORMAT`, `TOO_MANY_FRAMES`, `CORRUPTED_FILE`, `SVG_MALICIOUS`) is marked `failed` on the first attempt and its raw upload is deleted. Any other failure (container unavailable, timeout) goes back to `pending` and waits before its next try: 10 s after the first failure, then 20 s, 40 s and 80 s. The alarm is armed for the end of the wait, never later than an alarm something else already set. After the fifth failure the record is `failed` and the raw upload is kept: `retry(id)` starts a fresh set of attempts at once, and throws `FILE_NOT_FOUND` once the upload is gone.
 
 Uploads stored by earlier versions at `{prefix}/{id}/original` that are still pending are read from there.
 
@@ -209,7 +214,8 @@ Uploads stored by earlier versions at `{prefix}/{id}/original` that are still pe
 Synchronous processing for one-off jobs where you don't need database tracking:
 
 ```typescript
-import { ImageProcessorContainer, processImage } from '@delightstack/images';
+import { processImage } from '@delightstack/images';
+import { ImageProcessorContainer } from '@delightstack/images/worker';
 
 export { ImageProcessorContainer };
 
@@ -219,8 +225,10 @@ const result = await processImage(env.IMAGE_PROCESSOR, {
 });
 // result.metadata   → dimensions, EXIF, colors, etc.
 // result.thumbhash  → "3OcRJYB4d3h/iIeHeEh3eIhw+j2w"
-// result.variants   → [{ name: 'default', key: 'images/.../default', ... }]
+// result.variants   → [{ name: 'default', key: 'uploads/photo/default', ... }]
 ```
+
+Variants go in a folder named after the input key without its extension: `uploads/photo.jpg` writes `uploads/photo/default`, `uploads/photo/thumbnail` and `uploads/photo/original`, so files in the same folder never overwrite each other's variants. `keep_original: false` deletes the input key once the variants are written.
 
 ## CDN Hook
 
@@ -251,54 +259,29 @@ The 404 placeholder uses `Cache-Control: no-cache` so the browser retries once p
 
 When R2 or your `bucket()` function throws, the answer is JSON with `Cache-Control: no-store`. A 4xx keeps its message; from 500 up the browser gets a fixed sentence and the error itself goes to the server log.
 
-## Image Component
+## Displaying images
 
-The Svelte 5 component provides three-tier progressive loading:
-
-```
-1. Background color (immediate, CSS only, no JS needed)
-   └── Uses image.background_color as oklch() CSS value
-   └── Prevents white flash, matches the image's dominant color
-
-2. ThumbHash placeholder (SSR or after hydration)
-   └── ssr_placeholder=true  → decoded on server, in initial HTML
-   └── ssr_placeholder=false → decoded on client after JS loads
-   └── ~32x32 blurred preview, preserves aspect ratio
-
-3. Full image (after browser fetches the best srcset variant)
-   └── 300ms opacity fade from placeholder to loaded image
-   └── Cached images skip the fade (detected via img.complete)
-```
+This package has no component of its own. `toImageProps(record)` turns an image record into props for `<Image>` from `@delightstack/components`: its background color, ThumbHash, alt text, dimensions, and a `srcset` of every variant except `original` and watermarked ones. `<Image>` shows the background color first, then the ThumbHash blur, then fades in the picture.
 
 ```svelte
 <script>
-  import Image from '@delightstack/images/component';
+	import { Image } from '@delightstack/components/media';
+	import { imageURL, toImageProps } from '@delightstack/images';
 </script>
 
-<!-- Hero: SSR placeholder, eager load, no flash -->
-<Image image={hero} alt="Welcome" ssr_placeholder loading="eager" />
-
-<!-- Grid: lazy load with responsive sizes -->
+<!-- Grid: responsive sizes pick the best variant -->
 {#each photos as photo}
-  <Image image={photo} sizes="(max-width: 768px) 50vw, 33vw" />
+	<Image {...toImageProps(photo)} sizes="(max-width: 768px) 50vw, 33vw" />
 {/each}
 
-<!-- Avatar: cover fit -->
-<div style="width: 48px; height: 48px; border-radius: 50%; overflow: hidden;">
-  <Image image={user.avatar} alt={user.name} />
-</div>
-
-<!-- Building URLs outside the component -->
-<script>
-  import { imageURL, decodeThumbHash } from '@delightstack/images';
-</script>
+<!-- Building URLs yourself -->
 <svelte:head>
-  <meta property="og:image" content={imageURL(image.id, 'default')} />
+	<meta property="og:image" content={imageURL(image.id, 'default')} />
 </svelte:head>
 <a href={imageURL(image.id, 'original')} download>Download original</a>
 ```
 
-The component automatically builds a `srcset` from all non-original, non-watermarked variants and uses the `sizes` prop to let the browser pick the best one. Error recovery retries up to 3 times with exponential backoff (1s, 4s, 9s).
+Pass `{ cdn_prefix }` as the second argument when the CDN hook serves another path than `/cdn/image`. `decodeThumbHash(hash)` turns a ThumbHash into a `data:image/png` URL, on the server too.
 
 ## Processing Pipeline
 
@@ -322,6 +305,7 @@ Input file
   └─── Image (JPEG, PNG, WebP, AVIF, GIF, TIFF)
        │
        ├── Extract metadata (Sharp: dimensions, orientation, EXIF, GPS, ICC)
+       ├── Turn a still upright once (EXIF orientation), so every step below sees it as shown
        ├── Extract colors (1x1 resize → background OKLCH, node-vibrant → accent OKLCH)
        ├── Generate ThumbHash (resize to ≤100px, 4-channel RGBA)
        │
@@ -397,7 +381,6 @@ variants: [
 | File size (images)     | 50 MB              |
 | File size (camera RAW) | 100 MB             |
 | File size (SVG)        | 5 MB               |
-| File size (PDF)        | 50 MB              |
 | Pixel dimensions       | 256 megapixels max |
 | Single side            | 32,768px max       |
 
@@ -442,14 +425,15 @@ The database DO handles your app's business logic. The container DO manages a Do
 
 | Export                    | Import                           | Description                                                                                         |
 | ------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `ImageProcessorContainer` | `@delightstack/images`           | Container DO class -- re-export from your worker                                                    |
+| `ImageProcessorContainer` | `@delightstack/images/worker`    | Container DO class -- re-export from your worker (the main entry exports only its type)             |
 | `processImage()`          | `@delightstack/images`           | Standalone synchronous processing (Mode 2)                                                          |
 | `imageProcessing()`       | `@delightstack/images`           | Database integration factory (Mode 1) with `upload`, `delete`, `retry`, `getStatus`, `processAlarm` |
 | `defineImageTable()`      | `@delightstack/images`           | Database schema helper for `@delightstack/database`                                                 |
 | `createImageHandle()`     | `@delightstack/images`           | SvelteKit server hook for serving images from R2                                                    |
 | `decodeThumbHash()`       | `@delightstack/images`           | Decode base64 thumbhash to `data:image/png` URL (works server-side)                                 |
 | `imageURL()`              | `@delightstack/images`           | Build CDN URLs: `imageURL(id, variant?, prefix?)`                                                   |
-| `Image`                   | `@delightstack/images/component` | Svelte 5 progressive-loading component                                                              |
+| `toImageProps()`          | `@delightstack/images`           | Props for `<Image>` from `@delightstack/components`: `toImageProps(record, { cdn_prefix? })`        |
+| `createError()`           | `@delightstack/images`           | A `DelightError` for an image error code, with its status and message                               |
 
 All types are also exported from the main entry point (`ErrorCode`, `WatermarkConfig`, `VariantConfig`, `ProcessImageOptions`, `UploadOptions`, `ImageMetadata`, `OutputVariant`, `ProcessImageResult`, `ImageRecord`, `CreateImageHandleOptions`, `ImageProcessingOptions`, etc.).
 
@@ -463,21 +447,21 @@ packages/images/
 ├── src/                        # Worker-side code (imported by consuming apps)
 │   ├── index.ts                # Public API re-exports
 │   ├── types.ts                # All TypeScript types and interfaces
-│   ├── errors.ts               # ImageProcessorError, ValidationError, ProcessingError
+│   ├── errors.ts               # createError(): a DelightError for each image error code
 │   ├── container.ts            # ImageProcessorContainer DO class + multipart parser
 │   ├── process.ts              # processImage() -- standalone Mode 2 helper
 │   ├── integration.ts          # imageProcessing() -- Mode 1 database integration factory
 │   ├── schema.ts               # defineImageTable() for @delightstack/database
 │   ├── handle.ts               # createImageHandle() -- SvelteKit CDN hook
-│   ├── image-helpers.ts        # decodeThumbHash(), imageURL()
-│   └── Image.svelte            # Svelte 5 image component
+│   ├── image-helpers.ts        # decodeThumbHash(), imageURL(), toImageProps()
+│   └── worker.ts               # ImageProcessorContainer (Workers runtime only)
 │
 ├── container/                  # Docker container (Cloudflare Containers)
 │   ├── Dockerfile              # Multi-stage build: Bun + Alpine + libvips + Poppler
 │   ├── package.json            # Container-only deps: sharp, file-type, culori, etc.
 │   └── src/
 │       ├── server.ts           # Bun.serve HTTP server on port 8080
-│       ├── pipeline.ts         # Pipeline orchestration (routes to SVG/PDF/image flows)
+│       ├── pipeline.ts         # Pipeline orchestration (routes to SVG/image flows)
 │       ├── validation.ts       # Input validation (size, dimensions, format)
 │       ├── mime.ts             # MIME detection from magic bytes
 │       ├── metadata.ts         # EXIF, GPS, dimensions, orientation, animation
@@ -487,7 +471,7 @@ packages/images/
 │       ├── face-crop.ts        # Face detection + square crop (MediaPipe)
 │       ├── watermark.ts        # Text/image watermark compositing
 │       ├── svg.ts              # SVG sanitization + dimension extraction
-│       ├── pdf.ts              # PDF first-page rendering (Poppler)
+│       ├── pdf.ts              # PDF first-page rendering (unsupported: the bundled Sharp has no PDF decoder)
 │       └── vendor.d.ts         # Type declarations for third-party modules
 │
 └── tests/

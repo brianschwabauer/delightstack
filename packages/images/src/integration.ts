@@ -8,9 +8,11 @@ import type {
 } from './types.js';
 import { RESERVED_IMAGE_FIELDS } from './types.js';
 import type { ImageProcessorContainer } from './container.js';
-import type { DatabaseServer } from '@delightstack/database';
+import type { Database, DatabaseServer } from '@delightstack/database';
 import { DelightError } from '@delightstack/utilities';
 import { createError } from './errors.js';
+
+type AnyDatabaseServer = DatabaseServer<Record<string, Database.Table>>;
 
 /**
  * The largest input any format may be (the camera RAW limit in
@@ -110,22 +112,23 @@ function knownSize(
 	return null;
 }
 
+/** The wait before the first retry; each later one waits twice as long as the last */
+const RETRY_BASE_DELAY_MS = 10_000;
+
 /**
- * Arm the alarm to fire now, unconditionally.
- *
- * A Durable Object has one alarm slot, shared by every subsystem that uses it.
- * The old guard (set only when no alarm was scheduled for the future) was
- * wrong both ways: a host's daily retention sweep armed for tomorrow made every
- * upload wait until tomorrow, and inside a running alarm `getAlarm()` can read
- * that alarm's own past time, so the re-arm for the next pending image was
- * skipped and the alarm was cleared when the handler returned. Re-setting is
- * idempotent and only ever moves a later alarm earlier; an early fire is benign
- * for hosts that run every handler on every tick and let each re-arm itself
- * (`DatabaseServer.alarm()` does, and its own rebuild alarm follows this rule).
+ * When a picture that has failed `retry_count` times before may be tried
+ * again: 10 s after the first failure, then 20 s, 40 s, … so a container that
+ * is restarting or being rolled out has time to come back.
  */
-async function scheduleAlarm(storage: DurableObjectStorage): Promise<void> {
-	await storage.setAlarm(Date.now());
+function nextAttemptAt(retry_count: number): number {
+	return Date.now() + RETRY_BASE_DELAY_MS * 2 ** retry_count;
 }
+
+/**
+ * SQL for when a row may next be processed: a pending row's
+ * `_processing.next_attempt_at`, otherwise 0 (at once).
+ */
+const DUE_AT_SQL = `CASE WHEN processing_status = 'pending' AND json_valid(_processing) THEN COALESCE(json_extract(_processing, '$.next_attempt_at'), 0) ELSE 0 END`;
 
 /**
  * Pre-fetch watermark images from R2 before calling the container.
@@ -164,6 +167,8 @@ interface ProcessingData {
 	variants?: VariantConfig[];
 	avatar?: boolean;
 	retry_count?: number;
+	/** Epoch ms before which a failed picture is not tried again */
+	next_attempt_at?: number;
 }
 
 /** Parse the _processing JSON column, returning defaults on failure */
@@ -177,11 +182,11 @@ function parseProcessing(raw: string | undefined | null): ProcessingData {
 }
 
 /** Safely get a record by ID, returning null instead of throwing on 404 */
-function tryGet(db: DatabaseServer<any>, entityType: string, id: string): any | null {
+function tryGet(db: AnyDatabaseServer, entityType: string, id: string) {
 	try {
 		return db.get(entityType, id);
-	} catch (err: any) {
-		if (err?.status === 404) return null;
+	} catch (err: unknown) {
+		if ((err as { status?: number } | null)?.status === 404) return null;
 		throw err;
 	}
 }
@@ -194,21 +199,16 @@ function tryGet(db: DatabaseServer<any>, entityType: string, id: string): any | 
  *   const images = imageProcessing(db, {
  *     container: () => env.IMAGE_PROCESSOR,
  *     bucket: () => env.MEDIA_BUCKET,
- *     storage: this.ctx.storage,
  *   });
  *
  *   const record = await images.upload(file, { alt_text: 'Photo' });
  */
-export function imageProcessing(
-	db: DatabaseServer<any>,
-	options: ImageProcessingOptions,
-) {
+export function imageProcessing(db: AnyDatabaseServer, options: ImageProcessingOptions) {
 	const prefix = options.prefix ?? 'images';
 	const defaultKeepOriginal = options.keep_original ?? true;
 	const defaultCompressOriginal = options.compress_original ?? true;
 	const defaultStripOriginalMetadata = options.strip_original_metadata ?? true;
 	const defaultVariants = options.variants;
-	const storage = options.storage;
 	const concurrency = Math.max(1, Math.floor(options.concurrency ?? 3));
 	const MAX_RETRIES = 5;
 
@@ -244,9 +244,24 @@ export function imageProcessing(
 	function claim(image_id: string): boolean {
 		if (in_flight.has(image_id)) return false;
 		if (tryGet(db, 'image', image_id)?.processing_status !== 'pending') return false;
-		db.update('image', image_id, { processing_status: 'processing' } as any);
+		db.update('image', image_id, { processing_status: 'processing' });
 		in_flight.add(image_id);
 		return true;
+	}
+
+	/**
+	 * Arm the alarm for the earliest picture left that this object isn't
+	 * already working on: now for one that is due, or when the soonest retry
+	 * wait ends. In-flight rows fill at most `in_flight.size` of the rows read,
+	 * so the first one not in flight is the earliest.
+	 */
+	async function armForRemaining(): Promise<void> {
+		const rows = db.exec(
+			`SELECT id, ${DUE_AT_SQL} AS due_at FROM image WHERE processing_status IN ('pending', 'processing') ORDER BY due_at LIMIT ${in_flight.size + 1}`,
+		) as unknown as { id: string; due_at: number }[];
+		const next = rows.find((row) => !in_flight.has(row.id));
+		// A due row's time is 0; ask for now rather than the epoch
+		if (next) await db.armAlarm(Math.max(Number(next.due_at), Date.now()));
 	}
 
 	/**
@@ -405,7 +420,7 @@ export function imageProcessing(
 				thumbhash: result.thumbhash,
 				variants: outputVariants,
 				_processing: null,
-			} as any);
+			});
 
 			// The source has been consumed: the raw upload goes, and a
 			// legacy upload at the 'original' key either was overwritten
@@ -448,7 +463,7 @@ export function imageProcessing(
 			// extra instance that can't start says nothing about the picture, so
 			// the picture goes back unharmed for an instance that does run.
 			if (code === 'CONTAINER_UNAVAILABLE' && instance !== CONTAINER_NAME) {
-				db.update('image', image.id, { processing_status: 'pending' } as any);
+				db.update('image', image.id, { processing_status: 'pending' });
 				return false;
 			}
 
@@ -458,8 +473,12 @@ export function imageProcessing(
 			db.update('image', image.id, {
 				processing_status: failed ? 'failed' : 'pending',
 				error_code: code,
-				_processing: JSON.stringify({ ...proc, retry_count: retries }),
-			} as any);
+				_processing: JSON.stringify({
+					...proc,
+					retry_count: retries,
+					next_attempt_at: failed ? undefined : nextAttemptAt(proc.retry_count ?? 0),
+				}),
+			});
 			if (INPUT_ERROR_CODES.has(code)) {
 				await bucket.delete(source_key).catch(() => {});
 			}
@@ -549,7 +568,7 @@ export function imageProcessing(
 				variants: null,
 				_processing: JSON.stringify(processing),
 				...uploadOptions?.data,
-			} as any) as any;
+			}) as unknown as ImageRecord;
 
 			// An alarm that runs before the file is in R2 leaves this record alone
 			in_flight.add(created.id);
@@ -579,10 +598,9 @@ export function imageProcessing(
 					});
 				}
 
-				// Schedule alarm
-				await scheduleAlarm(storage);
+				await db.armAlarm(Date.now());
 
-				return created as ImageRecord;
+				return created;
 			} finally {
 				in_flight.delete(created.id);
 			}
@@ -593,11 +611,13 @@ export function imageProcessing(
 		 * DO's alarm handler.
 		 */
 		async processAlarm(): Promise<void> {
-			// Only pick up 'pending' records to avoid racing with another alarm.
-			// Stuck 'processing' records are handled by the retry query below.
+			// Only pick up 'pending' records to avoid racing with another alarm,
+			// and only those whose retry wait is over. Stuck 'processing'
+			// records are handled by the retry query below.
 			const pending = (
 				db.exec(
-					`SELECT * FROM image WHERE processing_status = 'pending' LIMIT ${in_flight.size + 10}`,
+					`SELECT * FROM image WHERE processing_status = 'pending' AND ${DUE_AT_SQL} <= ? LIMIT ${in_flight.size + 10}`,
+					Date.now(),
 				) as unknown as ImageRecordWithProcessing[]
 			).filter((image) => !in_flight.has(image.id));
 
@@ -616,16 +636,20 @@ export function imageProcessing(
 							db.update('image', image.id, {
 								processing_status: 'failed',
 								error_code: 'INTERNAL_ERROR',
-							} as any);
+							});
 						} else {
 							db.update('image', image.id, {
 								processing_status: 'pending',
-								_processing: JSON.stringify({ ...proc, retry_count: retries }),
-							} as any);
+								_processing: JSON.stringify({
+									...proc,
+									retry_count: retries,
+									next_attempt_at: nextAttemptAt(proc.retry_count ?? 0),
+								}),
+							});
 						}
 					}
-					await scheduleAlarm(storage);
 				}
+				await armForRemaining();
 				return;
 			}
 
@@ -648,13 +672,9 @@ export function imageProcessing(
 			const outcomes = await Promise.allSettled(lanes);
 
 			// Go again while anything is left: more pictures than one alarm takes,
-			// or ones an earlier alarm was cut off from
-			const remaining = db.exec(
-				`SELECT id FROM image WHERE processing_status IN ('pending', 'processing') LIMIT ${in_flight.size + 1}`,
-			) as unknown as { id: string }[];
-			if (remaining.some((image) => !in_flight.has(image.id))) {
-				await scheduleAlarm(storage);
-			}
+			// ones an earlier alarm was cut off from, or failed ones waiting out
+			// their retry delay
+			await armForRemaining();
 
 			const failure = outcomes.find((outcome) => outcome.status === 'rejected');
 			if (failure) throw failure.reason;
@@ -710,9 +730,13 @@ export function imageProcessing(
 			db.update('image', image_id, {
 				processing_status: 'pending',
 				error_code: null,
-				_processing: JSON.stringify({ ...proc, retry_count: 0 }),
-			} as any);
-			await scheduleAlarm(storage);
+				_processing: JSON.stringify({
+					...proc,
+					retry_count: 0,
+					next_attempt_at: undefined,
+				}),
+			});
+			await db.armAlarm(Date.now());
 		},
 
 		/**

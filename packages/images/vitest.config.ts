@@ -13,6 +13,8 @@ export default defineConfig({
 	test: {
 		exclude: [
 			...configDefaults.exclude,
+			// Source only: svelte-package copies `src` into `.svelte-kit/__package__`
+			'.svelte-kit/**',
 			...(has_container_deps ? [] : ['tests/exif.test.ts', 'tests/formats.test.ts']),
 		],
 	},

@@ -1,4 +1,4 @@
-import { thumbHashToDataURL } from 'thumbhash';
+import { thumbHashToDataURL } from '@delightstack/utilities';
 import type { ErrorCode } from './types.js';
 
 /** Decode a base64 thumbhash to a data:image/png URL. Works server-side (pure JS, no canvas). */

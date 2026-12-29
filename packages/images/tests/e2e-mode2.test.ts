@@ -148,12 +148,12 @@ describe('Mode 2: standalone processImage()', () => {
 		// Variants
 		expect(result.variants).toHaveLength(3);
 		expect(result.variants[0].name).toBe('default');
-		expect(result.variants[0].key).toBe('photos/default');
+		expect(result.variants[0].key).toBe('photos/landscape/default');
 		expect(result.variants[0].width).toBe(2048);
 		expect(result.variants[1].name).toBe('thumbnail');
-		expect(result.variants[1].key).toBe('photos/thumbnail');
+		expect(result.variants[1].key).toBe('photos/landscape/thumbnail');
 		expect(result.variants[2].name).toBe('original');
-		expect(result.variants[2].key).toBe('photos/original');
+		expect(result.variants[2].key).toBe('photos/landscape/original');
 	});
 
 	it('writes variants to R2 with correct metadata', async () => {
@@ -163,7 +163,7 @@ describe('Mode 2: standalone processImage()', () => {
 		});
 
 		// Check default variant
-		const defaultObj = bucket._store.get('photos/default');
+		const defaultObj = bucket._store.get('photos/landscape/default');
 		expect(defaultObj).toBeTruthy();
 		expect(defaultObj.httpMetadata.contentType).toBe('image/avif');
 		expect(defaultObj.httpMetadata.cacheControl).toBe(
@@ -173,13 +173,13 @@ describe('Mode 2: standalone processImage()', () => {
 		expect(defaultObj.customMetadata.height).toBe('1536');
 
 		// Check thumbnail variant
-		const thumbObj = bucket._store.get('photos/thumbnail');
+		const thumbObj = bucket._store.get('photos/landscape/thumbnail');
 		expect(thumbObj).toBeTruthy();
 		expect(thumbObj.customMetadata.width).toBe('640');
 		expect(thumbObj.customMetadata.height).toBe('480');
 
 		// Check original variant has original-filename
-		const origObj = bucket._store.get('photos/original');
+		const origObj = bucket._store.get('photos/landscape/original');
 		expect(origObj).toBeTruthy();
 		expect(origObj.customMetadata['original-filename']).toBe('landscape.jpg');
 	});
@@ -204,8 +204,8 @@ describe('Mode 2: standalone processImage()', () => {
 		// Original upload should be deleted
 		expect(bucket._store.has('photos/landscape.jpg')).toBe(false);
 		// But processed variants should still exist
-		expect(bucket._store.has('photos/default')).toBe(true);
-		expect(bucket._store.has('photos/thumbnail')).toBe(true);
+		expect(bucket._store.has('photos/landscape/default')).toBe(true);
+		expect(bucket._store.has('photos/landscape/thumbnail')).toBe(true);
 	});
 
 	it('throws FILE_NOT_FOUND for missing R2 object', async () => {
@@ -304,8 +304,59 @@ describe('Mode 2: standalone processImage()', () => {
 			key: 'user/123/uploads/photo.jpg',
 		});
 
-		// Variants should be written to user/123/uploads/{variant_name}
-		expect(bucket._store.has('user/123/uploads/default')).toBe(true);
-		expect(bucket._store.has('user/123/uploads/thumbnail')).toBe(true);
+		// Variants should be written to user/123/uploads/photo/{variant_name}
+		expect(bucket._store.has('user/123/uploads/photo/default')).toBe(true);
+		expect(bucket._store.has('user/123/uploads/photo/thumbnail')).toBe(true);
+	});
+
+	it('two files in one folder each keep their own variants', async () => {
+		bucket._store.set('uploads/a.jpg', { data: new ArrayBuffer(10) });
+		bucket._store.set('uploads/b.jpg', { data: new ArrayBuffer(20) });
+		const a_result = {
+			...FAKE_RESULT,
+			variants: FAKE_RESULT.variants.map((v) => ({ ...v, data: new ArrayBuffer(1) })),
+		};
+		const b_result = {
+			...FAKE_RESULT,
+			variants: FAKE_RESULT.variants.map((v) => ({ ...v, data: new ArrayBuffer(2) })),
+		};
+
+		await processImage(createMockBinding(a_result) as never, {
+			bucket,
+			key: 'uploads/a.jpg',
+		});
+		await processImage(createMockBinding(b_result) as never, {
+			bucket,
+			key: 'uploads/b.jpg',
+		});
+
+		for (const name of ['default', 'thumbnail', 'original']) {
+			expect(bucket._store.get(`uploads/a/${name}`).data.byteLength).toBe(1);
+			expect(bucket._store.get(`uploads/b/${name}`).data.byteLength).toBe(2);
+		}
+		expect(bucket._store.has('uploads/default')).toBe(false);
+	});
+
+	it('names the folder after a key with no folder or extension', async () => {
+		bucket._store.set('photo', { data: new ArrayBuffer(10) });
+		const result = await processImage(binding, { bucket, key: 'photo' });
+		expect(result.variants.map((v) => v.key)).toEqual([
+			'photo/default',
+			'photo/thumbnail',
+			'photo/original',
+		]);
+	});
+
+	it('keep_original: false deletes the upload and none of the variants', async () => {
+		bucket._store.set('uploads/a.jpg', { data: new ArrayBuffer(10) });
+		await processImage(binding, {
+			bucket,
+			key: 'uploads/a.jpg',
+			keep_original: false,
+		});
+		expect(bucket._store.has('uploads/a.jpg')).toBe(false);
+		expect(bucket._store.has('uploads/a/default')).toBe(true);
+		expect(bucket._store.has('uploads/a/thumbnail')).toBe(true);
+		expect(bucket._store.has('uploads/a/original')).toBe(true);
 	});
 });

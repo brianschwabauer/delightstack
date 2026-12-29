@@ -85,12 +85,10 @@ export async function processImage(
 		watermark_images,
 	} as unknown as Parameters<ImageProcessorContainer['process']>[1]);
 
-	// 3. Determine base path from key (strip the filename portion)
-	const lastSlash = options.key.lastIndexOf('/');
-	const basePath =
-		lastSlash >= 0
-			? options.key.slice(0, lastSlash)
-			: options.key.replace(/\.[^.]+$/, '');
+	// 3. Each file gets a folder of its own, named after it: 'uploads/a.jpg'
+	//    writes 'uploads/a/default', so two files in one folder never overwrite
+	//    each other's variants. A leading dot names a file, not an extension.
+	const basePath = options.key.replace(/(?<=[^/])\.[^./]+$/, '');
 
 	// 4. Write variants to R2 (parallel)
 	const outputVariants: OutputVariant[] = await Promise.all(
@@ -130,9 +128,12 @@ export async function processImage(
 		}),
 	);
 
-	// 5. If keep_original is explicitly false and the original was uploaded,
-	//    delete the original upload (variants were written with clean keys)
-	if (options.keep_original === false) {
+	// 5. If keep_original is explicitly false, delete the upload, unless this
+	//    call just wrote a variant to that same key
+	if (
+		options.keep_original === false &&
+		!outputVariants.some((variant) => variant.key === options.key)
+	) {
 		await options.bucket.delete(options.key);
 	}
 

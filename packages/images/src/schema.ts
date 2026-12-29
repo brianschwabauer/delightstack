@@ -16,7 +16,7 @@ export type ImageSchemaBuilder = Parameters<TableCallback>[0];
  *   }));
  */
 export function defineImageTable(
-	customFields?: (schema: ImageSchemaBuilder) => Record<string, any>,
+	customFields?: (schema: ImageSchemaBuilder) => Record<string, unknown>,
 ): Database.Table {
 	return Database.table('image', (schema) => ({
 		/** Unique identifier for the image record */

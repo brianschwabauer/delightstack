@@ -96,17 +96,39 @@ let mockIdCounter = 0;
 
 function createMockDb() {
 	const records = new Map<string, any>();
+	// Like workerd, a past alarm time keeps being reported
 	let alarmTime: number | null = null;
+	let armed_at: number | null = null;
+	const alarm_handlers = new Map<string, () => void | Promise<void>>();
+
+	const storage = {
+		getAlarm: vi.fn(async () => alarmTime),
+		setAlarm: vi.fn(async (time: number) => {
+			alarmTime = time;
+		}),
+	};
 
 	return {
 		_records: records,
-		ctx: {
-			storage: {
-				getAlarm: vi.fn(async () => alarmTime),
-				setAlarm: vi.fn(async (time: number) => {
-					alarmTime = time;
-				}),
-			},
+		ctx: { storage },
+		// `DatabaseServer.armAlarm`'s rule: a time this instance armed that hasn't
+		// fired stays; otherwise a pending alarm that fires sooner stays, and one
+		// at or before now is stale and counts as none
+		armAlarm: vi.fn(async (at: number) => {
+			if (armed_at !== null && armed_at <= at) return;
+			const pending = await storage.getAlarm();
+			if (pending !== null && pending > Date.now() && pending <= at) return;
+			await storage.setAlarm(at);
+			armed_at = at;
+		}),
+		registerAlarm(name: string, handler: () => void | Promise<void>) {
+			alarm_handlers.set(name, handler);
+		},
+		// The base `DatabaseServer.alarm()`: the armed time has fired, then every
+		// registered handler runs
+		async alarm() {
+			armed_at = null;
+			for (const handler of alarm_handlers.values()) await handler();
 		},
 		create(table: string, data: any) {
 			const id = `mock_${++mockIdCounter}_${Date.now()}`;
@@ -130,7 +152,7 @@ function createMockDb() {
 		delete(table: string, id: string) {
 			records.delete(id);
 		},
-		exec(sql: string, ..._bindings: any[]) {
+		exec(sql: string, ...bindings: any[]) {
 			if (sql.includes('processing_status')) {
 				// Match quoted status values to avoid false matches (e.g. 'processing' in 'processing_status')
 				const matchStatuses: string[] = [];
@@ -145,9 +167,23 @@ function createMockDb() {
 					).length;
 					return [{ count }];
 				}
-				return Array.from(records.values()).filter((r: any) =>
+				let rows = Array.from(records.values()).filter((r: any) =>
 					matchStatuses.includes(r.processing_status),
 				);
+				// The retry wait: a pending row's `_processing.next_attempt_at`, else 0
+				if (sql.includes('next_attempt_at')) {
+					const dueAt = (r: any): number => {
+						if (r.processing_status !== 'pending' || !r._processing) return 0;
+						return JSON.parse(r._processing).next_attempt_at ?? 0;
+					};
+					if (sql.includes('<= ?')) rows = rows.filter((r) => dueAt(r) <= bindings[0]);
+					if (sql.includes('ORDER BY due_at')) {
+						rows = rows
+							.map((r) => ({ ...r, due_at: dueAt(r) }))
+							.sort((a, b) => a.due_at - b.due_at);
+					}
+				}
+				return rows;
 			}
 			return [];
 		},
@@ -224,7 +260,6 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		images = imageProcessing(db, {
 			container: () => containerNs,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 	});
 
@@ -347,15 +382,145 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		images = imageProcessing(db, {
 			container: () => failing,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		await images.upload(new File(['data'], 'photo.jpg', { type: 'image/jpeg' }));
 
 		// Inside the tick, an earlier handler armed tomorrow's sweep.
 		await db.ctx.storage.setAlarm(Date.now() + 24 * 60 * 60 * 1000);
-		await images.processAlarm();
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			await db.alarm();
+			// Armed for the end of the first retry wait, not tomorrow
+			expect(await db.ctx.storage.getAlarm()).toBe(Date.now() + 10_000);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 
-		expect(await db.ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+	it('a later retry never pushes back an earlier alarm another subsystem set', async () => {
+		const failing = {
+			getByName: vi.fn(() => ({
+				process: vi.fn(async () => {
+					throw Object.assign(new Error('down'), { code: 'CONTAINER_UNAVAILABLE' });
+				}),
+			})),
+		};
+		images = imageProcessing(db, {
+			container: () => failing,
+			bucket: () => bucket,
+		});
+		await images.upload(new File(['data'], 'photo.jpg', { type: 'image/jpeg' }));
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			const soon = Date.now() + 2_000;
+			await db.ctx.storage.setAlarm(soon);
+			await images.processAlarm();
+			expect(await db.ctx.storage.getAlarm()).toBe(soon);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('a retry’s future time does not move an alarm another subsystem armed for now', async () => {
+		// A subsystem whose handler runs before the images one in the same tick
+		// and has more work right away (a search rebuild, say)
+		db = createMockDb();
+		db.registerAlarm('search_rebuild', () => db.armAlarm(Date.now()));
+		const failing = {
+			getByName: vi.fn(() => ({
+				process: vi.fn(async () => {
+					throw Object.assign(new Error('down'), { code: 'CONTAINER_UNAVAILABLE' });
+				}),
+			})),
+		};
+		images = imageProcessing(db, {
+			container: () => failing,
+			bucket: () => bucket,
+		});
+		await images.upload(new File(['data'], 'photo.jpg', { type: 'image/jpeg' }));
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			const now = Date.now();
+			await db.alarm();
+			// The "now" reads back as past already; it is still not abandoned
+			expect(db.armAlarm).toHaveBeenLastCalledWith(now + 10_000);
+			expect(await db.ctx.storage.getAlarm()).toBe(now);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('arms through the database: now for an upload or retry(), the wait’s end after a failure', async () => {
+		const failing = {
+			getByName: vi.fn(() => ({
+				process: vi.fn(async () => {
+					throw Object.assign(new Error('down'), { code: 'CONTAINER_UNAVAILABLE' });
+				}),
+			})),
+		};
+		images = imageProcessing(db, {
+			container: () => failing,
+			bucket: () => bucket,
+		});
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			const now = Date.now();
+			const record = await images.upload(
+				new File(['data'], 'photo.jpg', { type: 'image/jpeg' }),
+			);
+			await images.processAlarm();
+			await images.retry(record.id);
+			expect(db.armAlarm.mock.calls).toEqual([[now], [now + 10_000], [now]]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('waits 10 s, 20 s, then 40 s before trying a failed picture again', async () => {
+		let calls = 0;
+		const failing = {
+			getByName: vi.fn(() => ({
+				process: vi.fn(async () => {
+					calls++;
+					throw Object.assign(new Error('rolling out'), {
+						code: 'CONTAINER_UNAVAILABLE',
+					});
+				}),
+			})),
+		};
+		images = imageProcessing(db, {
+			container: () => failing,
+			bucket: () => bucket,
+		});
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			const record = await images.upload(
+				new File(['data'], 'photo.jpg', { type: 'image/jpeg' }),
+			);
+			await db.alarm();
+			expect(calls).toBe(1);
+
+			for (const wait of [10_000, 20_000, 40_000]) {
+				const failed_at = Date.now();
+				const proc = JSON.parse(db._records.get(record.id)._processing);
+				expect(proc.next_attempt_at).toBe(failed_at + wait);
+				expect(await db.ctx.storage.getAlarm()).toBe(failed_at + wait);
+
+				// An alarm that fires early (another subsystem's) leaves it waiting
+				const tries = calls;
+				vi.setSystemTime(failed_at + wait - 1);
+				await db.alarm();
+				expect(calls).toBe(tries);
+				expect(db._records.get(record.id).processing_status).toBe('pending');
+
+				vi.setSystemTime(failed_at + wait);
+				await db.alarm();
+				expect(calls).toBe(tries + 1);
+			}
+			expect(calls).toBe(4);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('processAlarm handles missing R2 original gracefully', async () => {
@@ -387,7 +552,6 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		images = imageProcessing(db, {
 			container: () => errorContainer,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 
 		const file = new File(['data'], 'bad.jpg', { type: 'image/jpeg' });
@@ -400,14 +564,21 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		expect(updated.error_code).toBe('PROCESSING_TIMEOUT');
 		expect(JSON.parse(updated._processing).retry_count).toBe(1);
 
-		// Exhaust retries (MAX_RETRIES = 5)
-		for (let i = 1; i < 5; i++) {
-			await images.processAlarm();
+		// Exhaust retries (MAX_RETRIES = 5), each after its retry wait
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			for (let i = 1; i < 5; i++) {
+				vi.setSystemTime(Date.now() + 10 * 60_000);
+				await images.processAlarm();
+			}
+		} finally {
+			vi.useRealTimers();
 		}
 
 		updated = db._records.get(record.id);
 		expect(updated.processing_status).toBe('failed');
 		expect(updated.error_code).toBe('PROCESSING_TIMEOUT');
+		expect(JSON.parse(updated._processing).next_attempt_at).toBeUndefined();
 	});
 
 	it('retry resets a failed image to pending with a fresh retry budget', async () => {
@@ -443,16 +614,32 @@ describe('Mode 1: upload → alarm → processed → CDN', () => {
 		images = imageProcessing(db, {
 			container: () => flakyContainer,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		const record = await images.upload(new File(['x'], 'a.jpg', { type: 'image/jpeg' }));
-		for (let i = 0; i < 5; i++) await images.processAlarm();
-		expect(db._records.get(record.id).processing_status).toBe('failed');
-		// A transient failure keeps the upload so it can be retried
-		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(true);
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			for (let i = 0; i < 5; i++) {
+				await images.processAlarm();
+				vi.setSystemTime(Date.now() + 10 * 60_000);
+			}
+			expect(db._records.get(record.id).processing_status).toBe('failed');
+			// A transient failure keeps the upload so it can be retried
+			expect(bucket._store.has(`images-raw/${record.id}`)).toBe(true);
 
-		await images.retry(record.id);
-		await images.processAlarm();
+			// Even with a retry wait still running, retry() tries again at once
+			const failing_record = db._records.get(record.id);
+			db._records.set(record.id, {
+				...failing_record,
+				_processing: JSON.stringify({
+					...JSON.parse(failing_record._processing),
+					next_attempt_at: Date.now() + 60_000,
+				}),
+			});
+			await images.retry(record.id);
+			await images.processAlarm();
+		} finally {
+			vi.useRealTimers();
+		}
 
 		const updated = db._records.get(record.id);
 		expect(updated.processing_status).toBe('pending');
@@ -600,7 +787,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => container as never,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		const record = await images.upload(new File(['data'], 'bad.jpg'));
 		await images.processAlarm();
@@ -615,7 +801,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => failingContainer('UNSUPPORTED_FORMAT'),
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		const html = new File(['<script>alert(document.cookie)</script>'], 'x.html', {
 			type: 'text/html',
@@ -646,7 +831,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => containerNs,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 			keep_original: false,
 		});
 		const legacy_bytes = new ArrayBuffer(16);
@@ -676,7 +860,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => createMockContainerNamespace(FAKE_PROCESS_RESULT),
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 			keep_original: false,
 		});
 		const record = await images.upload(
@@ -697,7 +880,13 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		expect(db._records.get(record.id).processing_status).toBe('pending');
 		expect(bucket._store.has(`images-raw/${record.id}`)).toBe(true);
 
-		await images.processAlarm();
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			vi.setSystemTime(Date.now() + 10_000);
+			await images.processAlarm();
+		} finally {
+			vi.useRealTimers();
+		}
 
 		const processed = db._records.get(record.id);
 		expect(processed.processing_status).toBe('processed');
@@ -709,7 +898,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => createMockContainerNamespace(FAKE_PROCESS_RESULT),
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		const huge = new Blob(['x']);
 		Object.defineProperty(huge, 'size', { value: 100 * 1024 * 1024 + 1 });
@@ -726,7 +914,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => createMockContainerNamespace(FAKE_PROCESS_RESULT),
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		const put = bucket.put;
 		bucket.put = async (key: string, data: any, options?: any) => {
@@ -746,7 +933,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => containerNs,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		const record = await images.upload(new File(['x'], 'big.jpg'));
 		const head = bucket.head;
@@ -775,7 +961,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => containerNs,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 			variants: [{ name: 'large', max_dimension: 4096, format: 'avif' }],
 		});
 		const record = await images.upload(new File(['face'], 'me.jpg'), { avatar: true });
@@ -798,7 +983,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => containerNs,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		await images.upload(new File(['face'], 'me.jpg'), {
 			avatar: true,
@@ -818,7 +1002,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => containerNs,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 			keep_original: false,
 		});
 		await images.upload(new File(['x'], 'a.jpg'));
@@ -836,7 +1019,6 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		const images = imageProcessing(db, {
 			container: () => containerNs,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 			strip_original_metadata: false,
 		});
 		await images.upload(new File(['x'], 'a.jpg'));
@@ -896,7 +1078,6 @@ describe('Mode 1: several pictures at once', () => {
 		const images = imageProcessing(db, {
 			container: () => container as never,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 			...options,
 		});
 		const ids: string[] = [];
@@ -1017,19 +1198,19 @@ describe('Mode 1: several pictures at once', () => {
 	});
 
 	it('comes back for pictures an earlier alarm was cut off from', async () => {
-		const { container, images } = await setup(1);
+		const { container } = await setup(1);
 		db._records.set('cut-off', {
 			id: 'cut-off',
 			base_path: '/images',
 			processing_status: 'processing',
 		});
 		await db.ctx.storage.setAlarm(Date.now() + 60_000);
-		const alarm = images.processAlarm();
+		const alarm = db.alarm();
 		await settle();
 		container.working[0].finish();
 		await alarm;
 		expect(await db.ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
-		await images.processAlarm();
+		await db.alarm();
 		expect(db._records.get('cut-off').processing_status).toBe('pending');
 	});
 
@@ -1045,7 +1226,6 @@ describe('Mode 1: several pictures at once', () => {
 		const images = imageProcessing(db, {
 			container: () => container as never,
 			bucket: () => bucket,
-			storage: db.ctx.storage,
 		});
 		const ids = [(await images.upload(new File(['data'], 'gone.jpg'))).id];
 		await images.processAlarm();

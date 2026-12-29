@@ -209,7 +209,12 @@ async function imagePipeline(
 		});
 	}
 
-	// Colors and stills come from the first frame, as PNG because it loses nothing
+	// Colors and stills come from the first frame, as PNG because it loses nothing.
+	// A still is turned upright here, once: sharp applies EXIF orientation only
+	// when asked and drops the tag from what it writes, so colors, thumbhash,
+	// avatar crop and variants all read this one buffer. keepMetadata() carries
+	// EXIF and the ICC profile on, so the compressed original strips them or
+	// keeps them exactly as it does for any other picture.
 	const first_frame = is_animated
 		? await sharp(inputBuffer, { page: 0 })
 				.png()
@@ -217,7 +222,16 @@ async function imagePipeline(
 				.catch((error: unknown) => {
 					throw decodeError(error, mimeResult.mime_type);
 				})
-		: inputBuffer;
+		: (sharpMeta.orientation ?? 1) === 1
+			? inputBuffer
+			: await sharp(inputBuffer)
+					.rotate()
+					.keepMetadata()
+					.png()
+					.toBuffer()
+					.catch((error: unknown) => {
+						throw decodeError(error, mimeResult.mime_type);
+					});
 
 	// Extract metadata, from a single frame in its own format
 	const coreMetadata = await extractMetadata(

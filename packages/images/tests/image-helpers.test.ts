@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 
-// Mock thumbhash
-vi.mock('thumbhash', () => ({
+// Mock the ThumbHash decoder, keep the rest of utilities real
+vi.mock('@delightstack/utilities', async (importOriginal) => ({
+	...(await importOriginal<typeof import('@delightstack/utilities')>()),
 	thumbHashToDataURL: vi.fn((hash: Uint8Array) => {
 		// Return a deterministic data URL based on hash length
 		return `data:image/png;base64,mock_${hash.length}`;
@@ -27,7 +28,7 @@ describe('decodeThumbHash', () => {
 	});
 
 	it('passes correct Uint8Array to thumbHashToDataURL', async () => {
-		const { thumbHashToDataURL } = await import('thumbhash');
+		const { thumbHashToDataURL } = await import('@delightstack/utilities');
 		const bytes = new Uint8Array([10, 20, 30]);
 		const base64 = btoa(String.fromCharCode(...bytes));
 

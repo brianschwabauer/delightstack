@@ -17,6 +17,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
+import { thumbHashToApproximateAspectRatio } from 'thumbhash';
 import { extractMetadata } from '../container/src/metadata';
 import { process } from '../container/src/pipeline';
 
@@ -27,6 +28,9 @@ const requireFromContainer = createRequire(
 );
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const sharp = requireFromContainer('sharp') as typeof import('sharp').default;
+const exifReader = requireFromContainer(
+	'exif-reader',
+) as typeof import('exif-reader').default;
 
 /**
  * Splice an XMP APP1 segment into a JPEG, right after SOI. sharp 0.33 can
@@ -230,5 +234,112 @@ describe('EXIF strip', () => {
 			const stripped = await sharp(Buffer.from(variant.data)).metadata();
 			expect(stripped.exif, `${variant.name} exif`).toBeUndefined();
 		}
+	});
+});
+
+describe('EXIF orientation', () => {
+	const RED = { r: 220, g: 30, b: 30 };
+	const BLUE = { r: 30, g: 30, b: 220 };
+
+	/**
+	 * A phone-style JPEG: the picture is upright when shown as 300x420, left
+	 * half red and right half blue, but it is stored turned on its side (420x300)
+	 * with EXIF orientation 6 saying how to turn it back. 5:7 because thumbhash
+	 * stores its aspect ratio in sevenths.
+	 */
+	async function sidewaysJpeg(): Promise<Buffer> {
+		const red_half = await sharp({
+			create: { width: 150, height: 420, channels: 3, background: RED },
+		})
+			.png()
+			.toBuffer();
+		const upright = await sharp({
+			create: { width: 300, height: 420, channels: 3, background: BLUE },
+		})
+			.composite([{ input: red_half, left: 0, top: 0 }])
+			.png()
+			.toBuffer();
+		const stored = await sharp(upright).rotate(270).png().toBuffer();
+		return sharp(stored)
+			.jpeg({ quality: 95 })
+			.withExif({
+				IFD0: { Make: 'ProbeCam' },
+				IFD3: {
+					GPSLatitudeRef: 'N',
+					GPSLatitude: '38/1 4/1 1234/100',
+					GPSLongitudeRef: 'W',
+					GPSLongitude: '122/1 52/1 4567/100',
+				},
+			})
+			.withMetadata({ orientation: 6 })
+			.toBuffer();
+	}
+
+	function arrayBufferOf(buffer: Buffer): ArrayBuffer {
+		return buffer.buffer.slice(
+			buffer.byteOffset,
+			buffer.byteOffset + buffer.byteLength,
+		) as ArrayBuffer;
+	}
+
+	/** The color of one pixel, read from any encoded picture */
+	async function pixelAt(data: Buffer | Uint8Array, x: number, y: number) {
+		const { data: raw, info } = await sharp(Buffer.from(data))
+			.removeAlpha()
+			.raw()
+			.toBuffer({ resolveWithObject: true });
+		const offset = (y * info.width + x) * info.channels;
+		return { r: raw[offset], g: raw[offset + 1], b: raw[offset + 2] };
+	}
+
+	it('the fixture really is stored sideways with orientation 6', async () => {
+		const meta = await sharp(await sidewaysJpeg()).metadata();
+		expect(meta.orientation).toBe(6);
+		expect([meta.width, meta.height]).toEqual([420, 300]);
+	});
+
+	it('the thumbhash has the upright aspect ratio of the variants', async () => {
+		const result = await process(arrayBufferOf(await sidewaysJpeg()), {
+			variants: TWO_VARIANTS,
+			keep_original: false,
+		});
+		const variant = result.variants.find((entry) => entry.name === 'default')!;
+		expect([variant.width, variant.height]).toEqual([300, 420]);
+		const ratio = thumbHashToApproximateAspectRatio(
+			new Uint8Array(Buffer.from(result.thumbhash, 'base64')),
+		);
+		expect(Math.abs(ratio - variant.width / variant.height)).toBeLessThan(0.05);
+	});
+
+	it('the avatar is cropped from the upright picture', async () => {
+		const result = await process(arrayBufferOf(await sidewaysJpeg()), { avatar: true });
+		const avatar = result.variants.find((entry) => entry.name === 'thumbnail')!;
+		expect([avatar.width, avatar.height]).toEqual([300, 300]);
+		// Upright, the left side is red and the right side blue; sideways it
+		// would be blue along the top and red along the bottom.
+		const top_left = await pixelAt(avatar.data, 10, 10);
+		const top_right = await pixelAt(avatar.data, 289, 10);
+		expect(top_left.r).toBeGreaterThan(150);
+		expect(top_left.b).toBeLessThan(100);
+		expect(top_right.b).toBeGreaterThan(150);
+		expect(top_right.r).toBeLessThan(100);
+	});
+
+	it('turning the picture upright keeps EXIF for strip_original_metadata:false', async () => {
+		const result = await process(arrayBufferOf(await sidewaysJpeg()), {
+			variants: TWO_VARIANTS,
+			compress_original: true,
+			keep_original: true,
+			strip_original_metadata: false,
+		});
+		const original = result.variants.find((entry) => entry.name === 'original')!;
+		expect([original.width, original.height]).toEqual([300, 420]);
+		const out = await sharp(Buffer.from(original.data)).metadata();
+		expect(out.exif).toBeDefined();
+		expect(out.orientation ?? 1).toBe(1);
+		const parsed = exifReader(out.exif!);
+		expect(parsed.GPSInfo?.GPSLatitudeRef).toBe('N');
+		expect(result.metadata.exif_orientation).toBe(6);
+		expect([result.metadata.width, result.metadata.height]).toEqual([300, 420]);
 	});
 });

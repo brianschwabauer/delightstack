@@ -126,7 +126,11 @@ export interface ProcessImageOptions {
 	/** The R2 bucket binding to use for input/output */
 	bucket: R2Bucket;
 
-	/** The key/path of the input file in the bucket */
+	/**
+	 * The key/path of the input file in the bucket. Variants are written to a
+	 * folder named after it, without its extension: 'uploads/a.jpg' writes
+	 * 'uploads/a/default', 'uploads/a/thumbnail', ….
+	 */
 	key: string;
 
 	/** Whether to keep the original file after processing. Default: true */
@@ -521,9 +525,6 @@ export interface ImageProcessingOptions {
 
 	/** Function to get the R2 bucket binding */
 	bucket: () => R2Bucket;
-
-	/** The Durable Object storage for alarm scheduling */
-	storage: DurableObjectStorage;
 
 	/** Whether to keep the original file after processing. Default: true */
 	keep_original?: boolean;
