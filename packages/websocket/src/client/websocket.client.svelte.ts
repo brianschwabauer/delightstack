@@ -1,6 +1,4 @@
-import type { Remote } from 'comlink';
 import type { DatabaseClientHooks } from '@delightstack/database';
-import type { WebsocketWorker } from './websocket.worker.js';
 import type {
 	WebsocketMessage,
 	ConnectionStatus,
@@ -13,7 +11,8 @@ import type {
 	AuthSessionMeta,
 	SessionInfo,
 } from '../types/index.js';
-import { getWsWorker } from './websocket.worker.init.js';
+import { getWsWorker, type WsWorker } from './websocket.worker.init.js';
+import type { ConnectResult } from './websocket.worker.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -130,7 +129,15 @@ export class WebsocketClient<
 	Events extends object = object,
 > {
 	#config: WebsocketClientConfig;
-	#worker: Remote<WebsocketWorker> | null = null;
+	#worker: WsWorker | null = null;
+	/**
+	 * `connect()` and `disconnect()` run one after another through this chain.
+	 * Svelte runs an effect's cleanup without awaiting it, so a room switch is
+	 * `disconnect()` immediately followed by `connect(next)`; interleaved, both
+	 * would tell the worker the old room was left, and a second tab in that room
+	 * would lose its connection.
+	 */
+	#queue: Promise<void> = Promise.resolve();
 	#channel: BroadcastChannel | null = null;
 	#channel_name: string | null = null;
 	#listeners = new Map<string, Set<EventCallback>>();
@@ -214,30 +221,45 @@ export class WebsocketClient<
 	 * resolver reads `?org=`). The query belongs to the room: the connection is
 	 * keyed by room and shared by every tab on it, so give one room one query.
 	 */
-	async connect(
+	connect(
 		room: string,
 		options?: { query?: Record<string, string | undefined> },
 	): Promise<void> {
-		if (typeof window === 'undefined') return; // SSR guard
+		if (typeof window === 'undefined') return Promise.resolve(); // SSR guard
+		return this.#enqueue(() => this.#connect(room, options));
+	}
 
+	async #connect(
+		room: string,
+		options: { query?: Record<string, string | undefined> } | undefined,
+	): Promise<void> {
 		const channel_name = `ws:${room}`;
+		const worker = await getWsWorker(this.#config.dev);
 
 		// Already connected to this room — nothing to do, unless the server
 		// refused the session: calling connect() again is how an app retries
-		// after signing in.
-		if (this.#channel_name === channel_name) {
+		// after signing in. A worker that failed was replaced, and the room
+		// is joined again on the new one.
+		if (this.#channel_name === channel_name && this.#worker === worker) {
 			if (this.#status === 'unauthorized') await this.checkConnection();
 			return;
 		}
 
-		// Disconnect from previous room if switching
-		if (this.#channel_name && this.#worker) {
-			await this.#worker.disconnect(this.#channel_name);
+		// Leave the previous room. Let go of its name first: a disconnect()
+		// called while this waits must not leave it a second time.
+		const previous = this.#channel_name;
+		const previous_worker = this.#worker;
+		this.#channel_name = null;
+		if (previous && previous_worker) {
+			await previous_worker
+				.disconnect(previous, previous_worker.tab_id)
+				// A worker that failed took the room with it
+				.catch(() => {});
 		}
 		this.#channel?.close();
 		this.#channel = null;
 
-		this.#worker = await getWsWorker(this.#config.dev);
+		this.#worker = worker;
 
 		// Build the WebSocket URL. Precedence:
 		//   1. explicit `url` override
@@ -343,9 +365,39 @@ export class WebsocketClient<
 			}
 		};
 
-		// Tell the SharedWorker to connect (increments tab count or creates new connection)
-		await this.#worker.connect({ url, channel_name });
-		this.#watchForWake();
+		// Tell the SharedWorker to connect (joins the room's connection or creates it)
+		let result: ConnectResult;
+		try {
+			result = await worker.connect({
+				url,
+				channel_name,
+				tab_id: worker.tab_id,
+				tab_lock: worker.tab_lock,
+			});
+		} catch (error) {
+			// Leave nothing set that would make the next connect() to this room a no-op
+			if (this.#channel_name === channel_name) this.#detach();
+			throw error;
+		}
+		// disconnect() was called while the worker answered; it leaves this room
+		if (this.#channel_name !== channel_name) return;
+		if (result.sessions) {
+			// The list the room's socket got when it opened, before this tab joined
+			const message: SessionListMessage = {
+				event: 'session:list',
+				sessions: result.sessions,
+			};
+			this.#updateSessions(message);
+			this.#dispatch(message.event, message);
+		}
+		this.#watchForWake(room, options, result.watched);
+	}
+
+	/** Run `step` after every connect/disconnect queued before it, even failed ones. */
+	#enqueue(step: () => Promise<void>): Promise<void> {
+		const run = this.#queue.then(step);
+		this.#queue = run.catch(() => {});
+		return run;
 	}
 
 	/**
@@ -363,7 +415,11 @@ export class WebsocketClient<
 		}
 	}
 
-	#watchForWake(): void {
+	#watchForWake(
+		room: string,
+		options: { query?: Record<string, string | undefined> } | undefined,
+		watched: boolean,
+	): void {
 		this.#remove_wake_listeners?.();
 		if (typeof window === 'undefined') return;
 		let last = 0;
@@ -375,15 +431,38 @@ export class WebsocketClient<
 			last = now;
 			void this.checkConnection();
 		};
+		// A page restored from the back/forward cache may have lost its place: the
+		// browser can let go of its Web Lock while it is cached, and the worker
+		// then removed it. A nudge does nothing for a tab the room no longer
+		// counts, so join again.
+		const show = (event: PageTransitionEvent) => {
+			if (!event.persisted) return wake();
+			void this.disconnect();
+			void this.connect(room, options);
+		};
+		// When the worker is not watching this tab's Web Lock it cannot tell the
+		// tab closed, so leave the room on the way out. That includes going into
+		// the back/forward cache, since the page may never come back; if it does,
+		// it joins again.
+		const leave = (event: PageTransitionEvent) => {
+			void this.disconnect();
+			if (event.persisted) {
+				window.addEventListener('pageshow', () => void this.connect(room, options), {
+					once: true,
+				});
+			}
+		};
 		window.addEventListener('online', wake);
 		window.addEventListener('focus', wake);
-		window.addEventListener('pageshow', wake);
+		window.addEventListener('pageshow', show);
 		document.addEventListener('visibilitychange', wake);
+		if (!watched) window.addEventListener('pagehide', leave);
 		this.#remove_wake_listeners = () => {
 			window.removeEventListener('online', wake);
 			window.removeEventListener('focus', wake);
-			window.removeEventListener('pageshow', wake);
+			window.removeEventListener('pageshow', show);
 			document.removeEventListener('visibilitychange', wake);
+			if (!watched) window.removeEventListener('pagehide', leave);
 			this.#remove_wake_listeners = null;
 		};
 	}
@@ -393,17 +472,35 @@ export class WebsocketClient<
 	 * Event listeners are preserved so they survive reconnection.
 	 * Call `destroy()` for full cleanup including listeners.
 	 */
-	async disconnect(): Promise<void> {
+	disconnect(): Promise<void> {
+		// Let go of the room now, not after the worker answers: a `connect()`
+		// called right after this must not find the old room still set.
+		const left = this.#detach();
+		return this.#enqueue(async () => {
+			// A connect() queued ahead of this call joined its room after the
+			// detach above; this disconnect covers it too.
+			const late = this.#detach();
+			const worker = this.#worker;
+			if (!worker) return;
+			for (const channel_name of [left, late]) {
+				if (!channel_name) continue;
+				// A worker that failed took the room with it
+				await worker.disconnect(channel_name, worker.tab_id).catch(() => {});
+			}
+		});
+	}
+
+	/** Drop the current room's channel and state, returning its channel name. */
+	#detach(): string | null {
+		const channel_name = this.#channel_name;
 		this.#remove_wake_listeners?.();
 		if (this.#status === 'connected') this.#disconnected_at = Date.now();
-		if (this.#worker && this.#channel_name) {
-			await this.#worker.disconnect(this.#channel_name);
-		}
 		this.#channel?.close();
 		this.#channel = null;
 		this.#channel_name = null;
 		this.#sessions = [];
 		this.#status = 'disconnected';
+		return channel_name;
 	}
 
 	/**
@@ -491,8 +588,8 @@ export class WebsocketClient<
 	 *
 	 * When a WebSocket `entity:created/updated/deleted` event arrives,
 	 * it triggers the DatabaseClient to sync the affected entity type
-	 * from the server (via `/api/sync`), keeping the local Orama index
-	 * and all reactive searches up to date.
+	 * from the server (via `/api/sync`), keeping local data and all
+	 * reactive searches up to date.
 	 *
 	 * @example
 	 * ```ts

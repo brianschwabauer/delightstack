@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-
-// Mock comlink so importing the module doesn't try to expose on the global scope
-vi.mock('comlink', () => ({ expose: vi.fn() }));
+import { DelightError } from '@delightstack/utilities';
+import type { MessageEndpoint } from './websocket.worker.js';
+import { getWsWorker, wrapPort } from './websocket.worker.init.js';
 
 // ---------------------------------------------------------------------------
 // Fake browser globals
@@ -39,6 +39,26 @@ class FakeWebSocket {
 	}
 }
 
+/** Web Locks as the worker sees them: a request waits until the tab lets go. */
+class FakeLocks {
+	#waiting = new Map<string, () => void>();
+	requested: string[] = [];
+
+	request(name: string, callback: () => unknown): Promise<unknown> {
+		this.requested.push(name);
+		return new Promise((resolve) => {
+			this.#waiting.set(name, () => resolve(callback()));
+		});
+	}
+
+	/** The tab holding `name` closed: grant the worker's request. */
+	release(name: string): void {
+		const grant = this.#waiting.get(name);
+		this.#waiting.delete(name);
+		grant?.();
+	}
+}
+
 class FakeBroadcastChannel {
 	messages: unknown[] = [];
 	close = vi.fn();
@@ -51,12 +71,13 @@ class FakeBroadcastChannel {
 // The worker module is imported dynamically AFTER globals are stubbed because
 // it has module-level side effects (singleton + SharedWorker port wiring).
 let WebsocketWorker: typeof import('./websocket.worker.js').WebsocketWorker;
+let servePort: typeof import('./websocket.worker.js').servePort;
 
 beforeAll(async () => {
 	vi.stubGlobal('WebSocket', FakeWebSocket);
 	vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
 	vi.stubGlobal('self', { addEventListener: vi.fn() });
-	({ WebsocketWorker } = await import('./websocket.worker.js'));
+	({ WebsocketWorker, servePort } = await import('./websocket.worker.js'));
 });
 
 // ---------------------------------------------------------------------------
@@ -65,7 +86,14 @@ beforeAll(async () => {
 
 const PING = JSON.stringify({ event: 'ping' });
 const PONG = JSON.stringify({ event: 'pong' });
-const OPTIONS = { url: 'wss://example.com/api/websocket', channel_name: 'org1' };
+const OPTIONS = {
+	url: 'wss://example.com/api/websocket',
+	channel_name: 'org1',
+	tab_id: 'tab-1',
+	tab_lock: null as string | null,
+};
+/** The same room, joined from another tab */
+const TAB_2 = { ...OPTIONS, tab_id: 'tab-2' };
 
 function lastSocket(): FakeWebSocket {
 	return FakeWebSocket.instances.at(-1)!;
@@ -101,6 +129,7 @@ beforeEach(() => {
 		async (_url: URL, _init?: RequestInit) => new Response(null, { status: 404 }),
 	);
 	vi.stubGlobal('fetch', probe);
+	vi.stubGlobal('navigator', {});
 	const original = FakeBroadcastChannel;
 	vi.stubGlobal(
 		'BroadcastChannel',
@@ -140,16 +169,16 @@ describe('WebsocketWorker', () => {
 		it('reuses the connection for a second tab on the same channel', async () => {
 			const worker = new WebsocketWorker();
 			await worker.connect(OPTIONS);
-			await worker.connect(OPTIONS);
+			await worker.connect(TAB_2);
 
 			expect(FakeWebSocket.instances).toHaveLength(1);
 
-			// First disconnect only decrements the tab count
-			await worker.disconnect('org1');
+			// The first tab leaving keeps the connection for the other
+			await worker.disconnect('org1', 'tab-1');
 			expect(lastSocket().close).not.toHaveBeenCalled();
 
 			// Last tab leaving tears the connection down
-			await worker.disconnect('org1');
+			await worker.disconnect('org1', 'tab-2');
 			expect(lastSocket().close).toHaveBeenCalledWith(1000, 'Client disconnect');
 			expect(channel().close).toHaveBeenCalled();
 		});
@@ -163,7 +192,7 @@ describe('WebsocketWorker', () => {
 			lastSocket().open();
 			expect(statusEvents()).toEqual(['connecting', 'connected']);
 
-			await worker.connect(OPTIONS); // second tab
+			await worker.connect(TAB_2);
 
 			expect(FakeWebSocket.instances).toHaveLength(1); // still one socket
 			expect(statusEvents()).toEqual(['connecting', 'connected', 'connected']);
@@ -176,7 +205,7 @@ describe('WebsocketWorker', () => {
 			lastSocket().onclose?.(); // drops → schedules a reconnect
 			const before = statusEvents().length;
 
-			await worker.connect(OPTIONS); // second tab joins while reconnecting
+			await worker.connect(TAB_2); // joins while reconnecting
 
 			// A fresh announcement, not just the one the reconnect itself already sent.
 			expect(statusEvents()).toHaveLength(before + 1);
@@ -266,7 +295,7 @@ describe('WebsocketWorker', () => {
 			await worker.connect(OPTIONS);
 			const socket = lastSocket();
 			socket.open();
-			await worker.disconnect('org1');
+			await worker.disconnect('org1', 'tab-1');
 
 			vi.advanceTimersByTime(120_000);
 			expect(socket.sent.filter((m) => m === PING)).toHaveLength(0);
@@ -342,7 +371,7 @@ describe('WebsocketWorker', () => {
 			const worker = new WebsocketWorker();
 			await worker.connect(OPTIONS);
 			lastSocket().open();
-			await worker.disconnect('org1');
+			await worker.disconnect('org1', 'tab-1');
 
 			vi.advanceTimersByTime(120_000);
 			expect(FakeWebSocket.instances).toHaveLength(1);
@@ -490,7 +519,7 @@ describe('WebsocketWorker', () => {
 			await flush();
 			expect(await worker.getStatus('org1')).toBe('unauthorized');
 
-			await worker.connect(OPTIONS); // a second tab
+			await worker.connect(TAB_2);
 			expect(FakeWebSocket.instances).toHaveLength(3);
 			lastSocket().open();
 			expect(await worker.getStatus('org1')).toBe('connected');
@@ -534,6 +563,287 @@ describe('WebsocketWorker', () => {
 			lastSocket().open();
 			await worker.send('org1', { event: 'cursor:move', x: 2 });
 			expect(lastSocket().sent).toContain(JSON.stringify({ event: 'cursor:move', x: 2 }));
+		});
+	});
+
+	describe('session list', () => {
+		it('hands a tab joining an open room the sessions the first tab holds', async () => {
+			// The server sends session:list only when its socket opens, so a second
+			// tab joining that socket used to start with an empty `ws.sessions`.
+			const worker = new WebsocketWorker();
+			await worker.connect(OPTIONS);
+			const socket = lastSocket();
+			socket.open();
+			const frames = [
+				{
+					event: 'session:list',
+					sessions: [
+						{ ws_session_id: 'a', meta: { user_id: 'u1' } },
+						{ ws_session_id: 'b' },
+					],
+				},
+				{
+					event: 'session:connected',
+					ws_session_id: 'c',
+					num_connections: 3,
+					meta: { user_id: 'u3' },
+				},
+				{ event: 'session:disconnected', ws_session_id: 'b', num_connections: 2 },
+			];
+			for (const frame of frames) socket.onmessage?.({ data: JSON.stringify(frame) });
+			// What tab 1's client built from those frames
+			const tab_1_sessions = [
+				{ ws_session_id: 'a', meta: { user_id: 'u1' } },
+				{ ws_session_id: 'c', meta: { user_id: 'u3' } },
+			];
+
+			const heard_before = channel().messages.length;
+
+			const result = await worker.connect(TAB_2);
+
+			expect(FakeWebSocket.instances).toHaveLength(1);
+			expect(result.sessions).toEqual(tab_1_sessions);
+			// Only the joining tab gets the list: the tabs already in the room would
+			// otherwise hear a session:list on every other tab's join
+			expect(
+				channel()
+					.messages.slice(heard_before)
+					.filter((m) => (m as { event?: string }).event === 'session:list'),
+			).toEqual([]);
+		});
+
+		it('sends no list to a tab that joins before the server sent one', async () => {
+			const worker = new WebsocketWorker();
+			await worker.connect(OPTIONS);
+			lastSocket().open();
+			const result = await worker.connect(TAB_2);
+			expect(result.sessions).toBeNull();
+			expect(channel().messages.at(-1)).toEqual({
+				event: '__ws_status',
+				status: 'connected',
+			});
+		});
+
+		it('sends no stale list to a tab that joins while the socket is reconnecting', async () => {
+			const worker = new WebsocketWorker();
+			await worker.connect(OPTIONS);
+			lastSocket().open();
+			lastSocket().onmessage?.({
+				data: JSON.stringify({
+					event: 'session:list',
+					sessions: [{ ws_session_id: 'a' }],
+				}),
+			});
+			lastSocket().onclose?.(); // dropped: the list may no longer be true
+
+			expect((await worker.connect(TAB_2)).sessions).toBeNull();
+
+			vi.advanceTimersByTime(1_000);
+			lastSocket().open();
+			expect((await worker.connect({ ...OPTIONS, tab_id: 'tab-3' })).sessions).toBeNull();
+		});
+	});
+
+	describe('closed tabs', () => {
+		it('keeps a room open while a tab is left in it, and tears it down when the last one closes', async () => {
+			// A tab that closes or crashes never calls disconnect(); the worker hears
+			// it only through the Web Lock the tab held.
+			const locks = new FakeLocks();
+			vi.stubGlobal('navigator', { locks });
+			const worker = new WebsocketWorker();
+			await worker.connect({ ...OPTIONS, tab_lock: 'lock-1' });
+			await worker.connect({ ...TAB_2, tab_lock: 'lock-2' });
+			const socket = lastSocket();
+			socket.open();
+			expect(locks.requested).toEqual(['lock-1', 'lock-2']);
+
+			locks.release('lock-1');
+			await flush();
+			expect(socket.close).not.toHaveBeenCalled();
+			expect(await worker.getStatus('org1')).toBe('connected');
+
+			locks.release('lock-2');
+			await flush();
+			expect(socket.close).toHaveBeenCalledWith(1000, 'Client disconnect');
+			expect(channel().close).toHaveBeenCalled();
+			expect(await worker.getStatus('org1')).toBe('disconnected');
+		});
+
+		it('removes a closed tab from every room it was in, and watches it once', async () => {
+			const locks = new FakeLocks();
+			vi.stubGlobal('navigator', { locks });
+			const worker = new WebsocketWorker();
+			await worker.connect({ ...OPTIONS, tab_lock: 'lock-1' });
+			await worker.connect({ ...OPTIONS, channel_name: 'org2', tab_lock: 'lock-1' });
+			expect(locks.requested).toEqual(['lock-1']);
+
+			locks.release('lock-1');
+			await flush();
+			expect(
+				FakeWebSocket.instances.every((socket) => socket.close.mock.calls.length),
+			).toBe(true);
+			expect(await worker.getStatus('org1')).toBe('disconnected');
+			expect(await worker.getStatus('org2')).toBe('disconnected');
+		});
+
+		it('tells the tab whether it is watching its lock', async () => {
+			const locks = new FakeLocks();
+			vi.stubGlobal('navigator', { locks });
+			const worker = new WebsocketWorker();
+			expect((await worker.connect({ ...OPTIONS, tab_lock: 'lock-1' })).watched).toBe(
+				true,
+			);
+			// A second client in the same tab: still watched, by the one request
+			expect((await worker.connect({ ...OPTIONS, tab_lock: 'lock-1' })).watched).toBe(
+				true,
+			);
+			expect(locks.requested).toEqual(['lock-1']);
+			// A tab without Web Locks has no lock to watch
+			expect((await worker.connect(TAB_2)).watched).toBe(false);
+		});
+
+		it('tells the tab it is not watched when the worker has no Web Locks', async () => {
+			const worker = new WebsocketWorker();
+			expect((await worker.connect({ ...OPTIONS, tab_lock: 'lock-1' })).watched).toBe(
+				false,
+			);
+		});
+
+		it('tells the tab it is not watched when the lock request is refused', async () => {
+			const request = vi.fn(async () => {
+				throw new DOMException('opaque origin', 'SecurityError');
+			});
+			vi.stubGlobal('navigator', { locks: { request } });
+			const worker = new WebsocketWorker();
+			expect((await worker.connect({ ...OPTIONS, tab_lock: 'lock-1' })).watched).toBe(
+				false,
+			);
+			// Not remembered as watched: the next join asks again
+			expect(
+				(await worker.connect({ ...OPTIONS, channel_name: 'org2', tab_lock: 'lock-1' }))
+					.watched,
+			).toBe(false);
+			expect(request).toHaveBeenCalledTimes(2);
+		});
+
+		it('keeps the room while another client in the same tab is still in it', async () => {
+			const worker = new WebsocketWorker();
+			await worker.connect(OPTIONS);
+			await worker.connect(OPTIONS); // a second WebsocketClient in the same tab
+			await worker.disconnect('org1', 'tab-1');
+			expect(lastSocket().close).not.toHaveBeenCalled();
+			await worker.disconnect('org1', 'tab-1');
+			expect(lastSocket().close).toHaveBeenCalled();
+		});
+	});
+
+	describe('transport', () => {
+		const ports: MessagePort[] = [];
+		afterEach(() => {
+			while (ports.length) ports.pop()?.close();
+		});
+
+		/** A worker served on one end of a real MessageChannel, called from the other. */
+		function served() {
+			const worker = new WebsocketWorker();
+			const { port1, port2 } = new MessageChannel();
+			ports.push(port1, port2);
+			servePort(worker, port1 as unknown as MessageEndpoint);
+			return wrapPort(port2 as unknown as MessageEndpoint);
+		}
+
+		it('runs calls on the worker and resolves with their results', async () => {
+			const remote = served();
+			await remote.connect(OPTIONS);
+			expect(await remote.getStatus('org1')).toBe('connecting');
+			lastSocket().open();
+			expect(await remote.getStatus('org1')).toBe('connected');
+			await remote.send('org1', { event: 'cursor:move', x: 2 });
+			expect(lastSocket().sent).toContain(JSON.stringify({ event: 'cursor:move', x: 2 }));
+		});
+
+		it('rejects with the DelightError the worker threw', async () => {
+			const remote = served();
+			const error = await remote.send('org1', { event: 'x' }).catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(DelightError);
+			expect(error).toMatchObject({ message: 'WebSocket not connected', status: 503 });
+		});
+
+		it('rejects pending and later calls once the worker fails', async () => {
+			const { port1, port2 } = new MessageChannel();
+			ports.push(port1, port2);
+			const failures = new EventTarget();
+			// Nothing serves port1: a worker whose script never loaded
+			const remote = wrapPort(port2 as unknown as MessageEndpoint, failures);
+			const pending = remote.connect(OPTIONS);
+
+			failures.dispatchEvent(new Event('error'));
+
+			const error = await pending.catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(DelightError);
+			expect(error).toMatchObject({ status: 503 });
+			await expect(remote.getStatus('org1')).rejects.toMatchObject({ status: 503 });
+		});
+
+		describe('getWsWorker', () => {
+			/** A SharedWorker whose other end the test serves, or leaves silent. */
+			class FakeSharedWorker extends EventTarget {
+				static instances: FakeSharedWorker[] = [];
+				port: MessagePort;
+				worker_port: MessagePort;
+				constructor(public url: URL) {
+					super();
+					const { port1, port2 } = new MessageChannel();
+					ports.push(port1, port2);
+					this.port = port2;
+					this.worker_port = port1;
+					FakeSharedWorker.instances.push(this);
+				}
+			}
+
+			it('builds a new worker after the first one fails, so a stalled call does not stall the next', async () => {
+				vi.stubGlobal('SharedWorker', FakeSharedWorker);
+				const failing = await getWsWorker();
+				const stalled = failing.connect({ ...OPTIONS, tab_id: failing.tab_id });
+
+				// The script 404'd after a deploy: the call would never be answered
+				FakeSharedWorker.instances[0].dispatchEvent(new Event('error'));
+				await expect(stalled).rejects.toMatchObject({ status: 503 });
+
+				const rebuilt = await getWsWorker();
+				expect(rebuilt).not.toBe(failing);
+				expect(FakeSharedWorker.instances).toHaveLength(2);
+				servePort(
+					new WebsocketWorker(),
+					FakeSharedWorker.instances[1].worker_port as unknown as MessageEndpoint,
+				);
+				expect(await rebuilt.connect({ ...OPTIONS, tab_id: rebuilt.tab_id })).toEqual({
+					watched: false,
+					sessions: null,
+				});
+				expect(await getWsWorker()).toBe(rebuilt);
+
+				FakeSharedWorker.instances[1].dispatchEvent(new Event('error'));
+			});
+
+			it('tries again after building the worker threw', async () => {
+				let refuse = true;
+				vi.stubGlobal(
+					'SharedWorker',
+					class extends FakeSharedWorker {
+						constructor(url: URL) {
+							if (refuse) throw new DOMException('blocked', 'SecurityError');
+							super(url);
+						}
+					},
+				);
+				await expect(getWsWorker()).rejects.toThrow('blocked');
+				refuse = false;
+				const worker = await getWsWorker();
+				expect(worker.tab_id).toBeTruthy();
+
+				FakeSharedWorker.instances.at(-1)!.dispatchEvent(new Event('error'));
+			});
 		});
 	});
 });

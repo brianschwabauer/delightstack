@@ -3,7 +3,7 @@
 	"version": "2.5.0",
 	"type": "module",
 	"license": "MIT",
-	"description": "Real-time WebSocket presence and messaging for Cloudflare Durable Objects, with a reactive Svelte client over Comlink.",
+	"description": "Real-time WebSocket presence and messaging for Cloudflare Durable Objects, with a reactive Svelte client shared across tabs by a SharedWorker.",
 	"keywords": [
 		"websocket",
 		"realtime",
@@ -11,7 +11,6 @@
 		"durable-objects",
 		"cloudflare",
 		"workers",
-		"comlink",
 		"svelte",
 		"delightstack"
 	],
@@ -63,21 +62,29 @@
 		"test": "vitest run"
 	},
 	"peerDependencies": {
+		"@delightstack/database": "workspace:^",
+		"@sveltejs/kit": "^2.0.0",
 		"svelte": "^5.36.0"
 	},
 	"peerDependenciesMeta": {
+		"@delightstack/database": {
+			"optional": true
+		},
+		"@sveltejs/kit": {
+			"optional": true
+		},
 		"svelte": {
 			"optional": true
 		}
 	},
 	"dependencies": {
-		"@delightstack/database": "workspace:^",
-		"@delightstack/utilities": "workspace:^",
-		"comlink": "^4.4.2"
+		"@delightstack/utilities": "workspace:^"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^4.20251120.0",
+		"@delightstack/database": "workspace:^",
 		"@edge-runtime/vm": "^5.0.0",
+		"@sveltejs/kit": "^2.26.0",
 		"@sveltejs/package": "^2.4.0",
 		"svelte": "^5.36.16",
 		"svelte-check": "^4.3.0",

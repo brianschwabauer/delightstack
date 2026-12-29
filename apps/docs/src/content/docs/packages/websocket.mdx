@@ -14,7 +14,8 @@ per room with hibernation support.
 - **Room-scoped** — one Durable Object per room/org; connections in a room share an instance for
   broadcast and presence.
 - **Hibernation API** — the DO sleeps between messages and recovers session state on wake.
-- **SharedWorker multiplexing** — a single SharedWorker holds one WebSocket per room across all tabs.
+- **SharedWorker multiplexing** — a single SharedWorker holds one WebSocket per room across all tabs,
+  and closes it once the last tab in the room leaves or closes.
 - **Reactive presence** — `ws.sessions` is a Svelte 5 `$state` array, always current.
 - **Typed events & metadata** — pass a custom event map and session-metadata type as generics.
 - **Auto-reconnect** — exponential backoff with jitter and client ping keep-alive.
@@ -51,13 +52,34 @@ Declare it in `wrangler.toml` (see [Architecture](/getting-started/architecture/
 import { createWebsocketHandle } from '@delightstack/websocket/server';
 
 export const websocketHandle = createWebsocketHandle({
-	getServer: (event) => event.platform.env.WS,
-	// authorizes via @delightstack/auth locals by default
+	// authorizes via @delightstack/auth locals by default; session_meta is the
+	// result, and its room is the org from those locals
+	getWebsocket: (event, session_meta) => {
+		if (!session_meta.room) return undefined;
+		const ws = event.platform.env.WS;
+		return ws.get(ws.idFromName(session_meta.room));
+	},
 });
 ```
 
 The handle intercepts `/api/websocket` upgrade requests, authorizes them, and forwards to the DO for
-the connecting room.
+the authorized room. Pick the DO from `session_meta.room`, never from the request: anyone can edit a
+URL.
+
+A handshake carries the user's cookies but is not covered by SvelteKit's CSRF check, so an upgrade
+whose `Origin` is neither on the request's own host nor listed in `allowed_origins` is refused with 403, and
+so is an `http:` origin when the request is `https:`. An upgrade with no `Origin` header is allowed. A
+refused origin looks like a connection that never opens, so when a cross-origin client keeps
+reconnecting, check `allowed_origins` first.
+
+```typescript
+createWebsocketHandle({
+	allowed_origins: ['https://admin.example.com'],
+	getWebsocket: (event, session_meta) => {
+		/* ... */
+	},
+});
+```
 
 ## 3. Connect from the client
 

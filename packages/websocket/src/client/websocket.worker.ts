@@ -1,4 +1,9 @@
-import { expose } from 'comlink';
+import { DelightError, type DelightErrorData } from '@delightstack/utilities';
+import type {
+	SessionConnectedMessage,
+	SessionDisconnectedMessage,
+	SessionListMessage,
+} from '../types/index.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -9,6 +14,28 @@ interface ConnectOptions {
 	url: string;
 	/** Channel name for BroadcastChannel event fan-out to tabs */
 	channel_name: string;
+	/** The joining tab; its place in the room is counted by this id */
+	tab_id: string;
+	/**
+	 * The Web Lock the tab holds for as long as it is open, or null when the tab
+	 * has no Web Locks. The worker asks for the same lock: it is granted only
+	 * once the tab has closed, crashed or navigated away.
+	 */
+	tab_lock: string | null;
+}
+
+/** What a tab learns from joining a room */
+export interface ConnectResult {
+	/**
+	 * Whether the worker is waiting on the tab's Web Lock. When it is not, the
+	 * worker cannot tell the tab closed, so the tab has to leave by itself.
+	 */
+	watched: boolean;
+	/**
+	 * The room's sessions when the tab joined an open connection that already
+	 * has them, or null. The server sends its list only when the socket opens.
+	 */
+	sessions: SessionListMessage['sessions'] | null;
 }
 
 type WorkerStatus =
@@ -25,7 +52,18 @@ interface Connection {
 	url: string;
 	channel_name: string;
 	status: WorkerStatus;
-	tab_count: number;
+	/**
+	 * The tabs in this room, by tab id, each with how many of its clients joined
+	 * (two `WebsocketClient`s in one tab are two joins). Empty means nobody is
+	 * listening and the connection is torn down.
+	 */
+	tabs: Map<string, number>;
+	/**
+	 * The room's sessions as of the latest `session:*` frame, or null before the
+	 * current socket's `session:list`. The server sends that list only when the
+	 * socket opens, so a tab joining an open connection is handed this copy.
+	 */
+	sessions: SessionListMessage['sessions'] | null;
 	reconnect_attempts: number;
 	reconnect_timer: ReturnType<typeof setTimeout> | null;
 	ping_timer: ReturnType<typeof setInterval> | null;
@@ -66,21 +104,24 @@ const PING_MESSAGE = JSON.stringify({ event: 'ping' });
 
 export class WebsocketWorker {
 	#connections = new Map<string, Connection>();
+	/** Tabs whose Web Lock the worker waits on, each with whether the wait took. */
+	#watched_tabs = new Map<string, Promise<boolean>>();
 
 	/**
-	 * Connect to the WebSocket server for a given org.
-	 * If a connection for this channel_name already exists, increments the tab count.
+	 * Connect a tab to the WebSocket server for a given room.
+	 * If a connection for this channel_name already exists, the tab joins it.
 	 * Otherwise creates a new connection and starts the WebSocket.
 	 */
-	async connect(options: ConnectOptions): Promise<void> {
+	async connect(options: ConnectOptions): Promise<ConnectResult> {
+		const watching = this.#watchTab(options.tab_id, options.tab_lock);
 		const existing = this.#connections.get(options.channel_name);
 		if (existing) {
-			existing.tab_count++;
+			existing.tabs.set(options.tab_id, (existing.tabs.get(options.tab_id) ?? 0) + 1);
 			// The server refused this session; a tab connecting is a reason to ask again.
 			if (existing.status === 'unauthorized') {
 				existing.reconnect_attempts = 0;
 				this.#doConnect(existing);
-				return;
+				return { watched: await watching, sessions: null };
 			}
 			// Announce the status this connection is ALREADY in. `#setStatus` only fires on
 			// socket transitions, so a tab joining an already-open socket would otherwise
@@ -90,7 +131,9 @@ export class WebsocketWorker {
 			// is safe: the client only dispatches ws:connected / ws:disconnected when the
 			// status actually changes.
 			this.#announceStatus(existing);
-			return;
+			// Same for who is here: the server's list went out when the socket opened.
+			// Only the joining tab gets it; the others already have it.
+			return { watched: await watching, sessions: existing.sessions };
 		}
 
 		const conn: Connection = {
@@ -99,7 +142,8 @@ export class WebsocketWorker {
 			url: options.url,
 			channel_name: options.channel_name,
 			status: 'disconnected',
-			tab_count: 1,
+			tabs: new Map([[options.tab_id, 1]]),
+			sessions: null,
 			reconnect_attempts: 0,
 			reconnect_timer: null,
 			ping_timer: null,
@@ -111,27 +155,28 @@ export class WebsocketWorker {
 		};
 		this.#connections.set(options.channel_name, conn);
 		this.#doConnect(conn);
+		return { watched: await watching, sessions: null };
 	}
 
 	/**
-	 * Disconnect a tab from a specific org's connection.
-	 * Decrements tab count; tears down the connection when the last tab leaves.
+	 * Disconnect one of a tab's clients from a room's connection. Tears the
+	 * connection down when the last tab leaves.
 	 */
-	async disconnect(channel_name: string): Promise<void> {
+	async disconnect(channel_name: string, tab_id: string): Promise<void> {
 		const conn = this.#connections.get(channel_name);
 		if (!conn) return;
 
-		conn.tab_count = Math.max(0, conn.tab_count - 1);
-		if (conn.tab_count === 0) {
-			this.#teardown(conn);
-		}
+		const joins = conn.tabs.get(tab_id) ?? 0;
+		if (joins > 1) conn.tabs.set(tab_id, joins - 1);
+		else conn.tabs.delete(tab_id);
+		if (conn.tabs.size === 0) this.#teardown(conn);
 	}
 
 	/** Send a JSON message on a specific org's connection. */
 	async send(channel_name: string, message: Record<string, unknown>): Promise<void> {
 		const conn = this.#connections.get(channel_name);
 		if (!conn?.ws || conn.ws.readyState !== WebSocket.OPEN) {
-			throw new Error('WebSocket not connected');
+			throw new DelightError({ message: 'WebSocket not connected', status: 503 });
 		}
 		conn.ws.send(JSON.stringify(message));
 	}
@@ -185,6 +230,66 @@ export class WebsocketWorker {
 	// Private
 	// -----------------------------------------------------------------------
 
+	/**
+	 * A tab that closes, crashes or reloads never calls `disconnect()`, and this
+	 * worker outlives it. Waiting on the lock the tab holds is how the worker
+	 * hears that it is gone. Resolves with whether the worker is waiting, so a
+	 * tab it cannot watch knows to leave by itself.
+	 */
+	#watchTab(tab_id: string, tab_lock: string | null): Promise<boolean> {
+		if (!tab_lock) return Promise.resolve(false);
+		const watching = this.#watched_tabs.get(tab_id);
+		if (watching) return watching;
+		const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+		if (!locks) return Promise.resolve(false);
+		let refused = false;
+		const refuse = () => {
+			refused = true;
+			this.#watched_tabs.delete(tab_id);
+		};
+		try {
+			locks.request(tab_lock, () => this.#tabGone(tab_id)).catch(refuse);
+		} catch {
+			refuse();
+		}
+		// A request the worker may not make (opaque origin, bad name) is rejected
+		// at once, so its `catch` runs before this microtask does
+		const answer = Promise.resolve().then(() => !refused);
+		if (!refused) this.#watched_tabs.set(tab_id, answer);
+		return answer;
+	}
+
+	/** Remove a closed tab from every room, tearing down rooms left empty. */
+	#tabGone(tab_id: string): void {
+		this.#watched_tabs.delete(tab_id);
+		for (const conn of this.#connections.values()) {
+			if (conn.tabs.delete(tab_id) && conn.tabs.size === 0) this.#teardown(conn);
+		}
+	}
+
+	/** Keep {@link Connection.sessions} current from the frames the server sends. */
+	#trackSessions(conn: Connection, data: { event?: unknown }): void {
+		if (data.event === 'session:list') {
+			conn.sessions = (data as SessionListMessage).sessions;
+		} else if (!conn.sessions) {
+			return;
+		} else if (data.event === 'session:connected') {
+			const message = data as SessionConnectedMessage;
+			conn.sessions = [
+				...conn.sessions,
+				{
+					ws_session_id: message.ws_session_id,
+					...(message.meta != null && { meta: message.meta }),
+				},
+			];
+		} else if (data.event === 'session:disconnected') {
+			const message = data as SessionDisconnectedMessage;
+			conn.sessions = conn.sessions.filter(
+				(session) => session.ws_session_id !== message.ws_session_id,
+			);
+		}
+	}
+
 	#doConnect(conn: Connection): void {
 		// Clear any ping timer left over from a previous connection attempt
 		// (e.g. a socket that errored without ever firing onclose).
@@ -205,6 +310,8 @@ export class WebsocketWorker {
 			}
 			conn.ws = null;
 		}
+		// The new socket's server sends its own list; until then the old one is stale
+		conn.sessions = null;
 		this.#setStatus(conn, conn.reconnect_attempts > 0 ? 'reconnecting' : 'connecting');
 		const attempt = ++conn.attempt;
 		let opened = false;
@@ -231,6 +338,7 @@ export class WebsocketWorker {
 				const data = JSON.parse(event.data as string);
 				// Skip pong messages — they're just keep-alive responses
 				if (data?.event === 'pong') return;
+				if (data) this.#trackSessions(conn, data);
 				// Fan out to all tabs listening on this org's channel
 				conn.channel.postMessage(data);
 			} catch {
@@ -280,6 +388,8 @@ export class WebsocketWorker {
 	 */
 	#scheduleReconnect(conn: Connection): void {
 		this.#clearReconnectTimer(conn);
+		// Whoever was here when the socket dropped may be gone by the time it is back
+		conn.sessions = null;
 		this.#setStatus(conn, 'reconnecting');
 
 		const delay = Math.min(
@@ -399,19 +509,74 @@ export class WebsocketWorker {
 }
 
 // ---------------------------------------------------------------------------
-// Expose via Comlink (supports SharedWorker and Worker)
+// Tab ↔ worker calls over postMessage (supports SharedWorker and Worker)
 // ---------------------------------------------------------------------------
+
+/** The worker methods a tab can call */
+export type WorkerMethod = 'connect' | 'disconnect' | 'send' | 'nudge' | 'getStatus';
+
+/** A tab's call: answered by a {@link WorkerResponse} with the same `id` */
+export interface WorkerRequest {
+	id: number;
+	method: WorkerMethod;
+	args: unknown[];
+}
+
+/** The method's result, or the error it threw as `DelightError` data */
+export type WorkerResponse =
+	| { id: number; result: unknown }
+	| { id: number; error: DelightErrorData };
+
+/** A MessagePort, a Worker, or a dedicated worker's own global scope */
+export interface MessageEndpoint {
+	addEventListener(type: 'message', listener: (event: MessageEvent) => void): void;
+	postMessage(message: unknown): void;
+	start?(): void;
+}
+
+const WORKER_METHODS = new Set<string>([
+	'connect',
+	'disconnect',
+	'send',
+	'nudge',
+	'getStatus',
+] satisfies WorkerMethod[]);
+
+/** Answer the calls a tab makes on `endpoint` by running them on `worker`. */
+export function servePort(worker: WebsocketWorker, endpoint: MessageEndpoint): void {
+	endpoint.addEventListener('message', (event) => {
+		const request = event.data as Partial<WorkerRequest> | null;
+		if (typeof request?.id !== 'number') return;
+		const { id, method, args } = request;
+		void (async () => {
+			try {
+				if (!method || !WORKER_METHODS.has(method)) {
+					throw DelightError.notFound(`Unknown websocket worker method: ${method}`);
+				}
+				const run = worker[method] as (...call_args: unknown[]) => Promise<unknown>;
+				const result = await run.apply(worker, args ?? []);
+				endpoint.postMessage({ id, result } satisfies WorkerResponse);
+			} catch (error) {
+				endpoint.postMessage({
+					id,
+					error: DelightError.from(error).toJSON(),
+				} satisfies WorkerResponse);
+			}
+		})();
+	});
+	endpoint.start?.();
+}
 
 const worker = new WebsocketWorker();
 
-// Regular Worker mode
-expose(worker);
+// Regular Worker mode: the tab talks to this global scope directly
+servePort(worker, self as unknown as MessageEndpoint);
 
 // Workers hear the network come back too; reconnect without waiting out a backoff.
 self.addEventListener('online', () => worker.nudgeAll());
 
-// SharedWorker mode — expose on each connecting port
+// SharedWorker mode: each tab connects with its own port
 self.addEventListener('connect', (event) => {
 	const port = (event as MessageEvent)?.ports?.[0];
-	if (port) expose(worker, port);
+	if (port) servePort(worker, port);
 });

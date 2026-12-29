@@ -12,6 +12,7 @@ import {
 interface EventOverrides {
 	pathname?: string;
 	upgrade?: boolean;
+	origin?: string;
 	locals?: Record<string, unknown>;
 }
 
@@ -20,6 +21,7 @@ function makeEvent(overrides: EventOverrides = {}): RequestEvent {
 	const url = new URL(`https://example.com${overrides.pathname ?? '/api/websocket'}`);
 	const headers = new Headers();
 	if (overrides.upgrade !== false) headers.set('Upgrade', 'websocket');
+	if (overrides.origin) headers.set('Origin', overrides.origin);
 	return {
 		url,
 		request: { url: url.href, method: 'GET', headers },
@@ -168,6 +170,105 @@ describe('createWebsocketHandle', () => {
 		expect(JSON.parse(init.headers.get('X-WS-Meta')!)).toEqual({
 			room: 'r1',
 			meta: { role: 'admin' },
+		});
+	});
+
+	it('hands getWebsocket the authorize result, so the room it routes to is the authorized one', async () => {
+		const { stub } = makeStub();
+		const getWebsocket = vi.fn(() => stub);
+		const session_meta = { room: 'r1', meta: { user_id: 'u1' } };
+		await run({ authorize: () => session_meta, getWebsocket }, makeEvent());
+
+		expect(getWebsocket).toHaveBeenCalledTimes(1);
+		expect(getWebsocket.mock.calls[0]).toEqual([expect.anything(), session_meta]);
+	});
+
+	describe('Origin', () => {
+		it('lets a same-origin upgrade through', async () => {
+			const { stub, fetch_mock } = makeStub();
+			const { response } = await run(
+				{ getWebsocket: () => stub },
+				makeEvent({ locals: auth_locals, origin: 'https://example.com' }),
+			);
+			expect(response.status).toBe(200);
+			expect(fetch_mock).toHaveBeenCalledTimes(1);
+		});
+
+		it('lets an upgrade through when a TLS proxy makes the request URL http', async () => {
+			const { stub, fetch_mock } = makeStub();
+			const event = makeEvent({ locals: auth_locals, origin: 'https://example.com' });
+			(event as { url: URL }).url = new URL('http://example.com/api/websocket');
+			const { response } = await run({ getWebsocket: () => stub }, event);
+			expect(response.status).toBe(200);
+			expect(fetch_mock).toHaveBeenCalledTimes(1);
+		});
+
+		it('refuses an upgrade from another origin with 403', async () => {
+			const { stub, fetch_mock } = makeStub();
+			const { response, resolve } = await run(
+				{ getWebsocket: () => stub },
+				makeEvent({ locals: auth_locals, origin: 'https://evil.example.net' }),
+			);
+			expect(response.status).toBe(403);
+			expect(fetch_mock).not.toHaveBeenCalled();
+			expect(resolve).not.toHaveBeenCalled();
+		});
+
+		it('lets an upgrade from a listed origin through', async () => {
+			const { stub, fetch_mock } = makeStub();
+			const { response } = await run(
+				{ getWebsocket: () => stub, allowed_origins: ['https://admin.example.net'] },
+				makeEvent({ locals: auth_locals, origin: 'https://admin.example.net' }),
+			);
+			expect(response.status).toBe(200);
+			expect(fetch_mock).toHaveBeenCalledTimes(1);
+		});
+
+		it('refuses an http origin on the same host when the request is https', async () => {
+			// Without HSTS a network attacker can serve an http: page on the host
+			const { stub, fetch_mock } = makeStub();
+			const { response } = await run(
+				{ getWebsocket: () => stub },
+				makeEvent({ locals: auth_locals, origin: 'http://example.com' }),
+			);
+			expect(response.status).toBe(403);
+			expect(fetch_mock).not.toHaveBeenCalled();
+		});
+
+		it('matches a listed origin regardless of case and a trailing slash', async () => {
+			const { stub, fetch_mock } = makeStub();
+			const { response } = await run(
+				{
+					getWebsocket: () => stub,
+					allowed_origins: ['not a url', 'https://Admin.example.net/'],
+				},
+				makeEvent({ locals: auth_locals, origin: 'https://admin.example.net' }),
+			);
+			expect(response.status).toBe(200);
+			expect(fetch_mock).toHaveBeenCalledTimes(1);
+		});
+
+		it('treats the Upgrade header case-insensitively', async () => {
+			const { stub, fetch_mock } = makeStub();
+			const event = makeEvent({
+				locals: auth_locals,
+				origin: 'https://evil.example.net',
+			});
+			event.request.headers.set('Upgrade', 'WebSocket');
+			const { response, resolve } = await run({ getWebsocket: () => stub }, event);
+			expect(response.status).toBe(403);
+			expect(resolve).not.toHaveBeenCalled();
+			expect(fetch_mock).not.toHaveBeenCalled();
+		});
+
+		it('lets an upgrade with no Origin header through', async () => {
+			const { stub, fetch_mock } = makeStub();
+			const { response } = await run(
+				{ getWebsocket: () => stub },
+				makeEvent({ locals: auth_locals }),
+			);
+			expect(response.status).toBe(200);
+			expect(fetch_mock).toHaveBeenCalledTimes(1);
 		});
 	});
 });

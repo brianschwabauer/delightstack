@@ -25,6 +25,12 @@ interface WebsocketAuthLocals {
 // Config
 // ---------------------------------------------------------------------------
 
+/** What `authorize` returns to admit a connection */
+type AuthorizedSession = Omit<
+	WebsocketSessionMeta<Record<string, unknown>>,
+	'ws_session_id'
+>;
+
 /** Options for `createWebsocketHandle()` */
 export interface WebsocketHandleOptions {
 	/**
@@ -34,30 +40,35 @@ export interface WebsocketHandleOptions {
 	path?: string;
 
 	/**
-	 * Returns the WebSocket Durable Object stub for the given request.
-	 * The handle passes session metadata to the DO via internal headers.
+	 * Returns the WebSocket Durable Object stub for an authorized upgrade.
+	 * `session_meta` is what `authorize` returned: pick the Durable Object from
+	 * `session_meta.room`, never from the request, so a client cannot join a
+	 * room it was not authorized for by editing the URL. The handle passes
+	 * `session_meta` on to the DO in an internal header.
 	 * Return undefined if no WebSocket is available.
 	 *
 	 * @example
 	 * ```ts
-	 * // With @delightstack/auth (org-scoped):
-	 * getWebsocket: (event) => {
-	 *   const locals = event.locals as AuthLocals & App.Locals;
-	 *   if (!locals.org_id) return undefined;
+	 * getWebsocket: (event, session_meta) => {
+	 *   if (!session_meta.room) return undefined;
 	 *   const platform = event.platform as App.Platform;
-	 *   return platform.env.WS.get(platform.env.WS.idFromName(locals.org_id));
-	 * }
-	 *
-	 * // Standalone (custom room):
-	 * getWebsocket: (event) => {
-	 *   const room = event.url.searchParams.get('room');
-	 *   if (!room) return undefined;
-	 *   const platform = event.platform as App.Platform;
-	 *   return platform.env.WS.get(platform.env.WS.idFromName(room));
+	 *   return platform.env.WS.get(platform.env.WS.idFromName(session_meta.room));
 	 * }
 	 * ```
 	 */
-	getWebsocket: (event: RequestEvent) => { fetch: typeof fetch } | undefined;
+	getWebsocket: (
+		event: RequestEvent,
+		session_meta: AuthorizedSession,
+	) => { fetch: typeof fetch } | undefined;
+
+	/**
+	 * Origins, besides the request's own, allowed to open a socket from a
+	 * browser (e.g. `['https://admin.example.com']`). A handshake carries
+	 * cookies but is not covered by SvelteKit's CSRF check, so an upgrade with
+	 * any other `Origin` is refused with 403. An upgrade with no `Origin`
+	 * header did not come from a browser page and is allowed.
+	 */
+	allowed_origins?: string[];
 
 	/**
 	 * Custom authorization callback. Return session metadata to allow the
@@ -78,12 +89,7 @@ export interface WebsocketHandleOptions {
 	 */
 	authorize?: (
 		event: RequestEvent,
-	) =>
-		| Omit<WebsocketSessionMeta<Record<string, unknown>>, 'ws_session_id'>
-		| undefined
-		| Promise<
-				Omit<WebsocketSessionMeta<Record<string, unknown>>, 'ws_session_id'> | undefined
-		  >;
+	) => AuthorizedSession | undefined | Promise<AuthorizedSession | undefined>;
 }
 
 // ---------------------------------------------------------------------------
@@ -99,36 +105,53 @@ export interface WebsocketHandleOptions {
  *
  * @example
  * ```ts
- * // With @delightstack/auth (default):
+ * // With @delightstack/auth (default): the room is the org from auth locals
  * const websocketHandle = createWebsocketHandle({
- *   getWebsocket: (event) => {
- *     const locals = event.locals as AuthLocals & App.Locals;
- *     if (!locals.org_id) return undefined;
+ *   getWebsocket: (event, session_meta) => {
+ *     if (!session_meta.room) return undefined;
  *     const platform = event.platform as App.Platform;
- *     return platform.env.WS.get(platform.env.WS.idFromName(locals.org_id));
+ *     return platform.env.WS.get(platform.env.WS.idFromName(session_meta.room));
  *   },
  * });
  *
- * // Standalone with custom auth:
+ * // Standalone with custom auth: authorize decides the room
  * const websocketHandle = createWebsocketHandle({
  *   authorize: (event) => {
  *     const user = verifyMyAuth(event);
- *     if (!user) return undefined;
- *     return { meta: { user_id: user.id, user_name: user.name } };
+ *     const room = event.url.searchParams.get('room');
+ *     if (!user || !room || !userMayJoin(user, room)) return undefined;
+ *     return { room, meta: { user_id: user.id, user_name: user.name } };
  *   },
- *   getWebsocket: (event) => {
+ *   getWebsocket: (event, session_meta) => {
+ *     if (!session_meta.room) return undefined;
  *     const platform = event.platform as App.Platform;
- *     const room = event.url.searchParams.get('room') ?? 'default';
- *     return platform.env.WS.get(platform.env.WS.idFromName(room));
+ *     return platform.env.WS.get(platform.env.WS.idFromName(session_meta.room));
  *   },
  * });
  * ```
  */
 export function createWebsocketHandle(options: WebsocketHandleOptions): Handle {
 	const path = options.path ?? '/api/websocket';
+	// As origins, so case and a trailing slash in the option do not matter
+	const allowed_origins = new Set<string>();
+	for (const entry of options.allowed_origins ?? []) {
+		try {
+			allowed_origins.add(new URL(entry).origin);
+		} catch {
+			/* not a URL: it can match no Origin header */
+		}
+	}
 
 	return async ({ event, resolve }) => {
 		if (event.url.pathname !== path) return resolve(event);
+
+		const upgrade = event.request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+		if (upgrade && !originAllowed(event, allowed_origins)) {
+			return new Response(
+				JSON.stringify({ status: 403, message: 'Origin is not allowed' }),
+				{ status: 403, headers: { 'Content-Type': 'application/json' } },
+			);
+		}
 
 		// Authorize before looking for an upgrade. The client worker cannot see
 		// the status of a refused upgrade, so after a failed attempt it asks the
@@ -145,9 +168,9 @@ export function createWebsocketHandle(options: WebsocketHandleOptions): Handle {
 		}
 
 		// An authorized request that is not an upgrade is not ours to answer
-		if (event.request.headers.get('Upgrade') !== 'websocket') return resolve(event);
+		if (!upgrade) return resolve(event);
 
-		const ws_stub = options.getWebsocket(event);
+		const ws_stub = options.getWebsocket(event, session_meta);
 		if (!ws_stub) {
 			return new Response(
 				JSON.stringify({ status: 503, message: 'WebSocket not available' }),
@@ -165,6 +188,29 @@ export function createWebsocketHandle(options: WebsocketHandleOptions): Handle {
 			method: event.request.method,
 		});
 	};
+}
+
+/**
+ * No `Origin` means no browser page sent the request, so there is nothing to
+ * defend against; otherwise the origin must be on the request's own host or
+ * be one the app listed.
+ */
+function originAllowed(event: RequestEvent, allowed_origins: Set<string>) {
+	const origin = event.request.headers.get('Origin');
+	if (!origin) return true;
+	let parsed: URL;
+	try {
+		parsed = new URL(origin);
+	} catch {
+		return false;
+	}
+	if (allowed_origins.has(parsed.origin)) return true;
+	// Host, not the whole origin: behind a TLS-terminating proxy (and in
+	// `vite dev` behind one) the request URL reads `http:` while the page's
+	// Origin is `https:`. The other way round is a downgrade: a network
+	// attacker can serve an `http:` page on the same host when there is no HSTS.
+	if (parsed.protocol === 'http:' && event.url.protocol === 'https:') return false;
+	return parsed.host === event.url.host;
 }
 
 // ---------------------------------------------------------------------------
