@@ -57,6 +57,15 @@ Two things are deliberately left **unlayered** so they stay hard to override: th
 The design **tokens** (`tokens.css`) are plain custom properties on `html`, also unlayered —
 override any of them with normal specificity (see below).
 
+## Links
+
+An anchor without a class is styled as a text link: `--color-action-fg`, underlined, with a
+thicker underline on hover. An anchor with a class keeps the plain base style, `--color-text` with
+no underline. The class Svelte adds for scoped styles doesn't count, so a nav or card link styled
+as `nav a { … }` in a component needs its own `color` and `text-decoration: none`, or a class. The
+rule sits in the base layer with the specificity of a bare `a`, so any rule of your own overrides
+it.
+
 ## Press effect
 
 Give a custom pressable (a card, a row, an option) the press delightstack's own list rows have:

@@ -161,6 +161,23 @@
 		color: var(--color-text);
 	}
 
+	/* A link in running text has to look like one (WCAG 1.4.1), so an anchor with no
+	   class of its own is a text link; one with a class keeps the plain rule above. A
+	   Svelte scope class doesn't count as its own: in dev the Vite plugin puts one on
+	   every element of a styled component, so `a:not([class])` alone would match in a
+	   production build and never in dev. Svelte writes it first only when the anchor has
+	   no class attribute. No transition: the thickness goes from a keyword (from-font)
+	   to a length, which doesn't interpolate. */
+	a:where(:not([class]), [class^='svelte-']) {
+		color: var(--color-action-fg);
+		text-decoration: underline;
+		text-decoration-thickness: from-font;
+		text-underline-offset: 0.15em;
+		&:hover {
+			text-decoration-thickness: 2px;
+		}
+	}
+
 	/* WCAG 1.4.11 asks 3:1 of a focus indicator and 2.4.13 asks two pixels of it.
 	   One pixel of --color-border measures 1.7:1 against the light page and 1.6:1
 	   against a warmer one, so the previous ring — outline: none plus a 1px
