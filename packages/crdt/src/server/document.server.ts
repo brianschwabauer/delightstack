@@ -5,8 +5,9 @@ import {
 	VersionVector,
 	decodeImportBlobMeta,
 	type Frontiers,
+	type PeerID,
 } from '../loro.server.js';
-import { SCHEMA_STATEMENTS } from './schema.js';
+import { ADDED_COLUMNS, SCHEMA_STATEMENTS } from './schema.js';
 import { DEFAULT_SESSION_GAP_MS, deriveSessions } from './sessions.js';
 import { decodeFrontier, encodeFrontier, toBase64 } from './frontier.js';
 import type {
@@ -110,6 +111,117 @@ function exportShallowHere(doc: LoroDoc): Uint8Array {
 	return doc.export({ mode: 'shallow-snapshot', frontiers: doc.frontiers() });
 }
 
+/** Whether two `toJSON()` values are equal, whatever order their map keys come in. */
+function sameValue(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
+		return false;
+	}
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		return a.every((item, index) => sameValue(item, b[index]));
+	}
+	const a_record = a as Record<string, unknown>;
+	const b_record = b as Record<string, unknown>;
+	const keys = Object.keys(a_record);
+	if (keys.length !== Object.keys(b_record).length) return false;
+	return keys.every(
+		(key) => Object.hasOwn(b_record, key) && sameValue(a_record[key], b_record[key]),
+	);
+}
+
+/** A snapshot blob, and the document it was proven to rebuild. */
+interface ProvenSnapshot {
+	kind: 'shallow' | 'full';
+	blob: Uint8Array;
+	/** A fresh document built from `blob` (plus whatever `extra` imported into it). */
+	doc: LoroDoc;
+}
+
+/**
+ * Export a snapshot of `source` that provably rebuilds it, or `null`.
+ *
+ * Loro's shallow export of a frontier with several heads is unreliable: with
+ * three heads most such blobs throw when imported, and with two some import
+ * with the text in a different order. So every candidate is imported into a
+ * fresh document and compared with `source` (same frontier, same value)
+ * before anything trusts it. A shallow blob that fails is replaced by a
+ * `snapshot` export, which carries history and is stored as `full`.
+ *
+ * `extra` adds a proof on top: it gets the rebuilt document and its pending
+ * map, and returns whether the candidate passes.
+ */
+function exportProven(
+	source: LoroDoc,
+	kind: 'shallow' | 'full',
+	extra?: (rebuilt: LoroDoc, pending: PendingSpans) => boolean,
+): ProvenSnapshot | null {
+	const frontier = encodeFrontier(source.frontiers());
+	let value: unknown;
+	const candidates: { kind: 'shallow' | 'full'; exportBlob: () => Uint8Array }[] = [
+		{ kind: 'full', exportBlob: () => source.export({ mode: 'snapshot' }) },
+	];
+	if (kind === 'shallow') {
+		candidates.unshift({ kind: 'shallow', exportBlob: () => exportShallowHere(source) });
+	}
+	for (const candidate of candidates) {
+		const doc = new LoroDoc();
+		const pending: PendingSpans = new Map();
+		let blob: Uint8Array;
+		try {
+			blob = candidate.exportBlob();
+			importTracking(doc, blob, pending);
+		} catch {
+			continue;
+		}
+		if (pending.size > 0 || encodeFrontier(doc.frontiers()) !== frontier) continue;
+		value ??= source.toJSON();
+		if (!sameValue(doc.toJSON(), value)) continue;
+		if (extra && !extra(doc, pending)) continue;
+		return { kind: candidate.kind, blob, doc };
+	}
+	return null;
+}
+
+/**
+ * The ops Loro holds as pending in one document: for each peer, the end of the
+ * highest counter span it parked because a dependency had not arrived.
+ */
+type PendingSpans = Map<PeerID, number>;
+
+/**
+ * Import a blob into `doc`, keeping `pending` in step with what Loro parks.
+ *
+ * Loro has no query for whether a document holds pending ops. Each import's
+ * status reports only the spans *that* blob left pending, and an import that
+ * fills the gap reports them under `success`, so a single flag could be set
+ * but never cleared. A span is resolved once the oplog version covers its end:
+ * pending ops are not in the oplog, and a peer's counters enter it in order.
+ *
+ * Returns whether this blob left anything pending.
+ */
+function importTracking(doc: LoroDoc, bytes: Uint8Array, pending: PendingSpans): boolean {
+	const status = doc.import(bytes);
+	const parked = status.pending ?? new Map();
+	for (const [peer, span] of parked) {
+		pending.set(peer, Math.max(pending.get(peer) ?? 0, span.end));
+	}
+	if (pending.size === 0) return false;
+	const version = doc.oplogVersion();
+	for (const [peer, end] of pending) {
+		if ((version.get(peer) ?? 0) >= end) pending.delete(peer);
+	}
+	return [...parked.keys()].some((peer) => pending.has(peer));
+}
+
+/** Whether `version` holds any op that `than` lacks. */
+function hasOpsBeyond(version: VersionVector, than: VersionVector): boolean {
+	// -1: `than` is strictly behind. undefined: concurrent, so each holds ops
+	// the other lacks.
+	const order = than.compare(version);
+	return order === -1 || order === undefined;
+}
+
 interface UpdateRow {
 	seq: number;
 	op_id: string;
@@ -192,13 +304,30 @@ interface PreparedSnapshot {
 export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	readonly crdt_config: CrdtConfig;
 	#doc = new LoroDoc();
+	/**
+	 * What `#doc` holds as pending. A snapshot does not carry pending ops, so
+	 * while any are held neither {@link snapshot} nor {@link compact} may run:
+	 * the update would be gone by the time its dependency arrived.
+	 */
+	#pending: PendingSpans = new Map();
 	#hydrated = false;
+	/** The compaction in progress, which every {@link compact} call joins. */
+	#compaction: Promise<CompactionResult> | null = null;
 
 	constructor(ctx: DurableObjectState, env: Env, config: CrdtConfig = {}) {
 		super(ctx, env);
 		this.crdt_config = config;
 		const state = ctx as unknown as CrdtStateLike;
 		for (const statement of SCHEMA_STATEMENTS) state.storage.sql.exec(statement);
+		for (const added of ADDED_COLUMNS) {
+			const columns = state.storage.sql
+				.exec<{ name: string }>(`PRAGMA table_info(${added.table})`)
+				.toArray();
+			if (columns.some((column) => column.name === added.column)) continue;
+			state.storage.sql.exec(
+				`ALTER TABLE ${added.table} ADD COLUMN ${added.column} ${added.definition}`,
+			);
+		}
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -230,19 +359,34 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 * inline snapshot is always readable here; an R2-tiered one is not (R2 is
 	 * async), so the boundary snapshot is deliberately never offloaded — see
 	 * {@link compact}.
+	 *
+	 * A shallow snapshot is skipped while any update it covers is still in the
+	 * log. Starting from it would make this instance shallow at that point, and
+	 * a peer the previous instance could still serve incrementally would get
+	 * `reset`. Compaction deletes the rows its boundary snapshot covers, so a
+	 * shallow base never cuts off history that is still stored.
+	 *
+	 * The document is built aside and adopted only once every import has
+	 * succeeded. A hydration that throws leaves this instance unhydrated, so
+	 * every later call throws again instead of serving, extending and finally
+	 * compacting a partial document.
 	 */
 	private ensureHydrated(): void {
 		if (this.#hydrated) return;
-		this.#hydrated = true;
+		const doc = new LoroDoc();
+		const pending: PendingSpans = new Map();
 		const snapshot = this.sql
 			.exec<SnapshotRow>(
 				`SELECT * FROM crdt_snapshot WHERE blob IS NOT NULL
+				 AND (kind = 'full' OR NOT EXISTS (
+				   SELECT 1 FROM crdt_update WHERE crdt_update.seq <= crdt_snapshot.covers_seq
+				 ))
 				 ORDER BY covers_seq DESC, pinned ASC LIMIT 1`,
 			)
 			.toArray()[0];
 		let from_seq = 0;
 		if (snapshot) {
-			this.#doc.import(toBytes(snapshot.blob));
+			importTracking(doc, toBytes(snapshot.blob), pending);
 			from_seq = Number(snapshot.covers_seq);
 		}
 		const rows = this.sql
@@ -251,7 +395,22 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 				from_seq,
 			)
 			.toArray();
-		for (const row of rows) this.#doc.import(toBytes(row.update_blob));
+		for (const row of rows) {
+			importTracking(doc, toBytes(row.update_blob), pending);
+		}
+		this.#doc = doc;
+		this.#pending = pending;
+		this.#hydrated = true;
+	}
+
+	/**
+	 * Whether the document holds updates whose dependencies have not arrived.
+	 * While it does, {@link snapshot} and {@link compact} wait; see
+	 * {@link ApplyResult.left_pending} for what a caller should do about it.
+	 */
+	get has_pending_updates(): boolean {
+		this.ensureHydrated();
+		return this.#pending.size > 0;
 	}
 
 	/** The live document. Read-only by convention: write through {@link applyUpdate}. */
@@ -265,13 +424,24 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 		return encodeFrontier(this.doc.frontiers());
 	}
 
-	/** The highest `seq` in the op log, or 0 when the log is empty. */
+	/**
+	 * The highest `seq` the document holds, or 0 for an empty document.
+	 *
+	 * Not only `MAX(seq)` over the log: a compaction that trims every row
+	 * leaves the log empty until the next update, and the head then lives on
+	 * as the boundary snapshot's `covers_seq`.
+	 */
 	get head_seq(): number {
 		this.ensureHydrated();
 		const row = this.sql
-			.exec<{ head: number | null }>('SELECT MAX(seq) AS head FROM crdt_update')
-			.toArray()[0];
-		return Number(row?.head ?? 0);
+			.exec<{ head: number }>(
+				`SELECT MAX(
+				   COALESCE((SELECT MAX(seq) FROM crdt_update), 0),
+				   COALESCE((SELECT MAX(covers_seq) FROM crdt_snapshot), 0)
+				 ) AS head`,
+			)
+			.one();
+		return Number(row.head);
 	}
 
 	private lastInsertRowId(): number {
@@ -320,7 +490,13 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 * Loro parks it as pending and applies it when the gap fills, so the log
 	 * stays a faithful record of what arrived, and the frontier recorded on the
 	 * row is honestly "where the document was after this arrived" rather than
-	 * "where it would be if everything had arrived in order".
+	 * "where it would be if everything had arrived in order". The result says so
+	 * with `left_pending`, because the frontier alone does not: it stays where
+	 * it was, and nothing else tells the caller the edit is not in the document.
+	 *
+	 * An update that depends on history a compaction has trimmed is refused
+	 * with 410 `reset_required`: Loro cannot apply it, and neither can it ever
+	 * be applied later, so the device has to reset.
 	 */
 	applyUpdate(op_id: string, actor: Actor, blob: Uint8Array): ApplyResult {
 		this.ensureHydrated();
@@ -337,7 +513,12 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 			.exec<{ seq: number }>('SELECT seq FROM crdt_update WHERE op_id = ?', op_id)
 			.toArray()[0];
 		if (existing) {
-			return { applied: false, frontier: this.frontier, seq: Number(existing.seq) };
+			return {
+				applied: false,
+				left_pending: false,
+				frontier: this.frontier,
+				seq: Number(existing.seq),
+			};
 		}
 
 		const bytes = toBytes(blob);
@@ -351,9 +532,28 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 				detail: `op_id ${op_id} is ${bytes.byteLength} bytes; the limit is ${MAX_INLINE_BLOB_BYTES}.`,
 			});
 		}
+		let left_pending: boolean;
+		const was_shallow = this.#doc.isShallow();
 		try {
-			this.#doc.import(bytes);
+			left_pending = importTracking(this.#doc, bytes, this.#pending);
 		} catch (cause) {
+			// Loro refuses an update by throwing a plain string. A trap is a panic
+			// inside Loro, which can leave the document object half-changed, so the
+			// live document is rebuilt from the log before anything else touches it.
+			const trapped = cause instanceof WebAssembly.RuntimeError;
+			if (trapped) this.rehydrate();
+			// Dependencies older than the shallow history's start: Loro says so in
+			// the string for some shapes of update and panics for others (1.14.1).
+			if (String(cause).includes('shallow history') || (trapped && was_shallow)) {
+				throw new DelightError({
+					message:
+						'The update depends on history this document has trimmed. The device must reset: discard its local copy and bootstrap again.',
+					status: 410,
+					code: 'reset_required',
+					detail: `op_id ${op_id}`,
+					cause,
+				});
+			}
 			throw new DelightError({
 				message: 'The update could not be applied — it is not a valid Loro update blob.',
 				status: 400,
@@ -392,12 +592,13 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 				cause,
 			});
 		}
-		return { applied: true, frontier, seq: this.lastInsertRowId() };
+		return { applied: true, left_pending, frontier, seq: this.lastInsertRowId() };
 	}
 
 	/** Throw away the in-memory document and rebuild it from SQLite. */
 	private rehydrate(): void {
 		this.#doc = new LoroDoc();
+		this.#pending = new Map();
 		this.#hydrated = false;
 		this.ensureHydrated();
 	}
@@ -500,6 +701,11 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 * matter what compaction does*. {@link compact} enforces that by
 	 * materialising a snapshot at the frontier before it discards anything, so
 	 * every checkpoint taken is a permanent, if small, storage commitment.
+	 *
+	 * A snapshot already at this frontier is pinned here. Compaction only
+	 * snapshots checkpoints that have none, and it deletes unpinned snapshots
+	 * below its boundary, so an unpinned one would be the checkpoint's only
+	 * copy and would be thrown away.
 	 */
 	checkpoint(input: { kind: CheckpointKind; label: string; actor: Actor }): Checkpoint {
 		this.ensureHydrated();
@@ -511,17 +717,24 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 			frontier: this.frontier,
 			created_at: Date.now(),
 		};
-		this.sql.exec(
-			`INSERT INTO crdt_checkpoint (id, kind, label, actor, frontier, covers_seq, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			checkpoint.id,
-			checkpoint.kind,
-			checkpoint.label,
-			checkpoint.actor,
-			checkpoint.frontier,
-			this.head_seq,
-			checkpoint.created_at,
-		);
+		const covers_seq = this.head_seq;
+		this.store.transactionSync(() => {
+			this.sql.exec(
+				`INSERT INTO crdt_checkpoint (id, kind, label, actor, frontier, covers_seq, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				checkpoint.id,
+				checkpoint.kind,
+				checkpoint.label,
+				checkpoint.actor,
+				checkpoint.frontier,
+				covers_seq,
+				checkpoint.created_at,
+			);
+			this.sql.exec(
+				'UPDATE crdt_snapshot SET pinned = 1 WHERE frontier = ?',
+				checkpoint.frontier,
+			);
+		});
 		return checkpoint;
 	}
 
@@ -636,8 +849,14 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 *
 	 * The returned document's own log ends at the target, which is what makes
 	 * exporting it produce the past rather than the present.
+	 *
+	 * `pending` collects what the replayed document holds as pending at the
+	 * target, for a caller that is about to discard the rows behind it.
 	 */
-	private async replayTo(target_seq: number): Promise<LoroDoc> {
+	private async replayTo(
+		target_seq: number,
+		pending: PendingSpans = new Map(),
+	): Promise<LoroDoc> {
 		const doc = new LoroDoc();
 		const snapshot = this.sql
 			.exec<SnapshotRow>(
@@ -647,7 +866,7 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 			.toArray()[0];
 		let from_seq = 0;
 		if (snapshot) {
-			doc.import(await this.readSnapshot(snapshot));
+			importTracking(doc, await this.readSnapshot(snapshot), pending);
 			from_seq = Number(snapshot.covers_seq);
 		}
 		if (from_seq < target_seq) {
@@ -658,7 +877,7 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 					target_seq,
 				)
 				.toArray();
-			for (const row of rows) doc.import(toBytes(row.update_blob));
+			for (const row of rows) importTracking(doc, toBytes(row.update_blob), pending);
 		}
 		return doc;
 	}
@@ -713,18 +932,41 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 
 		const blob = this.#doc.export({ mode: 'update', from: before });
 		if (blob.byteLength > 0) {
-			const now = Date.now();
-			this.sql.exec(
-				`INSERT INTO crdt_update (op_id, actor, peer_id, update_blob, frontier, byte_size, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				`restore:${generateTimestampID()}`,
-				actor,
-				this.#doc.peerIdStr,
-				blob,
-				encodeFrontier(this.#doc.frontiers()),
-				blob.byteLength,
-				now,
-			);
+			const op_id = `restore:${generateTimestampID()}`;
+			// The revert is already in the live document. A row that cannot be
+			// stored means memory holds ops a restart would not reproduce, so it
+			// drops back to what the log holds, as `applyUpdate` does.
+			if (blob.byteLength > MAX_INLINE_BLOB_BYTES) {
+				this.rehydrate();
+				throw new DelightError({
+					message: 'The restore is too large to store.',
+					status: 413,
+					code: 'update_too_large',
+					detail: `${op_id} is ${blob.byteLength} bytes; the limit is ${MAX_INLINE_BLOB_BYTES}.`,
+				});
+			}
+			try {
+				this.sql.exec(
+					`INSERT INTO crdt_update (op_id, actor, peer_id, update_blob, frontier, byte_size, created_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+					op_id,
+					actor,
+					this.#doc.peerIdStr,
+					blob,
+					encodeFrontier(this.#doc.frontiers()),
+					blob.byteLength,
+					Date.now(),
+				);
+			} catch (cause) {
+				this.rehydrate();
+				throw new DelightError({
+					message: 'The restore could not be stored.',
+					status: 500,
+					code: 'update_not_persisted',
+					detail: op_id,
+					cause,
+				});
+			}
 		}
 		return this.checkpoint({ kind: 'restore', label: 'Restored version', actor });
 	}
@@ -784,9 +1026,10 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 * version predates that start is *unrecoverable in both directions*: it
 	 * cannot be caught up (a shallow snapshot silently no-ops when imported into
 	 * a document that is behind its start — `import` returns success and changes
-	 * nothing) and its own pending operations can never be accepted, because
-	 * their dependencies are gone here too. Nothing throws. The device simply
-	 * stops syncing, forever, and both sides believe they are fine.
+	 * nothing) and its own unsent operations can never be accepted, because
+	 * their dependencies are gone here too: {@link applyUpdate} refuses them with
+	 * 410 `reset_required`, and whatever the device wrote offline is lost when it
+	 * resets.
 	 *
 	 * So retention takes a floor at the least-advanced live peer. "Live" means
 	 * seen within `peer_floor_ttl_ms` (30 days by default): a device that has
@@ -798,19 +1041,85 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 * default for a server-authoritative deployment where clients are told to
 	 * re-bootstrap — but a deployment with real offline devices **must** call
 	 * {@link syncFor} (or {@link notePeer}) so they are known.
+	 *
+	 * A peer kept back for unsent work moves here as soon as that work has
+	 * arrived; see {@link advancePeers}.
 	 */
 	peerFloor(now = Date.now()): number | null {
+		this.ensureHydrated();
+		this.advancePeers();
 		const peers = this.listPeers(now);
 		if (peers.length === 0) return null;
 		return peers.reduce((lowest, peer) => Math.min(lowest, peer.acked_seq), Infinity);
 	}
 
 	/**
+	 * Move every peer whose stored `presented_version` this document now covers
+	 * to what that version proves, and clear it. Only `peer_key`'s row when one
+	 * is given.
+	 *
+	 * A peer is kept at its old floor while its version holds ops the server
+	 * lacks (see {@link syncFor}). Once those ops are here, the version it
+	 * presented proves what it held when it wrote them, so the floor can move
+	 * there even if the peer has written more offline since. Waiting for a sync
+	 * with nothing unsent instead would never move the floor of a device that
+	 * edits offline between every connection.
+	 */
+	private advancePeers(peer_key?: string): void {
+		const own_vv = this.#doc.oplogVersion();
+		const rows = this.sql
+			.exec<{ peer_key: string; presented_version: unknown }>(
+				`SELECT peer_key, presented_version FROM crdt_peer
+				 WHERE presented_version IS NOT NULL AND (? IS NULL OR peer_key = ?)`,
+				peer_key ?? null,
+				peer_key ?? null,
+			)
+			.toArray();
+		for (const row of rows) {
+			const presented = VersionVector.decode(toBytes(row.presented_version));
+			if (hasOpsBeyond(presented, own_vv)) continue;
+			this.sql.exec(
+				`UPDATE crdt_peer SET acked_seq = MAX(acked_seq, ?), presented_version = NULL
+				 WHERE peer_key = ?`,
+				this.seqHeldBy(presented),
+				row.peer_key,
+			);
+		}
+	}
+
+	/**
 	 * Work out what one peer must be sent to converge with this document, and
-	 * record that it now holds everything.
+	 * record what the peer's own version proves it holds.
 	 *
 	 * `peer_version` is the peer's encoded Loro version vector, or `null`/empty
 	 * for a peer with nothing at all.
+	 *
+	 * A peer that presents a version is noted at what that version proves,
+	 * never at the reply. The reply can be lost with the socket, or the device
+	 * can crash before importing it, and a floor at the head it was sent would
+	 * let compaction trim history the device still needs to merge its unsent
+	 * work. The head counts once a later request from the peer presents a
+	 * version that covers it.
+	 *
+	 * A peer whose version holds ops this document lacks keeps the floor it
+	 * already has. Those ops are unsent work, and they depend on wherever the
+	 * peer stood when it wrote them, which can be well behind what its version
+	 * now proves: a device that was brought to the head and lost the socket
+	 * before resending would otherwise be noted at the head, and compaction
+	 * would trim the history its work needs. Only a peer with no row yet is
+	 * noted at what its version proves. The version is stored with the row, and
+	 * the floor moves to what it proves once the server holds every op in it
+	 * ({@link advancePeers}), even if by then the peer has more unsent work.
+	 *
+	 * A peer told to `reset` is noted at the head, like a cold peer. It holds
+	 * nothing past the trimmed history, so noting what its version proves
+	 * would hold compaction at the start until it accepted the reset.
+	 *
+	 * A cold peer is noted at the head it is sent. It has no state, so it has
+	 * no unsent work: if the bootstrap is lost it still has nothing and simply
+	 * bootstraps again, and if it arrives the peer holds exactly that head.
+	 * Noting it at 0 instead would let every one-off visitor pin the whole log
+	 * for `peer_floor_ttl_ms`.
 	 *
 	 * The interesting case is the middle one. A shallow (compacted) document
 	 * cannot serve an incremental update to a peer that is behind its shallow
@@ -822,15 +1131,7 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 */
 	syncFor(peer_key: string, peer_version: Uint8Array | null): CrdtSyncResult {
 		this.ensureHydrated();
-		const head = this.head_seq;
 		const server_version = toBase64(this.#doc.oplogVersion().encode());
-		const finish = (
-			kind: CrdtSyncResult['kind'],
-			payload: Uint8Array,
-		): CrdtSyncResult => {
-			this.notePeer(peer_key, head);
-			return { kind, payload, server_version, frontier: this.frontier, acked_seq: head };
-		};
 
 		// A cold peer. Note `.length()`, not `encode().length`: an *empty*
 		// version vector still encodes to one byte, so the byte-length test that
@@ -849,14 +1150,136 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 				});
 			}
 		}
+		const own_vv = this.#doc.oplogVersion();
+		const reset = peer_vv !== null && !this.canServeIncrementally(peer_vv);
+		let acked_seq: number;
+		if (!peer_vv || reset) {
+			// The head the reply carries is whatever the server's own version
+			// holds, measured the same way as a warm peer's. A peer told to reset
+			// holds nothing past the trimmed history, so what its version proves
+			// would pin compaction at the start until it accepts the reset.
+			acked_seq = this.seqHeldBy(own_vv);
+			this.notePeerSynced(peer_key, acked_seq);
+		} else if (hasOpsBeyond(peer_vv, own_vv)) {
+			// Unsent work depends on wherever the peer stood when it wrote it,
+			// which can be older than what its version now proves. Its floor
+			// stays put until that work arrives.
+			acked_seq = this.keepPeer(peer_key, peer_vv);
+		} else {
+			acked_seq = this.seqHeldBy(peer_vv);
+			this.notePeerSynced(peer_key, acked_seq);
+		}
+		const finish = (
+			kind: CrdtSyncResult['kind'],
+			payload: Uint8Array,
+		): CrdtSyncResult => ({
+			kind,
+			payload,
+			server_version,
+			frontier: this.frontier,
+			acked_seq,
+		});
+
 		if (!peer_vv) return finish('bootstrap', exportFull(this.#doc));
 
-		if (this.canServeIncrementally(peer_vv)) {
+		if (!reset) {
 			return finish('update', this.#doc.export({ mode: 'update', from: peer_vv }));
 		}
 		// The peer holds state that predates the retained history. Anything it
 		// has not already sent is lost; the caller must surface that.
 		return finish('reset', exportFull(this.#doc));
+	}
+
+	/** {@link notePeer} for a peer with nothing unsent: no version is held for it any more. */
+	private notePeerSynced(peer_key: string, acked_seq: number): void {
+		this.notePeer(peer_key, acked_seq);
+		this.sql.exec(
+			'UPDATE crdt_peer SET presented_version = NULL WHERE peer_key = ?',
+			peer_key,
+		);
+	}
+
+	/**
+	 * For a peer with unsent work: refresh `seen_at`, leave `acked_seq` where
+	 * it is (or record what `peer_vv` proves if it has no row yet), and store
+	 * `peer_vv` as its `presented_version`. Returns the `acked_seq` the row
+	 * holds.
+	 *
+	 * A version stored by an earlier sync is credited first if the server now
+	 * covers it, since the new one replaces it.
+	 */
+	private keepPeer(peer_key: string, peer_vv: VersionVector): number {
+		this.advancePeers(peer_key);
+		const row = this.sql
+			.exec<{ acked_seq: number }>(
+				`INSERT INTO crdt_peer (peer_key, acked_seq, seen_at, presented_version) VALUES (?, ?, ?, ?)
+				 ON CONFLICT (peer_key) DO UPDATE SET
+				   seen_at = excluded.seen_at,
+				   presented_version = excluded.presented_version
+				 RETURNING acked_seq`,
+				peer_key,
+				this.seqHeldBy(peer_vv),
+				Date.now(),
+				peer_vv.encode(),
+			)
+			.one();
+		return Number(row.acked_seq);
+	}
+
+	/**
+	 * The highest `seq` whose state `peer_vv` provably holds, or 0.
+	 *
+	 * A row's `frontier` is the document after it, so a peer holding every op
+	 * in that frontier holds every update at or below the row, and that only
+	 * grows with `seq`: a binary search over the log finds the last such row.
+	 * Rows a compaction deleted are vouched for by the snapshots that replaced
+	 * them, which record a frontier and a `covers_seq` the same way.
+	 */
+	private seqHeldBy(peer_vv: VersionVector): number {
+		const holds = (frontier: Frontier) =>
+			decodeFrontier(frontier).every((id) => (peer_vv.get(id.peer) ?? 0) > id.counter);
+
+		let held = 0;
+		for (const row of this.sql
+			.exec<{ covers_seq: number; frontier: string }>(
+				'SELECT covers_seq, frontier FROM crdt_snapshot ORDER BY covers_seq DESC',
+			)
+			.toArray()) {
+			if (holds(row.frontier)) {
+				held = Number(row.covers_seq);
+				break;
+			}
+		}
+
+		const head = this.sql
+			.exec<{ seq: number; frontier: string }>(
+				'SELECT seq, frontier FROM crdt_update ORDER BY seq DESC LIMIT 1',
+			)
+			.toArray()[0];
+		if (!head || Number(head.seq) <= held) return held;
+		// The usual case: a peer that is up to date.
+		if (holds(head.frontier)) return Number(head.seq);
+
+		let low = held + 1;
+		let high = Number(head.seq) - 1;
+		while (low <= high) {
+			const mid = Math.floor((low + high) / 2);
+			// The first row at or after `mid`: `seq` can have gaps.
+			const row = this.sql
+				.exec<{ seq: number; frontier: string }>(
+					'SELECT seq, frontier FROM crdt_update WHERE seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT 1',
+					mid,
+					high,
+				)
+				.toArray()[0];
+			if (row && holds(row.frontier)) {
+				held = Number(row.seq);
+				low = held + 1;
+			} else {
+				high = mid - 1;
+			}
+		}
+		return held;
 	}
 
 	/**
@@ -883,16 +1306,43 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 * the state and is roughly 40% smaller (85KB vs 159KB on a 20k-word
 	 * document, measured) because on a real document the history, not the text,
 	 * is the bulk of a snapshot.
+	 *
+	 * Refused with 409 `pending_updates` while the document holds an update
+	 * whose dependencies have not arrived: the snapshot would not carry it, and
+	 * a restart that starts from the snapshot would lose it.
+	 *
+	 * The blob is imported into a fresh document and checked against the live
+	 * one before it is stored. A `shallow` blob that does not rebuild the
+	 * document (Loro's shallow export of a frontier with several heads often
+	 * does not) is replaced by a full one, and the returned `kind` says so. If
+	 * no blob passes, nothing is stored and the call throws 500
+	 * `snapshot_unverified`.
 	 */
 	async snapshot(kind: 'shallow' | 'full'): Promise<SnapshotRef> {
 		this.ensureHydrated();
-		const blob = kind === 'full' ? exportFull(this.#doc) : exportShallowHere(this.#doc);
+		if (this.#pending.size > 0) {
+			throw new DelightError({
+				message:
+					'The document holds updates whose dependencies have not arrived yet, and a snapshot now would drop them.',
+				status: 409,
+				code: 'pending_updates',
+			});
+		}
+		const proven = exportProven(this.#doc, kind);
+		if (!proven) {
+			throw new DelightError({
+				message:
+					'No snapshot of the document could be shown to rebuild it, so none was stored.',
+				status: 500,
+				code: 'snapshot_unverified',
+			});
+		}
 		const prepared = await this.prepareSnapshot({
 			frontier: this.frontier,
-			kind,
+			kind: proven.kind,
 			covers_seq: this.head_seq,
 			pinned: false,
-			blob,
+			blob: proven.blob,
 		});
 		this.writeSnapshot(prepared, Date.now());
 		return {
@@ -935,16 +1385,43 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	}
 
 	/**
-	 * Insert a prepared snapshot. `INSERT OR IGNORE` then a pin update: a
-	 * frontier already snapshotted holds exactly the same bytes, so re-writing
-	 * it would be pure churn — but a snapshot that was incidental and is now a
-	 * checkpoint's lifeline must gain its pin.
+	 * Insert a prepared snapshot. On a frontier already snapshotted the row
+	 * mostly stays as it is: the same frontier holds the same state, so
+	 * re-writing it would be pure churn. Two things still change. A snapshot
+	 * that was incidental and is now a checkpoint's lifeline gains its pin. And
+	 * inline bytes fill a row whose bytes are only in R2: the boundary snapshot
+	 * must stay inline because hydration reads it synchronously, and a
+	 * checkpoint or `snapshot()` at the same frontier may have sent it to R2
+	 * first. `kind` and `byte_size` follow the bytes that are read.
+	 *
+	 * `covers_seq` takes the lower of the two. Two rows of the log can share a
+	 * frontier (an update resent under a new `op_id`), and a row claiming to
+	 * cover a `seq` the compaction kept would be refused by hydration, which
+	 * would then start from nothing.
+	 *
+	 * `replace_bytes` is for the compaction boundary: its inline bytes replace
+	 * whatever the row held, because they are the bytes proven to rebuild the
+	 * document together with the rows the compaction keeps, and hydration reads
+	 * the inline bytes.
 	 */
-	private writeSnapshot(prepared: PreparedSnapshot, now: number): void {
+	private writeSnapshot(
+		prepared: PreparedSnapshot,
+		now: number,
+		replace_bytes = false,
+	): void {
+		const take_new = replace_bytes
+			? 'excluded.blob IS NOT NULL'
+			: 'crdt_snapshot.blob IS NULL AND excluded.blob IS NOT NULL';
 		this.sql.exec(
 			`INSERT INTO crdt_snapshot (frontier, kind, r2_key, blob, byte_size, covers_seq, pinned, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT (frontier) DO UPDATE SET pinned = MAX(crdt_snapshot.pinned, excluded.pinned)`,
+			 ON CONFLICT (frontier) DO UPDATE SET
+			   pinned = MAX(crdt_snapshot.pinned, excluded.pinned),
+			   covers_seq = MIN(crdt_snapshot.covers_seq, excluded.covers_seq),
+			   blob = CASE WHEN ${take_new} THEN excluded.blob ELSE crdt_snapshot.blob END,
+			   kind = CASE WHEN ${take_new} THEN excluded.kind ELSE crdt_snapshot.kind END,
+			   byte_size = CASE WHEN ${take_new}
+			     THEN excluded.byte_size ELSE crdt_snapshot.byte_size END`,
 			prepared.frontier,
 			prepared.kind,
 			prepared.r2_key,
@@ -967,7 +1444,9 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 * 2. For every checkpoint at or before the boundary with no snapshot at its
 	 *    exact frontier, replay to that checkpoint and snapshot it, **pinned**.
 	 *    This happens before a single blob is deleted, which is what makes
-	 *    invariant 3 ("every checkpoint stays checkoutable forever") true.
+	 *    invariant 3 ("every checkpoint stays checkoutable forever") true. A
+	 *    checkpoint that already has a snapshot gets that snapshot pinned
+	 *    instead, so step 4 cannot delete it.
 	 * 3. Snapshot the boundary itself.
 	 * 4. Delete the update blobs at or below the boundary, and any unpinned
 	 *    snapshot the boundary supersedes.
@@ -980,10 +1459,37 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 	 * true at or above the threshold, and this is how it is *made* true rather
 	 * than assumed.
 	 *
+	 * A run is skipped with `pending_updates` while the live document, or the
+	 * state at the boundary, holds an update whose dependencies have not
+	 * arrived: the boundary snapshot would not carry it, and its row would be
+	 * deleted. `force` does not override this.
+	 *
+	 * Nothing is deleted until its replacement is proven. Every snapshot blob is
+	 * imported into a fresh document and compared with the state it stands for
+	 * (same frontier, same value) before the transaction, and a shallow blob
+	 * that fails is replaced by a full one (see {@link exportProven}). The
+	 * boundary snapshot must also take every row the run keeps and come out as
+	 * the live document with nothing pending; that rebuilt document then
+	 * becomes the live one, so nothing is rebuilt after the commit. A run that
+	 * cannot prove a snapshot skips with `snapshot_unverified`, as does one
+	 * whose rows or snapshots changed under it while it waited on R2.
+	 *
+	 * One run at a time: a call made while a run is in progress gets that run's
+	 * promise. Two runs would capture the head separately, and the slower one
+	 * would rebuild the document from rows the faster one had already deleted.
+	 *
 	 * @param options.force Run regardless of threshold and shrinkage. For tests
 	 * and for an explicit "compact now" action; the daily alarm should not use it.
 	 */
-	async compact(options: { force?: boolean } = {}): Promise<CompactionResult> {
+	compact(options: { force?: boolean } = {}): Promise<CompactionResult> {
+		this.#compaction ??= this.compactOnce(options).finally(() => {
+			this.#compaction = null;
+		});
+		return this.#compaction;
+	}
+
+	/** One compaction run. See {@link compact}. */
+	private async compactOnce(options: { force?: boolean }): Promise<CompactionResult> {
 		this.ensureHydrated();
 		const now = Date.now();
 		const bytes_before = this.storageStats().total_bytes;
@@ -1000,7 +1506,11 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 			peer_floor_seq: floor,
 		});
 
-		if (head === 0) return skip('nothing_to_do');
+		// An empty log, not `head === 0`: after a compaction that trimmed every
+		// row the head stays at its boundary, and there is still nothing to do.
+		if (this.sql.exec('SELECT 1 FROM crdt_update LIMIT 1').toArray().length === 0) {
+			return skip('nothing_to_do');
+		}
 		if ((this.crdt_config.retention?.() ?? 'default') === 'forever' && !options.force) {
 			return skip('retention_forever');
 		}
@@ -1008,26 +1518,56 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 			this.crdt_config.compact_threshold_bytes ?? DEFAULT_COMPACT_THRESHOLD_BYTES;
 		if (this.sumUpdateBytes() < threshold && !options.force)
 			return skip('below_threshold');
+		// The boundary snapshot would not carry a pending update, and the delete
+		// would take its row, so it would be gone when its dependency arrived.
+		if (this.#pending.size > 0) return skip('pending_updates');
 
 		const boundary_seq = floor === null ? head : Math.min(head, floor);
-		const discardable = Number(
-			this.sql
-				.exec<{ count: number }>(
-					'SELECT COUNT(*) AS count FROM crdt_update WHERE seq <= ?',
-					boundary_seq,
-				)
-				.one().count,
-		);
+		const countRowsAtOrBelow = () =>
+			Number(
+				this.sql
+					.exec<{ count: number }>(
+						'SELECT COUNT(*) AS count FROM crdt_update WHERE seq <= ?',
+						boundary_seq,
+					)
+					.one().count,
+			);
+		const countSnapshotsAbove = () =>
+			Number(
+				this.sql
+					.exec<{ count: number }>(
+						'SELECT COUNT(*) AS count FROM crdt_snapshot WHERE covers_seq > ?',
+						boundary_seq,
+					)
+					.one().count,
+			);
+		const discardable = countRowsAtOrBelow();
 		if (discardable === 0) return skip(floor === null ? 'nothing_to_do' : 'peer_floor');
+		const snapshots_above = countSnapshotsAbove();
 
 		/* Phase A — produce every blob. Async, because tiering to R2 is. */
+		// A boundary behind the head is replayed, and that state can hold an
+		// update as pending even though the live document has since applied it.
+		const boundary_pending: PendingSpans = new Map();
 		const boundary_doc =
-			boundary_seq === head ? this.#doc : await this.replayTo(boundary_seq);
+			boundary_seq === head
+				? this.#doc
+				: await this.replayTo(boundary_seq, boundary_pending);
+		if (boundary_pending.size > 0) return skip('pending_updates');
 		const boundary_frontier = encodeFrontier(boundary_doc.frontiers());
-		const boundary_blob = exportShallowHere(boundary_doc);
+		// Proven before the next await: a boundary at the head is the live
+		// document, which moves as soon as another update arrives.
+		let replayed_seq = boundary_seq;
+		const boundary = exportProven(boundary_doc, 'shallow', (rebuilt, pending) => {
+			const last_seq = this.replayKept(rebuilt, pending, boundary_seq);
+			if (last_seq === null) return false;
+			replayed_seq = last_seq;
+			return true;
+		});
+		if (!boundary) return skip('snapshot_unverified');
 		// The boundary snapshot has to stay inline (see below), and a row cannot
 		// hold it. Checked first so a run that cannot finish uploads nothing.
-		if (boundary_blob.byteLength > MAX_INLINE_BLOB_BYTES)
+		if (boundary.blob.byteLength > MAX_INLINE_BLOB_BYTES)
 			return skip('snapshot_too_large');
 
 		const prepared: PreparedSnapshot[] = [];
@@ -1044,12 +1584,14 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 			const replayed = await this.replayTo(seq);
 			// Already unreachable (an earlier run trimmed past it); nothing to save.
 			if (encodeFrontier(replayed.frontiers()) !== checkpoint.frontier) continue;
+			const proven = exportProven(replayed, 'shallow');
+			if (!proven) return skip('snapshot_unverified');
 			const checkpoint_snapshot = await this.prepareSnapshot({
 				frontier: checkpoint.frontier,
-				kind: 'shallow',
+				kind: proven.kind,
 				covers_seq: seq,
 				pinned: true,
-				blob: exportShallowHere(replayed),
+				blob: proven.blob,
 			});
 			// Left inline because no bucket is configured, and too large for a row.
 			if (
@@ -1064,21 +1606,46 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 
 		const boundary_snapshot = await this.prepareSnapshot({
 			frontier: boundary_frontier,
-			kind: 'shallow',
+			kind: boundary.kind,
 			covers_seq: boundary_seq,
 			pinned: false,
-			blob: boundary_blob,
+			blob: boundary.blob,
 			// Hydration reads the newest snapshot synchronously, so the one it
 			// will reach for must never be behind an await.
 			keep_inline: true,
 		});
 
 		/* Phase B — one transaction: write, delete, verify it shrank. */
+		// Rows at or below the boundary only disappear, and a snapshot past it
+		// only appears, when something else wrote while this run waited (another
+		// compaction, or a `snapshot()`). What was proven may then no longer
+		// describe what is stored, so the run leaves it to the next one.
+		if (
+			countRowsAtOrBelow() !== discardable ||
+			countSnapshotsAbove() !== snapshots_above
+		) {
+			return skip('snapshot_unverified');
+		}
+		// Updates that arrived during the awaits are kept too, so they must
+		// rebuild onto the proven document as well.
+		if (this.replayKept(boundary.doc, new Map(), replayed_seq) === null) {
+			return skip('snapshot_unverified');
+		}
 		let result: CompactionResult;
 		try {
 			result = this.store.transactionSync(() => {
 				for (const snapshot of prepared) this.writeSnapshot(snapshot, now);
-				this.writeSnapshot(boundary_snapshot, now);
+				this.writeSnapshot(boundary_snapshot, now, true);
+				// The pass above skipped checkpoints that already had a snapshot.
+				// Pinning it keeps the delete below from taking the only copy, and
+				// repairs a snapshot left unpinned when its checkpoint was taken.
+				this.sql.exec(
+					`UPDATE crdt_snapshot SET pinned = 1
+					 WHERE pinned = 0 AND frontier IN (
+					   SELECT frontier FROM crdt_checkpoint WHERE covers_seq <= ?
+					 )`,
+					boundary_seq,
+				);
 				this.sql.exec('DELETE FROM crdt_update WHERE seq <= ?', boundary_seq);
 				this.sql.exec(
 					'DELETE FROM crdt_snapshot WHERE pinned = 0 AND covers_seq < ? AND frontier <> ?',
@@ -1103,19 +1670,42 @@ export class CrdtDocumentServer<Env = unknown> extends DurableObject<Env> {
 		}
 
 		/* Adopt the compacted state, so the shallow code paths are exercised
-		   immediately rather than only after the next Durable Object restart. */
-		const rebuilt = new LoroDoc();
-		rebuilt.import(boundary_blob);
-		for (const row of this.sql
-			.exec<{ update_blob: unknown }>(
-				'SELECT update_blob FROM crdt_update WHERE seq > ? ORDER BY seq ASC',
-				boundary_seq,
-			)
-			.toArray()) {
-			rebuilt.import(toBytes(row.update_blob));
-		}
-		this.#doc = rebuilt;
+		   immediately rather than only after the next Durable Object restart.
+		   It was proven equal to the live document with nothing pending. */
+		this.#doc = boundary.doc;
+		this.#pending = new Map();
 		return result;
+	}
+
+	/**
+	 * Import every row above `after_seq` into `doc`, and check that the result
+	 * is the live document: same frontier, same value, nothing pending.
+	 * Returns the last `seq` imported (`after_seq` if none), or `null` when the
+	 * rows do not rebuild the live document.
+	 */
+	private replayKept(
+		doc: LoroDoc,
+		pending: PendingSpans,
+		after_seq: number,
+	): number | null {
+		let last_seq = after_seq;
+		try {
+			for (const row of this.sql
+				.exec<{ seq: number; update_blob: unknown }>(
+					'SELECT seq, update_blob FROM crdt_update WHERE seq > ? ORDER BY seq ASC',
+					after_seq,
+				)
+				.toArray()) {
+				importTracking(doc, toBytes(row.update_blob), pending);
+				last_seq = Number(row.seq);
+			}
+		} catch {
+			return null;
+		}
+		if (pending.size > 0) return null;
+		if (encodeFrontier(doc.frontiers()) !== encodeFrontier(this.#doc.frontiers()))
+			return null;
+		return sameValue(doc.toJSON(), this.#doc.toJSON()) ? last_seq : null;
 	}
 
 	/* ---------------------------------------------------------------------- */

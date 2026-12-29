@@ -70,6 +70,12 @@ export interface Checkpoint {
 export interface ApplyResult {
 	/** False when `op_id` was already applied — the caller should still ack. */
 	applied: boolean;
+	/**
+	 * True when this update is stored but held as pending because an update it
+	 * depends on never arrived; the caller should have the device send
+	 * everything from the server's version again. False for a repeat.
+	 */
+	left_pending: boolean;
 	frontier: Frontier;
 	seq?: number;
 }
@@ -111,7 +117,23 @@ export type CompactionSkipReason =
 	 * R2), or a checkpoint snapshot when no R2 bucket is configured. Nothing was
 	 * written or deleted.
 	 */
-	| 'snapshot_too_large';
+	| 'snapshot_too_large'
+	/**
+	 * The document, or its state at the boundary, holds an update whose
+	 * dependencies have not arrived. A snapshot would not carry it and its row
+	 * would be deleted, so the run waits for the dependency. `force` does not
+	 * override this.
+	 */
+	| 'pending_updates'
+	/**
+	 * A snapshot the run needs could not be shown to rebuild the document,
+	 * neither shallow nor full: the boundary snapshot, with the rows the run
+	 * keeps replayed onto it, must come out as the live document, and a
+	 * checkpoint snapshot as the checkpoint. Also reported when the log or the
+	 * snapshots changed while the run waited on R2. Nothing was written or
+	 * deleted.
+	 */
+	| 'snapshot_unverified';
 
 export interface CompactionResult {
 	/** True when nothing was worth doing — see `skipped_reason`. */
@@ -152,7 +174,15 @@ export interface CrdtSyncResult {
 	server_version: string;
 	/** The server's frontier after this exchange. */
 	frontier: Frontier;
-	/** The `seq` the peer is now assumed to hold — its floor contribution. */
+	/**
+	 * The `seq` recorded for the peer — its floor contribution. For a peer that
+	 * presented a version, what that version proves it holds, not the head this
+	 * reply brings it to: that counts once a later request presents a version
+	 * covering it. A peer already recorded whose version holds ops the server
+	 * lacks (unsent work) keeps the `seq` it had, until the server holds every
+	 * op of a version it presented; it then moves to what that version proves.
+	 * For a cold peer, or one told to `reset`, the head its payload carries.
+	 */
 	acked_seq: number;
 }
 

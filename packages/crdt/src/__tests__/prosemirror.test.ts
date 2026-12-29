@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	EditorState,
 	Plugin,
@@ -7,7 +7,7 @@ import {
 } from 'prosemirror-state';
 import { ReplaceStep } from 'prosemirror-transform';
 import type { EditorView } from 'prosemirror-view';
-import { LoroDoc } from '../loro.client.js';
+import { LoroDoc, LoroText } from '../loro.client.js';
 import {
 	LoroPmMapping,
 	canRedo,
@@ -98,6 +98,66 @@ describe('pm_doc ⇄ Loro round trip', () => {
 		// replaced a container it should have reconciled — which would also have
 		// destroyed any concurrent edit inside it.
 		expect(doc.opCount()).toBe(before + 1);
+		expect(pmDocFromLoro(S, doc).toJSON()).toEqual(pm_doc.toJSON());
+	});
+
+	// Most emoji share the high surrogate \uD83D, so a code-unit diff between
+	// two of them stops between the halves of a pair, which Loro refuses.
+	it.each([
+		['an emoji typed before an emoji', 'a😀b', 'a😁😀b'],
+		['an emoji typed after an emoji', 'a😀b', 'a😀😁b'],
+		['an emoji replacing an emoji', 'a😀b', 'a😁b'],
+		['an emoji replacing the only character', '😀', '😁'],
+		['an emoji deleted beside an emoji', 'a😁😀b', 'a😀b'],
+		// Same low surrogate, different high one: only the suffix splits.
+		['a character sharing only its low surrogate', 'a\u{1F600}b', 'a\u{1FA00}b'],
+		['an astral character typed next to plain text', 'ab', 'a𝒳b'],
+		['plain text typed next to an astral character', 'a𝒳b', 'a𝒳xb'],
+	])('syncs %s', (_label, before_text, after_text) => {
+		const doc = new LoroDoc();
+		const mapping = new LoroPmMapping();
+		const paragraph = (text: string) =>
+			S.node('doc', null, [S.node('paragraph', { block_id: 'p1' }, [S.text(text)])]);
+		writePmDocToLoro(doc, paragraph(before_text), mapping);
+		doc.commit();
+
+		const pm_doc = paragraph(after_text);
+		expect(() => {
+			writePmDocToLoro(doc, pm_doc, mapping);
+			doc.commit();
+		}).not.toThrow();
+		expect(pmDocFromLoro(S, doc).toJSON()).toEqual(pm_doc.toJSON());
+	});
+
+	// Deleting and re-inserting a neighboring emoji would drop a concurrent
+	// peer's mark or cursor on it, so the edit must touch only what changed.
+	it.each([
+		['an emoji typed between two emoji', '😀😁', '😀😂😁', [['insert', 2, '😂']]],
+		['the first of two emoji deleted', '😀😁', '😁', [['delete', 0, 2]]],
+		['the middle of three emoji deleted', '😀😂😁', '😀😁', [['delete', 2, 2]]],
+	])('writes the minimal edit for %s', (_label, before_text, after_text, expected) => {
+		const doc = new LoroDoc();
+		const mapping = new LoroPmMapping();
+		const paragraph = (text: string) =>
+			S.node('doc', null, [S.node('paragraph', { block_id: 'p1' }, [S.text(text)])]);
+		writePmDocToLoro(doc, paragraph(before_text), mapping);
+		doc.commit();
+
+		// Spies call through, so the document still takes the edit.
+		const insert = vi.spyOn(LoroText.prototype, 'insert');
+		const remove = vi.spyOn(LoroText.prototype, 'delete');
+		const pm_doc = paragraph(after_text);
+		try {
+			writePmDocToLoro(doc, pm_doc, mapping);
+			doc.commit();
+			expect([
+				...remove.mock.calls.map((args) => ['delete', ...args]),
+				...insert.mock.calls.map((args) => ['insert', ...args]),
+			]).toEqual(expected);
+		} finally {
+			insert.mockRestore();
+			remove.mockRestore();
+		}
 		expect(pmDocFromLoro(S, doc).toJSON()).toEqual(pm_doc.toJSON());
 	});
 });

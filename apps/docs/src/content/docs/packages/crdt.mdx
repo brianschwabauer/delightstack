@@ -1,0 +1,157 @@
+---
+title: CRDT
+description: Collaborative document storage on Durable Objects. A Loro CRDT with an append-only op log, offline-first browser client, checkpoints, time travel, compaction and a ProseMirror binding.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`@delightstack/crdt` stores collaborative documents in Cloudflare Durable Objects, one Durable
+Object per document. It wraps the [Loro](https://loro.dev) CRDT and adds an append-only op log, edit
+sessions, named checkpoints, time travel and compaction. The browser client keeps a local copy in
+OPFS or IndexedDB, so edits made offline sync when the connection returns.
+
+Loro lives only inside this package. Nothing else in your app should import `loro-crdt`.
+
+## Features
+
+- Append-only op log in Durable Object SQLite, deduplicated by `op_id`.
+- Edit sessions, checkpoints and point-in-time versions read from the log's metadata.
+- Restore writes forward, so undoing a restore is another restore.
+- Compaction that keeps every checkpoint readable and never trims past a live device.
+- An offline-first client with a bootstrap gate, debounced sends and a local quota.
+- A ProseMirror binding with minimal steps, a stable caret and per-peer undo.
+- No transport of its own. You wire messages through `@delightstack/websocket` or anything else.
+
+## Install
+
+```bash
+pnpm add @delightstack/crdt
+```
+
+Loro ships several wasm builds, and each runtime needs a different one. Import the entry point that
+matches where the code runs:
+
+| Import | Runs in | Use |
+| --- | --- | --- |
+| `@delightstack/crdt/server` | workerd | `CrdtDocumentServer`, frontier helpers |
+| `@delightstack/crdt/client` | browser | `CrdtClient`, `OpfsCrdtStorage`, `IdbCrdtStorage`, `loroReady` |
+| `@delightstack/crdt/prosemirror` | browser | `loroPlugins`, `undo`, `redo`, `loroUndoKeymap`, restore helpers |
+| `@delightstack/crdt` | anywhere | Types only, no wasm |
+
+## 1. Extend the Durable Object
+
+```typescript
+import { CrdtDocumentServer } from '@delightstack/crdt/server';
+
+export class DocDO extends CrdtDocumentServer<Env> {
+	constructor(ctx: DurableObjectState, env: Env) {
+		super(ctx, env, {
+			project: async (doc, frontier) => {
+				/* derive markdown, links, word count */
+			},
+			retention: () => 'default',
+			r2: () => env.SNAPSHOTS,
+		});
+	}
+}
+```
+
+The server has no WebSocket code. `syncFor(peer_key, peer_version)` says what a peer must be sent,
+and `applyUpdate(op_id, actor, blob)` applies one update. The Durable Object that owns the sockets
+decides how messages travel. `getVersion()`, `snapshot()`, `compact()` and `runProjection()` are
+async, because large snapshots live in R2. Everything on the hot path stays synchronous.
+
+## 2. Open a document in the browser
+
+```typescript
+import { CrdtClient } from '@delightstack/crdt/client';
+
+const crdt = new CrdtClient({
+	transport, // a CrdtTransport you supply
+	storage: 'opfs',
+	actor: 'user:abc',
+});
+
+const handle = await crdt.open(node_id);
+await handle.ready(); // the bootstrap gate
+
+handle.transact((doc) => doc.getText('content').insert(0, 'hello'));
+const stop = handle.subscribe((event) => render(event));
+
+crdt.close(node_id); // stays resident for 5 more minutes
+```
+
+`sync_state`, `last_error` and `pending_count` on the client, and `frontier` and `loading` on a
+handle, are Svelte 5 runes. `svelte` is an optional peer: outside Svelte they read as plain
+getters.
+
+<Aside type="caution" title="Wait for ready() before the first write">
+An editor's first transaction writes an empty document into the CRDT. After that, a compacted server
+can never bootstrap that device, and nothing reports the failure. `open()` returns a handle that is
+`loading`, and `transact()` throws `bootstrap_pending` until the first server sync arrives, local
+storage already holds operations, or 1.5 seconds pass.
+</Aside>
+
+### The transport
+
+```typescript
+interface CrdtTransport {
+	readonly connected: boolean;
+	send(message: CrdtOutboundMessage): void;
+	onMessage(handler: (m: CrdtInboundMessage) => void): () => void;
+	onConnectionChange(handler: (connected: boolean) => void): () => void;
+}
+```
+
+Messages map one to one onto the server: `subscribe` calls `syncFor()`, `update` calls
+`applyUpdate()`, and the server answers with `sync`, `broadcast`, `ack` or `error`. Fire
+`onConnectionChange` on every reconnect: the client re-subscribes each document, and that is the
+whole catch-up protocol.
+
+### Storage
+
+`storage: 'opfs'` is the default. In a dedicated worker its writes are synchronous; on the main
+thread they are queued, and `OpfsCrdtStorage.durable` tells you which you got. In a `SharedWorker`, use
+`storage: 'idb'`, because browsers give synchronous OPFS handles to dedicated workers only.
+
+## 3. Bind ProseMirror
+
+```typescript
+import { Editor } from '@delightstack/editor';
+import { loroPlugins, undo, redo, canUndo, canRedo } from '@delightstack/crdt/prosemirror';
+
+const handle = await crdt.open(node_id);
+await handle.ready();
+
+new Editor({
+	doc_id: node_id,
+	history: () => ({ plugins: loroPlugins({ crdt: handle }), undo, redo, canUndo, canRedo }),
+});
+```
+
+With [`@delightstack/editor`](/packages/editor/), the `history` option is the seam. Do not install
+`prosemirror-history`: its stack undoes a collaborator's edits. Loro's undo is scoped to the local
+peer.
+
+## History and compaction
+
+- `checkpoint({ kind, label, actor })` names a point that stays readable after compaction.
+- `getVersion(frontier)` returns the document at an old point, or throws `frontier_unreachable`
+  (410). It never serves a nearby version as if it were exact.
+- `restore(frontier, actor)` makes the document equal an old version by writing forward.
+- `compact()` snapshots every checkpoint before it deletes a blob, and proves each snapshot
+  rebuilds the document before anything is deleted. It returns
+  `{ skipped: true, skipped_reason }` when compacting would not shrink storage, when a snapshot
+  could not be proven (`snapshot_unverified`), or while an update is waiting on one that has not
+  arrived (`pending_updates`).
+
+Compaction stops at the least-advanced live device. `syncFor()` records what each device holds. A
+device that stays dark longer than `peer_floor_ttl_ms` (30 days) stops holding the floor, and when it
+comes back the server answers `kind: 'reset'`. The client then calls `on_reset` and stops writing;
+your UI decides whether to discard that device's offline work with `crdt.purge(node_id)`.
+
+<Aside>
+The [package README](https://github.com/brianschwabauer/delightstack/tree/main/packages/crdt) covers
+the full server, client and binding APIs, storage layout, retention, eviction, quota and the test
+suites.
+</Aside>

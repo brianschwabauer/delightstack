@@ -56,12 +56,7 @@ import {
 	type CrdtHandle,
 	type CrdtStorage,
 } from '../client/index.js';
-import {
-	LoopbackNetwork,
-	tick,
-	waitFor,
-	type LoopbackTransport,
-} from './client_harness.js';
+import { LoopbackNetwork, tick, waitFor } from './client_harness.js';
 
 const NODE_ID = 'node-1';
 

@@ -4,8 +4,9 @@
  * This is **not** a `@delightstack/database` schema — it is raw SQLite inside
  * one Durable Object, owned entirely by this package. Nothing else reads it,
  * so it has no config versions and no migrations beyond `CREATE … IF NOT
- * EXISTS`. Nothing alters an existing table yet: a future column needs a
- * guarded `ALTER TABLE` run after these statements.
+ * EXISTS`. A column added later goes into its `CREATE TABLE` for new
+ * documents and into {@link ADDED_COLUMNS} for existing ones, which the server
+ * adds with a guarded `ALTER TABLE` after these statements.
  */
 export const SCHEMA_STATEMENTS: readonly string[] = [
 	/*
@@ -84,11 +85,16 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
 	 * See `CrdtDocumentServer.peerFloor()`. A peer holds history open until it
 	 * has acknowledged it, or until it has been silent long enough to be
 	 * presumed dead.
+	 *
+	 * `presented_version` is the encoded version vector a peer presented while
+	 * it held ops this document lacked. Once the document covers it, the floor
+	 * moves to what it proves and the column is cleared.
 	 */
 	`CREATE TABLE IF NOT EXISTS crdt_peer (
-		peer_key     TEXT PRIMARY KEY,
-		acked_seq    INTEGER NOT NULL,
-		seen_at      INTEGER NOT NULL
+		peer_key           TEXT PRIMARY KEY,
+		acked_seq          INTEGER NOT NULL,
+		seen_at            INTEGER NOT NULL,
+		presented_version  BLOB
 	)`,
 	`CREATE INDEX IF NOT EXISTS crdt_peer_seen ON crdt_peer (seen_at)`,
 
@@ -98,3 +104,10 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
 		value        TEXT NOT NULL
 	)`,
 ];
+
+/** Columns added after a table was first shipped, for documents created before them. */
+export const ADDED_COLUMNS: readonly {
+	table: string;
+	column: string;
+	definition: string;
+}[] = [{ table: 'crdt_peer', column: 'presented_version', definition: 'BLOB' }];

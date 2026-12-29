@@ -252,14 +252,24 @@ function syncTextRun(
 	const wanted = nodes.map((node) => node.text ?? '').join('');
 	if (current !== wanted) {
 		const limit = Math.min(current.length, wanted.length);
+		// The scans compare UTF-16 code units, and most emoji share a high
+		// surrogate, so either one can stop between the two halves of a pair.
+		// Loro refuses to split a code point, so each backs off to a whole one.
+		// The prefix backs off before the suffix scan, which it bounds: backing
+		// off afterwards would leave the suffix short and rewrite a neighboring
+		// emoji that did not change.
 		let prefix = 0;
 		while (prefix < limit && current[prefix] === wanted[prefix]) prefix += 1;
+		if (prefix > 0 && isHighSurrogate(wanted.charCodeAt(prefix - 1))) prefix -= 1;
 		let suffix = 0;
 		while (
 			suffix < limit - prefix &&
 			current[current.length - 1 - suffix] === wanted[wanted.length - 1 - suffix]
 		) {
 			suffix += 1;
+		}
+		if (suffix > 0 && isLowSurrogate(wanted.charCodeAt(wanted.length - suffix))) {
+			suffix -= 1;
 		}
 		const removed = current.length - prefix - suffix;
 		if (removed > 0) text.delete(prefix, removed);
@@ -268,6 +278,14 @@ function syncTextRun(
 	}
 	syncTextMarks(text, nodes);
 	mapping.setRun(container_id, [...nodes]);
+}
+
+function isHighSurrogate(code: number) {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number) {
+	return code >= 0xdc00 && code <= 0xdfff;
 }
 
 /**

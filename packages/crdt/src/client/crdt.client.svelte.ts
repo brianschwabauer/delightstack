@@ -803,6 +803,7 @@ export class CrdtClient {
 	async destroy(): Promise<void> {
 		for (const unsubscribe of this.#unsubscribers) unsubscribe();
 		this.#unsubscribers = [];
+		// oxlint-disable-next-line no-useless-spread -- the loop deletes from #residents and awaits, so it walks a copy
 		for (const node_id of [...this.#residents.keys()]) {
 			const resident = this.#residents.get(node_id);
 			if (!resident) continue;

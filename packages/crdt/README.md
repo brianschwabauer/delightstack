@@ -66,15 +66,15 @@ export class DocDO extends CrdtDocumentServer<Env> {
 
 | Method | Sync? | What it does |
 |---|---|---|
-| `applyUpdate(op_id, actor, blob)` | sync | Applies one update, deduping on `op_id`. Returns `{ applied, frontier, seq }`. Refuses a blob over `MAX_INLINE_BLOB_BYTES` (1.9MB) with `update_too_large` (413) before importing it. |
-| `syncFor(peer_key, peer_version)` | sync | What one peer must be sent — and records it against the compaction floor. |
+| `applyUpdate(op_id, actor, blob)` | sync | Applies one update, deduping on `op_id`. Returns `{ applied, left_pending, frontier, seq }`; `left_pending` is true when the update is stored but waits on one that has not arrived (the `has_pending_updates` getter says whether any is waiting). Refuses a blob over `MAX_INLINE_BLOB_BYTES` (1.9MB) with `update_too_large` (413) before importing it, and an update that depends on history compaction has trimmed with `reset_required` (410). |
+| `syncFor(peer_key, peer_version)` | sync | What one peer must be sent — and records what its version proves it holds against the compaction floor. |
 | `listUpdates({ from, to, limit })` | sync | Op-log metadata. Never reads a blob. |
 | `listSessions({ gap_ms, from, to })` | sync | Edit sessions, derived from that metadata. |
 | `listCheckpoints()` / `listSnapshots()` | sync | Stored history markers. |
 | `checkpoint({ kind, label, actor })` | sync | Names a point in history — a permanent promise it stays readable. |
-| `restore(frontier, actor)` | sync | Makes the document equal an old version **by writing forward**. |
+| `restore(frontier, actor)` | sync | Makes the document equal an old version **by writing forward**. Throws `update_too_large` (413) or `update_not_persisted` (500) and changes nothing when its row cannot be stored. |
 | `getVersion(frontier)` | **async** | An importable blob of the document at that point. |
-| `snapshot('shallow' \| 'full')` | **async** | Writes a snapshot of the current state. |
+| `snapshot('shallow' \| 'full')` | **async** | Writes a snapshot of the current state, after proving it rebuilds the document. A shallow one that does not is stored as `full` instead; if neither does, it throws 500 `snapshot_unverified`. Throws 409 `pending_updates` while an update is waiting on one that has not arrived. |
 | `compact({ force })` | **async** | Trims the op log. See below. |
 | `runProjection({ force })` | **async** | Runs `config.project`, at most once per frontier. |
 | `notePeer` / `forgetPeer` / `listPeers` / `peerFloor` | sync | The retention floor. |
@@ -298,7 +298,8 @@ peer floor above.
 
 1. **Choose a boundary** — the head of the log, pulled back to the peer floor.
 2. **Snapshot every checkpoint at or before it** that does not already have a snapshot at
-   its exact frontier, pinned, **before a single blob is deleted**.
+   its exact frontier, pinned, **before a single blob is deleted**. A checkpoint that
+   already has one gets that snapshot pinned instead.
 3. **Snapshot the boundary itself.**
 4. **Delete** the update blobs at or below the boundary and any unpinned snapshot the
    boundary supersedes.
@@ -308,8 +309,21 @@ Steps 2–4 run in one `transactionSync`.
 ### Compaction can decline
 
 `compact()` returns `{ skipped: true, skipped_reason }` for `below_threshold`,
-`peer_floor`, `retention_forever`, `nothing_to_do`, `snapshot_too_large`, and — the
-interesting one — `would_not_shrink`.
+`peer_floor`, `retention_forever`, `nothing_to_do`, `snapshot_too_large`,
+`pending_updates`, `snapshot_unverified`, and — the interesting one — `would_not_shrink`.
+
+Nothing is deleted until its replacement is proven. Every snapshot a run is about to write
+is imported into a fresh document and compared with its source, and the boundary snapshot
+must also take the rows the run keeps and come out equal to the live document. A shallow
+snapshot that fails (Loro's shallow export is unreliable at a frontier with several heads,
+which three people typing at once produce) is stored as a `full` one instead.
+`snapshot_unverified` means no snapshot could be proven, and the log is left as it is. Only
+one compaction runs at a time: a call made while one is running gets that run's result.
+
+`pending_updates` means the document, or its state at the boundary, holds an update whose
+dependency has not arrived yet. A snapshot does not carry such an update, so trimming the
+log would lose it. Compaction waits until the dependency arrives; `force` does not override
+this.
 
 `snapshot_too_large` means a snapshot the run needs does not fit in a SQLite row. The
 boundary snapshot always stays inline, because hydration reads it synchronously and R2 is
@@ -347,11 +361,26 @@ fine.
 So retention takes a floor at the least-advanced live peer:
 
 ```ts
-server.syncFor('device-b', peer_version_bytes);  // records device-b at the current head
+server.syncFor('device-b', peer_version_bytes);  // records what device-b's version proves it holds
 // or, if you drive sync yourself:
 server.notePeer('device-b', acked_seq);
 server.forgetPeer('device-b');                   // a device that was reset or removed
 ```
+
+`syncFor()` records the `seq` the presented `peer_version` covers, not the head it sends: the
+reply can be lost, or the device can crash before importing it, and the device still needs
+that history to merge its unsent work. The head counts once the device's next request
+presents a version that covers it. A cold peer (no version) is recorded at the head its
+bootstrap carries: it has no state, so it has no unsent work. If the bootstrap is lost it
+still has nothing and bootstraps again; if it arrives it holds exactly that head. A visitor
+that opens a document once therefore holds the log only from where it joined, not from the
+start.
+
+A device already recorded whose version holds edits the server has not received keeps the
+floor it had: those edits depend on where the device stood when it wrote them, which can be
+well behind what it has since been sent. Its floor moves once the server holds every edit of
+a version the device presented. A peer answered with `reset` is recorded at the head, so it
+stops holding the floor.
 
 `compact()` never trims past `min(acked_seq)` over peers seen within
 `peer_floor_ttl_ms` (**30 days** by default). A device dark for longer stops holding the
