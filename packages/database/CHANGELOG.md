@@ -1,5 +1,63 @@
 # @delightstack/database
 
+## 4.0.0
+
+### Major Changes
+
+- fb1bed3: `createDatabaseHandle`'s `requireAuth` (on by default) now covers reads too: `GET /api/<entity>` and `GET /api/<entity>/<id>` answer a 401 without `event.locals.session`, before any hook runs, the same as writes and the sync endpoint already did. Before, anyone could page through a table with `?sparse=false` and get whole rows. An app that serves reads to signed-out visitors must pass `requireAuth: false` and check its writes in `beforeCreate`, `beforeUpdate` and `beforeDelete`.
+
+  An `afterCreate`, `afterUpdate` or `afterDelete` hook that throws no longer turns a committed write into an error response. The error is logged with `console.error` and the client gets the created or updated row (or the 204). Before, the client's outbox retried a write that had already happened, and the hook ran again.
+
+  `Database.table()` throws when a table would need more than the 100 columns Durable Object SQLite allows, counting its fields, the internal `json` and `_w` columns, the timestamps and the generated search columns, and names the table and the count. Before, such a table failed inside the Durable Object constructor and took every request to the tenant down. A table that fails to be created, or whose generated search columns can't be migrated, is now logged and reported by `schemaReport()` (`missing_table`, or the new `search_columns_failed` drift kind) instead of failing the constructor, and stale search columns are no longer dropped before the column check runs.
+
+  The JSON column move, the change-capture drain, the change-log and op-log retention sweeps and auto-embedding now arm their alarm again when `getAlarm()` reports a time in the past. Workerd keeps reporting that time after it abandons an alarm that kept crashing, so this work used to stop for good.
+
+  Every alarm `DatabaseServer` and its integrations arm now goes through one new public method, `armAlarm(at)`. Calls run one at a time, and each sets the Durable Object's alarm to `at` only when nothing earlier is pending, so one subsystem can no longer push back another's alarm. Before, the change-log and op-log sweeps read the alarm and set their next-day time a moment later, and could overwrite a search rebuild's "now", leaving the rebuild waiting a day. An app that sets the alarm itself with `ctx.storage.setAlarm` should call `armAlarm` instead, or it can still push back the database's own work.
+
+  `armAlarm()` now remembers the earliest time it armed until the alarm fires, and leaves the alarm alone for any later target. Before, an alarm armed for "now" already read as a past time a moment later, was taken for an abandoned one, and was replaced by the next later target: a search rebuild's "now" could wait 10 s behind auto-embedding's backoff or an image retry, or a day behind the change-log sweep. A subclass that overrides `alarm()` must call `super.alarm()`, which also tells `armAlarm()` the alarm has fired; without it, nothing is armed later than the last time it set.
+
+  The server and schema types no longer use `any`. What changed, and what a caller may now have to narrow or cast:
+
+  - `exec()` on `DatabaseServer`, `SqlDatabase`, `ScopedDatabase` and `DatabaseStub`, and a transaction's `exec.bindings`, take `unknown[]` bindings instead of `any[]`. Any argument still compiles.
+  - A transaction's `create.data` and `update.data` are `object` instead of `any`, and a result's `entity.data` is `Record<string, unknown> | undefined`. Code that read a field off `entity.data` and used it as a string or number must check or cast it.
+  - `get(type, id, expand)` types each `expanded` entry as `Record<string, unknown>` instead of `any`.
+  - The `Meta` type parameter of `DatabaseServer`, `DatabaseStub` and `scoped()` defaults to `Record<string, unknown>`, so `getMeta()` without an explicit `Meta` returns values that must be narrowed. Pass your own `Meta` type to keep them typed. `scoped()` no longer constrains `Meta`.
+  - `DatabaseSyncRequest<C>` constrains `C` to `Record<string, unknown>`, and `DatabaseSyncResponse<C>` to `Record<string, Database.Table>`.
+  - `table.parse(data)` takes `unknown`, and `Database.Table.toSparse(data)` takes `Record<string, unknown>`.
+  - A `FieldCheck` (the functions `.check()` stores in `checks`) takes `unknown`.
+
+### Patch Changes
+
+- fb1bed3: A write to one row now refetches only the `db.get` handles reading that row. Before, every create, update or delete in the tab refetched every live `db.get` handle from the worker.
+
+  Entities that come back from `db.get`, `db.entity` or a write no longer remove derived fields from the local search index. Before, a full entity loaded after a sync replaced the indexed document without its `.derived()` fields, so local searches and filters on those fields stopped matching that row until the next sync.
+
+  The shared worker no longer drops the live subscriptions of a tab that is busy or in the background. Each `DatabaseClient` holds a Web Lock for its lifetime, and the worker's dead-tab sweep only removes the subscriptions of clients whose lock is gone. In a browser without Web Locks, a slow ping no longer drops a subscription. A list handle whose subscription the worker no longer knows now subscribes again instead of going quiet.
+
+  `db.synced` turns `true` only after a background sync caught every client-mode entity up with the server. Before, a sync that failed on the network, stopped at its page cap, or was skipped because another tab held the sync lock still set it. `db.syncing` and `db.synced` are documented to match.
+
+  The client and its worker now talk over a small built-in message protocol, so the `comlink` dependency is gone, and `fast-equals` is replaced by the package's own deep equality. Errors thrown in the worker still reach the app as `DelightError` with the same status and code. Nothing changes in app code.
+
+  A live `db.get` handle no longer leaves one registered callback behind in the tab for every refetch. The worker connection now registers a function once however many calls pass it, and drops it when the worker has let go of every copy; reads made while a live feed keeps the cache current (`isLive`) register no refresh callback at all.
+
+  In a browser without Web Locks (an insecure context, such as a phone reaching a dev server by LAN IP over http), the shared worker now drops the subscriptions of a tab whose liveness ping has gone unanswered for five sweeps in a row, about five minutes. Before, a closed tab's subscriptions stayed in the worker for as long as it ran. Any answer starts the count over.
+
+  After `setScope()` moves a client to another database, anything it could not unhook from the old shared worker (a subscribe still unanswered when the switch stopped waiting) is now dropped by that worker's dead-tab sweep. The client takes a new Web Lock name when it leaves a worker, so the old name is free.
+
+  A create or update whose server response leaves a derived field's indexed value in place now starts a sync of that table, so local search sees the new derived value (for example `badge: s.string().derived((d) => 'badge' + d.rank)` after `update(id, { rank: 2 })`) without waiting for the next app-driven sync or push.
+
+  `db.synced` is no longer set by a narrower sync that happened to be running: a sync asked for while another run covering fewer tables is in flight now runs after it and reports on its own tables. A boot sync that did not catch up (for example skipped because another tab's dedicated worker held the sync lock) is retried once, 5 seconds later.
+
+  A worker call waiting on a callback whose worker-side copy was garbage-collected now rejects with a 410 `callback_released` instead of never settling.
+
+  A synced document (`Database.SearchEntity`, and `IndexedDocument` under it) still accepts any key, but a key the schema doesn't declare now reads as `unknown` instead of `any`. Declared fields keep their types. Code that read an undeclared key and used it directly must check or cast it. A table typed only as `Database.Table` (an image table from `defineImageTable()`) has no declared fields, so apart from `id`, `created_at` and `updated_at` every field of its documents reads as `unknown`.
+
+- fa294d9: An edit made while an earlier write to the same row is still being sent no longer flickers away. The server's answer to the earlier write replaced the local row, so creating a row and renaming it at once showed the old name again until the rename was answered, and a row created and deleted at once came back for a moment. The answer now has this device's unsent changes to that row applied on top of it.
+- fa294d9: The offline outbox no longer holds an IndexedDB connection across a request. A drain took the connection once and used it after each `send`, so when the worker reopened the database in between (a server `config_version` bump, which a fresh device's first sync brings in while its first create is in flight), removing the sent row threw `InvalidStateError: The database connection is closing`, the drain logged `outbox drain failed`, and the row was sent a second time. Every store access now looks the live connection up in the same tick it starts a transaction, and waits out a reopen in progress. `OutboxOptions.getDatabase` may return a promise to wait on while the connection is being reopened; the worker's returns its reopen, and returns `null` once its scope has moved on. With no connection and nothing reopening it, a drain now fails (logged, its last `pending_count` kept, tried again on the idle tick) instead of reading the queue as empty, and the app hears that the attempt ended. A drain of an outbox that has been `stop()`ped, because the worker moved to another database, writes nothing more and reports nothing more.
+- fa294d9: Offline edits now go out as soon as the device is back online. Before, the outbox kept waiting out the backoff it had built up while offline (up to 30 seconds), so a change made offline could sit unsent, and `sync_state` read `'offline'`, for several seconds after the connection returned. Now coming back online sends the queue at once. This works even when the shared worker misses the browser's `online` event, because each tab passes its own on. The retry count is kept, so if that first try fails the queue backs off from where it was. The 30-second tick, returning to the foreground and `db.drainOutbox()` still respect the backoff, and mutations the server rejected stay failed.
+- Updated dependencies [e1c7472]
+  - @delightstack/utilities@2.0.0
+
 ## 3.3.0
 
 ### Minor Changes
