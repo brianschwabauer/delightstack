@@ -287,6 +287,98 @@ describe('DatabaseWorker offline outbox', () => {
 		});
 	});
 
+	/**
+	 * A network whose answers to `method` wait for `release()`. The request itself
+	 * reaches the server at once.
+	 */
+	function holdAnswers(network: Network, method: string) {
+		let release = () => {};
+		const released = new Promise<void>((resolve) => (release = resolve));
+		const fetch: Network['fetch'] = async (input, init) => {
+			const response = await network.fetch(input, init);
+			if ((init?.method ?? 'GET') === method) await released;
+			return response;
+		};
+		return { fetch, release: () => release() };
+	}
+
+	const settle = async () => {
+		for (let turn = 0; turn < 20; turn++) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+	};
+
+	it("a create's answer does not undo an edit queued behind it", async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		const creates = holdAnswers(network, 'POST');
+		const updates = holdAnswers({ ...network, fetch: creates.fetch }, 'PATCH');
+		vi.stubGlobal('fetch', updates.fetch);
+		const worker = await createWorker(createScheduler().scheduler);
+
+		const created = await worker.create('item', { name: 'untitled' });
+		const id = created.id as string;
+		await worker.update('item', id, { name: 'renamed' });
+		creates.release();
+		await settle();
+
+		// The create is answered and the edit is still on its way.
+		expect(network.log).toEqual(['POST /api/item', `PATCH /api/item/${id}`]);
+		expect((await worker.list('item', { limit: 10 })).hits[0]?.document).toMatchObject({
+			name: 'renamed',
+		});
+		expect(await worker.get('item', id, false, undefined, true)).toMatchObject({
+			name: 'renamed',
+		});
+
+		updates.release();
+		await worker.drainOutbox();
+		expect(server.get('item', id)).toMatchObject({ name: 'renamed' });
+	});
+
+	it("a create's answer does not bring back a row whose delete is queued", async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		const creates = holdAnswers(network, 'POST');
+		const deletes = holdAnswers({ ...network, fetch: creates.fetch }, 'DELETE');
+		vi.stubGlobal('fetch', deletes.fetch);
+		const worker = await createWorker(createScheduler().scheduler);
+
+		const created = await worker.create('item', { name: 'untitled' });
+		await worker.delete('item', created.id as string);
+		creates.release();
+		await settle();
+		expect(await indexedIds(worker)).toEqual([]);
+
+		deletes.release();
+		await worker.drainOutbox();
+		expect(await indexedIds(worker)).toEqual([]);
+		expect(server.list('item', { limit: 10 }).count).toBe(0);
+	});
+
+	it('an answer landing while an edit is still being applied does not undo it', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		const creates = holdAnswers(network, 'POST');
+		vi.stubGlobal('fetch', creates.fetch);
+		const worker = await createWorker(createScheduler().scheduler);
+		const seen: string[] = [];
+		await worker.subscribe('item', { limit: 10 }, (result: any) => {
+			const name = result.hits?.[0]?.document?.name;
+			if (name && name !== seen.at(-1)) seen.push(name);
+			// The edit is on screen and not in the queue yet.
+			if (name === 'renamed') creates.release();
+		});
+
+		const created = await worker.create('item', { name: 'untitled' });
+		await settle();
+		await worker.update('item', created.id as string, { name: 'renamed' });
+		await settle();
+		await worker.drainOutbox();
+		await settle();
+		expect(seen).toEqual(['untitled', 'renamed']);
+	});
+
 	it('an identical op_id replay is a no-op end to end', async () => {
 		const server = await createTestServer();
 		const network = createNetwork(server);
@@ -780,6 +872,55 @@ describe('DatabaseWorker offline outbox — rejections, auth and listeners', () 
 				sync_state: 'synced',
 			});
 			expect(server.list('item', { limit: 10 }).count, name).toBe(landed);
+		}
+	});
+
+	it('sends at once when the network comes back, without waiting out the backoff', async () => {
+		const server = await createTestServer();
+		const network = createNetwork(server);
+		vi.stubGlobal('fetch', network.fetch);
+		const online_listeners: (() => void)[] = [];
+		vi.stubGlobal('addEventListener', (type: string, listener: () => void) => {
+			if (type === 'online') online_listeners.push(listener);
+		});
+		const clock = createScheduler();
+		const worker = await createWorker(clock.scheduler);
+		const nothing = async () => {};
+
+		const signals: [string, () => Promise<void>][] = [
+			// The worker's own event.
+			['online', async () => online_listeners.forEach((listener) => listener())],
+			// What the tab sends from its `online` handler: a SharedWorker does not
+			// always get the event itself.
+			['retryOutboxNow()', () => worker.retryOutboxNow()],
+		];
+		let landed = 0;
+		for (const [name, signal] of signals) {
+			network.online = false;
+			await worker.create('item', { name: `sent on ${name}` });
+			await settle();
+			// Two failures: the head row now waits 2s.
+			await clock.advance(1_000, nothing);
+			await settle();
+			expect(worker.outboxSnapshot(), name).toMatchObject({
+				pending_count: 1,
+				sync_state: 'offline',
+			});
+
+			network.online = true;
+			// An ordinary drain still honors the wait.
+			await worker.drainOutbox();
+			await settle();
+			expect(server.list('item', { limit: 10 }).count, name).toBe(landed);
+
+			await signal();
+			await settle();
+			landed++;
+			expect(server.list('item', { limit: 10 }).count, name).toBe(landed);
+			expect(worker.outboxSnapshot(), name).toMatchObject({
+				pending_count: 0,
+				sync_state: 'synced',
+			});
 		}
 	});
 

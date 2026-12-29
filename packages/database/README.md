@@ -1909,9 +1909,11 @@ index, and appended to an `outbox` object store **before** any network attempt.
 The queue drains in `seq` order, one request at a time, on reconnect, on app
 foreground, after a successful mutation, and on a 30-second tick. Retries use
 exponential backoff with jitter, capped at 30 seconds, and continue indefinitely
-while the server is unreachable. `408`, `425` and `429` answers retry the same
-way, waiting for the `Retry-After` header when the server sends one (at most 5
-minutes).
+while the server is unreachable. When the device comes back online the queue
+sends at once instead of waiting out a backoff it earned while offline; the
+attempt count is kept, so if that try fails too the next wait is the next step
+up. `408`, `425` and `429` answers retry the same way, waiting for the
+`Retry-After` header when the server sends one (at most 5 minutes).
 
 A `401` is about the session, not the mutation: the queue **pauses** with every
 row kept, and `sync_state` reads `'unauthorized'`. It resumes on the next
@@ -1978,6 +1980,18 @@ that does reach the server gets the server's row with the queued changes
 applied on top. Locally, an update patch is merged the way the server merges it:
 nested objects key by key, arrays and binary values replaced, `null` clearing
 the field.
+
+**A reopen mid-request.** The worker replaces its IndexedDB connection when the
+server bumps a table's `config_version` (the database reopens one version up,
+which a fresh device's first sync usually does) and when another connection
+asks for a `versionchange`. The queue holds no connection across a request: it
+looks the live one up before every write and waits out a reopen in progress, so
+a row whose answer arrives mid-reopen is removed through the new connection
+instead of failing on the closed one and being sent a second time. With no
+connection and nothing reopening it, a drain fails and keeps the count it last
+read (the queue is never read as empty), and the idle tick tries again. After a
+sign-out, a wipe or an org switch, the old queue's drain writes and reports
+nothing.
 
 **IndexedDB is required.** Where it is unavailable (private browsing, blocked
 storage) the client already degrades to server-only mode; with `offline: true` a

@@ -161,6 +161,10 @@ export function backoffDelay(
 /* IndexedDB helpers                                                          */
 /* -------------------------------------------------------------------------- */
 
+function isPromiseLike(value: object): value is PromiseLike<unknown> {
+	return typeof (value as { then?: unknown }).then === 'function';
+}
+
 function abortError(txn: IDBTransaction): unknown {
 	return txn.error ?? new DOMException('Transaction aborted', 'AbortError');
 }
@@ -195,8 +199,19 @@ function committed<T>(request: IDBRequest<T>): Promise<T> {
 /* -------------------------------------------------------------------------- */
 
 export interface OutboxOptions {
-	/** The live connection, or `null` while it is being reopened. */
-	getDatabase(): IDBDatabase | null;
+	/**
+	 * The live connection; `null` when there is none; or, while the owner is
+	 * reopening it, something to wait on, after which it is asked again.
+	 *
+	 * Asked again before **every** transaction, never held across an `await`:
+	 * the owner replaces the connection (a version upgrade, a `versionchange`),
+	 * and a transaction on the one it replaced throws `InvalidStateError`.
+	 *
+	 * An owner that moves to another database (a sign-out, a wipe, a scope
+	 * switch) calls `stop()` first: a drain of a stopped outbox writes nothing
+	 * more and reports nothing more.
+	 */
+	getDatabase(): IDBDatabase | null | PromiseLike<unknown>;
 	/** Perform one attempt. Must not throw — a thrown error is treated as retryable. */
 	send(row: OutboxRow): Promise<SendResult>;
 	/** Called whenever `pending_count`, `failed` or `sync_state` changes. */
@@ -226,6 +241,12 @@ export class Outbox {
 	#in_flight = false;
 	/** The server answered 401: hold every row until {@link resume}. */
 	#paused_for_auth = false;
+	/**
+	 * {@link retryNow} was called: the next attempt goes out without waiting
+	 * for the head row's `next_attempt_at`. Used up by that attempt; dropped
+	 * when a drain ends with no re-run to come.
+	 */
+	#retry_now = false;
 
 	constructor(options: OutboxOptions) {
 		this.#options = options;
@@ -268,8 +289,65 @@ export class Outbox {
 		return this.drain();
 	}
 
+	/**
+	 * The network is back: send now instead of waiting out a backoff earned
+	 * while it was gone. Everything {@link resume} does, and the head row's wait
+	 * is skipped. Its `attempts` stays as it is, so if this try fails too, the
+	 * next wait is the next rung of the ladder.
+	 *
+	 * Single-flighted like any drain. Called while a drain runs, it marks the
+	 * re-run that follows: a row already on the wire is not sent again, and if
+	 * that attempt fails the re-run tries once more at once, because the
+	 * signal may have come after the attempt left while the network was down.
+	 */
+	retryNow(): Promise<void> {
+		this.#retry_now = true;
+		return this.resume();
+	}
+
 	#notify(): void {
+		// Stopped: the owner's listeners belong to whatever replaced this queue.
+		if (this.#stopped) return;
 		this.#options.onChange(this.snapshot());
+	}
+
+	/**
+	 * Run `use` on the live connection, started in the same tick it was looked
+	 * up so the owner cannot have closed it in between. Waits out a reopen, and
+	 * gives `fallback` when there is no connection.
+	 */
+	async #withDatabase<T>(
+		use: (db: IDBDatabase) => Promise<T> | T,
+		fallback: T,
+	): Promise<T> {
+		const used = await this.#whenConnected(use);
+		return used ? used.value : fallback;
+	}
+
+	/**
+	 * `#withDatabase` for the drain, where no connection is "could not read or
+	 * write the queue" and never "the queue is empty" or "the row is gone":
+	 * it throws, and the drain fails the way any failed drain does.
+	 */
+	async #requireDatabase<T>(use: (db: IDBDatabase) => Promise<T> | T): Promise<T> {
+		const used = await this.#whenConnected(use);
+		if (used) return used.value;
+		throw new DelightError({
+			message: 'The offline outbox has no IndexedDB connection to drain through.',
+			status: 503,
+			code: 'outbox_unavailable',
+		});
+	}
+
+	async #whenConnected<T>(
+		use: (db: IDBDatabase) => Promise<T> | T,
+	): Promise<{ value: T } | null> {
+		for (;;) {
+			const found = this.#options.getDatabase();
+			if (found === null) return null;
+			if (!isPromiseLike(found)) return { value: await use(found) };
+			await Promise.resolve(found).catch(() => undefined);
+		}
 	}
 
 	/**
@@ -277,10 +355,10 @@ export class Outbox {
 	 * pending work before the first drain finishes.
 	 */
 	async hydrate(): Promise<void> {
-		const db = this.#options.getDatabase();
-		if (!db) return;
-		this.#pending_count = await this.#count(db);
-		this.#failed = await this.#allFailed(db);
+		const count = await this.#withDatabase<number | null>((db) => this.#count(db), null);
+		if (count === null) return;
+		this.#pending_count = count;
+		this.#failed = await this.#withDatabase((db) => this.#allFailed(db), this.#failed);
 		this.#notify();
 	}
 
@@ -302,16 +380,28 @@ export class Outbox {
 		);
 	}
 
-	/** Every queued row, in drain order. */
+	/**
+	 * Every queued row, in drain order. Empty when there is no connection (the
+	 * worker's server-only mode reads it to layer queued edits over rows); the
+	 * drain reads the queue through `#queue`, which throws instead.
+	 */
 	async pending(entity_types?: readonly string[]): Promise<OutboxRow[]> {
-		const db = this.#options.getDatabase();
-		if (!db || !db.objectStoreNames.contains(OUTBOX_STORE)) return [];
-		const txn = db.transaction(OUTBOX_STORE, 'readonly');
-		const rows = (await promisify(txn.objectStore(OUTBOX_STORE).getAll())) as OutboxRow[];
-		rows.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+		const rows = await this.#withDatabase((db) => this.#rows(db), []);
 		if (!entity_types) return rows;
 		const wanted = new Set(entity_types);
 		return rows.filter((row) => wanted.has(row.entity_type));
+	}
+
+	/** Every queued row, in drain order; throws when there is no connection. */
+	#queue(): Promise<OutboxRow[]> {
+		return this.#requireDatabase((db) => this.#rows(db));
+	}
+
+	async #rows(db: IDBDatabase): Promise<OutboxRow[]> {
+		if (!db.objectStoreNames.contains(OUTBOX_STORE)) return [];
+		const txn = db.transaction(OUTBOX_STORE, 'readonly');
+		const rows = (await promisify(txn.objectStore(OUTBOX_STORE).getAll())) as OutboxRow[];
+		return rows.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
 	}
 
 	/**
@@ -323,8 +413,14 @@ export class Outbox {
 	 * clock (which must never order anything).
 	 */
 	async enqueue(row: Omit<OutboxRow, 'seq'>): Promise<OutboxRow> {
-		const db = this.#options.getDatabase();
-		if (!db || !db.objectStoreNames.contains(OUTBOX_STORE)) {
+		const seq = await this.#withDatabase<number | null>(async (db) => {
+			if (!db.objectStoreNames.contains(OUTBOX_STORE)) return null;
+			const txn = db.transaction(OUTBOX_STORE, 'readwrite');
+			return (await committed(
+				txn.objectStore(OUTBOX_STORE).add(row),
+			)) as unknown as number;
+		}, null);
+		if (seq === null) {
 			throw new DelightError({
 				message:
 					'The offline outbox is unavailable — IndexedDB could not be opened. Mutations cannot be queued.',
@@ -332,28 +428,32 @@ export class Outbox {
 				code: 'outbox_unavailable',
 			});
 		}
-		const txn = db.transaction(OUTBOX_STORE, 'readwrite');
-		const seq = (await committed(
-			txn.objectStore(OUTBOX_STORE).add(row),
-		)) as unknown as number;
 		this.#pending_count += 1;
 		this.#notify();
 		return { ...row, seq: Number(seq) };
 	}
 
-	#delete(db: IDBDatabase, seq: number): Promise<void> {
-		const txn = db.transaction(OUTBOX_STORE, 'readwrite');
-		return committed(txn.objectStore(OUTBOX_STORE).delete(seq)).then(() => undefined);
+	/** Throws when there is no connection to delete it through. */
+	async #delete(seq: number): Promise<void> {
+		await this.#requireDatabase(async (db) => {
+			const txn = db.transaction(OUTBOX_STORE, 'readwrite');
+			await committed(txn.objectStore(OUTBOX_STORE).delete(seq));
+		});
 	}
 
-	#put(db: IDBDatabase, row: OutboxRow): Promise<void> {
-		const txn = db.transaction(OUTBOX_STORE, 'readwrite');
-		return committed(txn.objectStore(OUTBOX_STORE).put(row)).then(() => undefined);
+	/** Throws when there is no connection to write it through. */
+	async #put(row: OutboxRow): Promise<void> {
+		await this.#requireDatabase(async (db) => {
+			const txn = db.transaction(OUTBOX_STORE, 'readwrite');
+			await committed(txn.objectStore(OUTBOX_STORE).put(row));
+		});
 	}
 
-	/** Move one row out of the queue and into `failed`, in one transaction. */
+	/**
+	 * Move one row out of the queue and into `failed`, in one transaction.
+	 * Throws when there is no connection to move it through.
+	 */
 	async #fail(
-		db: IDBDatabase,
 		row: OutboxRow,
 		reason: FailureReason,
 		error: { message: string; status: number; code?: string },
@@ -365,13 +465,15 @@ export class Outbox {
 			reason,
 			error,
 		};
-		const txn = db.transaction([OUTBOX_STORE, FAILED_STORE], 'readwrite');
-		txn.objectStore(OUTBOX_STORE).delete(failed.seq);
-		txn.objectStore(FAILED_STORE).put(failed);
-		await new Promise<void>((resolve, reject) => {
-			txn.oncomplete = () => resolve();
-			txn.onerror = () => reject(txn.error);
-			txn.onabort = () => reject(abortError(txn));
+		await this.#requireDatabase(async (db) => {
+			const txn = db.transaction([OUTBOX_STORE, FAILED_STORE], 'readwrite');
+			txn.objectStore(OUTBOX_STORE).delete(failed.seq);
+			txn.objectStore(FAILED_STORE).put(failed);
+			await new Promise<void>((resolve, reject) => {
+				txn.oncomplete = () => resolve();
+				txn.onerror = () => reject(txn.error);
+				txn.onabort = () => reject(abortError(txn));
+			});
 		});
 		this.#pending_count = Math.max(0, this.#pending_count - 1);
 		this.#failed.push(failed);
@@ -397,13 +499,15 @@ export class Outbox {
 	 * its `op_id`, so the server still applies it exactly once.
 	 */
 	async retryFailed(op_id: string): Promise<boolean> {
-		const db = this.#options.getDatabase();
-		if (!db) return false;
-		const index = this.#failed.findIndex((row) => row.op_id === op_id);
-		if (index === -1) return false;
-		const [failed] = this.#failed.splice(index, 1);
-		const txn = db.transaction(FAILED_STORE, 'readwrite');
-		await committed(txn.objectStore(FAILED_STORE).delete(op_id));
+		const failed = await this.#withDatabase<FailedOperation | null>(async (db) => {
+			const index = this.#failed.findIndex((row) => row.op_id === op_id);
+			if (index === -1) return null;
+			const [taken] = this.#failed.splice(index, 1);
+			const txn = db.transaction(FAILED_STORE, 'readwrite');
+			await committed(txn.objectStore(FAILED_STORE).delete(op_id));
+			return taken;
+		}, null);
+		if (!failed) return false;
 		const { seq: _seq, failed_at: _at, reason: _r, error: _e, ...row } = failed;
 		await this.enqueue({ ...row, attempts: 0, next_attempt_at: 0 });
 		void this.drain();
@@ -412,15 +516,16 @@ export class Outbox {
 
 	/** Drop a failed mutation for good. The local optimistic state is the app's problem. */
 	async discardFailed(op_id: string): Promise<boolean> {
-		const db = this.#options.getDatabase();
-		if (!db) return false;
-		const index = this.#failed.findIndex((row) => row.op_id === op_id);
-		if (index === -1) return false;
-		this.#failed.splice(index, 1);
-		const txn = db.transaction(FAILED_STORE, 'readwrite');
-		await committed(txn.objectStore(FAILED_STORE).delete(op_id));
-		this.#notify();
-		return true;
+		const discarded = await this.#withDatabase(async (db) => {
+			const index = this.#failed.findIndex((row) => row.op_id === op_id);
+			if (index === -1) return false;
+			this.#failed.splice(index, 1);
+			const txn = db.transaction(FAILED_STORE, 'readwrite');
+			await committed(txn.objectStore(FAILED_STORE).delete(op_id));
+			return true;
+		}, false);
+		if (discarded) this.#notify();
+		return discarded;
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -468,10 +573,20 @@ export class Outbox {
 		}
 		this.#draining = this.#drainOnce()
 			.catch((error) => {
+				// Stopped: the owner has moved to another database, and neither this
+				// failure nor this queue's count is the app's concern any more.
+				if (this.#stopped) return;
 				console.error('[database] outbox drain failed', error);
+				// The count is the last one read, the queue is still there, and
+				// the idle tick tries again. Tell the app the attempt is over.
+				this.#in_flight = false;
+				this.#notify();
 			})
 			.finally(() => {
 				this.#draining = null;
+				// A retry-now nobody used (the drain found no connection, or the
+				// queue empty) must not let a later tick skip a wait.
+				if (!this.#drain_again) this.#retry_now = false;
 				if (this.#drain_again && !this.#stopped) {
 					this.#drain_again = false;
 					void this.drain();
@@ -490,13 +605,20 @@ export class Outbox {
 
 	async #drainOnce(): Promise<void> {
 		if (this.#paused_for_auth) return;
-		const db = this.#options.getDatabase();
-		if (!db || !db.objectStoreNames.contains(OUTBOX_STORE)) return;
+		// No connection is held from here on: every store access below looks the
+		// live one up again, because the `send` in between is a network round
+		// trip during which the owner may replace it.
+		const ready = await this.#withDatabase(
+			(db) => db.objectStoreNames.contains(OUTBOX_STORE),
+			false,
+		);
+		if (!ready) return;
 		this.#clearRetryTimer();
 
 		for (;;) {
 			if (this.#stopped) return;
-			const queue = await this.pending();
+			const queue = await this.#queue();
+			if (this.#stopped) return;
 			if (queue.length === 0) {
 				this.#pending_count = 0;
 				this.#notify();
@@ -506,12 +628,13 @@ export class Outbox {
 
 			const row = queue[0];
 			const wait = row.next_attempt_at - this.#scheduler.now();
-			if (wait > 0) {
+			if (wait > 0 && !this.#retry_now) {
 				this.#scheduleRetry(wait);
 				this.#notify();
 				return;
 			}
 
+			this.#retry_now = false;
 			this.#in_flight = true;
 			this.#notify();
 			let result: SendResult;
@@ -523,10 +646,17 @@ export class Outbox {
 				result = { ok: false, retry: true };
 			}
 			this.#in_flight = false;
+			// Stopped while the request was out: the owner has moved to another
+			// database. Whatever is open now holds other rows under the same
+			// `seq`s, and the app's listeners hear the new queue.
+			if (this.#stopped) return;
 
 			if (result.ok) {
 				this.#online = true;
-				await this.#delete(db, row.seq!);
+				// With no connection to remove it through, this throws and the row
+				// stays: the next drain sends it again under the same `op_id`,
+				// which the server applies once.
+				await this.#delete(row.seq!);
 				this.#pending_count = Math.max(0, this.#pending_count - 1);
 				this.#notify();
 				continue;
@@ -556,7 +686,7 @@ export class Outbox {
 					result.retry_after_ms !== undefined
 						? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, result.retry_after_ms))
 						: backoffDelay(attempts, () => this.#scheduler.random());
-				await this.#put(db, {
+				await this.#put({
 					...row,
 					attempts,
 					next_attempt_at: this.#scheduler.now() + delay,
@@ -570,8 +700,8 @@ export class Outbox {
 			// the rest of the queue should keep moving — but not the mutations
 			// that were queued against this row's outcome.
 			this.#online = true;
-			await this.#fail(db, row, 'rejected', result.error);
-			await this.#failDependents(db, queue.slice(1), row);
+			await this.#fail(row, 'rejected', result.error);
+			await this.#failDependents(queue.slice(1), row);
 			this.#notify();
 		}
 	}
@@ -586,11 +716,7 @@ export class Outbox {
 	 * rejected title change, forever. So: unrelated mutations keep their order
 	 * and keep draining; dependent ones fail together and surface together.
 	 */
-	async #failDependents(
-		db: IDBDatabase,
-		rest: readonly OutboxRow[],
-		parent: OutboxRow,
-	): Promise<void> {
+	async #failDependents(rest: readonly OutboxRow[], parent: OutboxRow): Promise<void> {
 		for (const row of rest) {
 			if (
 				row.entity_type !== parent.entity_type ||
@@ -598,7 +724,7 @@ export class Outbox {
 			) {
 				continue;
 			}
-			await this.#fail(db, row, 'dependency_failed', {
+			await this.#fail(row, 'dependency_failed', {
 				message: `Skipped because an earlier change to this ${parent.entity_type} was rejected.`,
 				status: 409,
 				code: 'dependency_failed',

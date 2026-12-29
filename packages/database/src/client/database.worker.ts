@@ -646,6 +646,12 @@ export class DatabaseWorker {
 	#pending_notify = new Set<string>();
 	#notify_scheduled = false;
 	#pending_refreshes = new Set<string>();
+	/**
+	 * Mutations being applied locally that the outbox does not hold yet, oldest
+	 * first. The optimistic row is on screen a few reads before its operation is
+	 * queued, and a server answer landing in between has to respect it too.
+	 */
+	#applying = new Set<OutboxRow>();
 	#db_name: string | undefined;
 	#sync_in_flight: Promise<SyncResult> | null = null;
 	/** The IndexedDB postings store — the whole client search index (§7.6). */
@@ -916,8 +922,18 @@ export class DatabaseWorker {
 		// After the reconcile, because that is what guarantees the two stores
 		// exist (a database created before the outbox existed is upgraded there).
 		if (config.offline) {
+			const outbox_scope = this.#scope;
 			this.#outbox ??= new Outbox({
-				getDatabase: () => this.#db,
+				// The connection, or the reopen that will replace it: a
+				// `config_version` bump from the server reopens the database one
+				// version up, and a fresh device's first sync brings one in while
+				// its first create is in flight. Nothing once the scope has moved
+				// on — the connection then is another database's, and its `seq`s
+				// name other rows.
+				getDatabase: () =>
+					outbox_scope === this.#scope
+						? (this.#db ?? this.#reconciling ?? this.#reopen_promise ?? null)
+						: null,
 				send: (row) => this.#sendQueued(row),
 				onChange: (snapshot) => this.#publishOutbox(snapshot),
 				onFailed: (operation) => {
@@ -1047,6 +1063,16 @@ export class DatabaseWorker {
 		await this.#outbox?.resume();
 	}
 
+	/**
+	 * The network is back: send the queue now, without waiting out a backoff
+	 * it earned while offline. Called from the worker's own `online` event and
+	 * by each tab's, because a SharedWorker does not always get the event
+	 * itself. Both may fire for one reconnect; the drain is single-flight.
+	 */
+	async retryOutboxNow(): Promise<void> {
+		await this.#outbox?.retryNow();
+	}
+
 	async retryFailed(op_id: string): Promise<boolean> {
 		return (await this.#outbox?.retryFailed(op_id)) ?? false;
 	}
@@ -1056,8 +1082,9 @@ export class DatabaseWorker {
 	}
 
 	/**
-	 * Drain on reconnect. Workers get `online`/`offline` on their global scope,
-	 * so the queue does not need the main thread to tell it the network is back.
+	 * Send on reconnect. Workers get `online`/`offline` on their global scope,
+	 * though not always (a SharedWorker under Chrome's offline emulation sees
+	 * `navigator.onLine` flip and no event), so each tab tells the worker too.
 	 */
 	#attachOnlineListener(): void {
 		if (this.#online_listener_attached) return;
@@ -1066,7 +1093,7 @@ export class DatabaseWorker {
 		};
 		if (typeof scope.addEventListener !== 'function') return;
 		scope.addEventListener('online', () => {
-			void this.#outbox?.resume();
+			void this.retryOutboxNow();
 		});
 		this.#online_listener_attached = true;
 	}
@@ -1115,7 +1142,7 @@ export class DatabaseWorker {
 			// The row landed on the server either way; only the local echo is
 			// skipped when the worker has moved to another scope meanwhile.
 			if (entity && scope === this.#scope) {
-				await this.#applyServerEcho(row.entity_type, entity, scope);
+				await this.#applyServerEcho(row, entity, scope);
 			}
 			return { ok: true, entity };
 		}
@@ -1158,15 +1185,23 @@ export class DatabaseWorker {
 		return { ok: false, retry: true };
 	}
 
-	/** Replace the optimistic projection of a landed mutation with the server's row. */
+	/**
+	 * Replace the optimistic projection of a landed mutation with the server's
+	 * row, and the mutations made to that row since on top of it: the server has
+	 * not heard of those, so its row alone would undo them until they land.
+	 */
 	async #applyServerEcho(
-		entity_type: string,
-		entity: Record<string, unknown>,
+		landed: OutboxRow,
+		server_row: Record<string, unknown>,
 		scope: number,
 	): Promise<void> {
+		const { entity_type } = landed;
 		const state = this.#entities[entity_type];
 		if (!state) return;
-		const id = entity[state.primary_key] as string | number;
+		const id = server_row[state.primary_key] as string | number;
+		const entity = await this.#withPending(entity_type, id, server_row, landed.op_id);
+		// Deleted here since: the delete already took the row off this device.
+		if (!entity || scope !== this.#scope) return;
 		if (this.#acceptsLocalWrites(entity_type)) {
 			const applied = await this.#indexEntity(entity_type, entity, true);
 			if (scope !== this.#scope) return;
@@ -2259,7 +2294,12 @@ export class DatabaseWorker {
 	): Promise<Record<string, unknown>> {
 		const state = this.#entities[entity_type];
 		if (!state) throw unknownEntityType(entity_type);
-		if (this.#outbox) return this.#updateQueued(entity_type, id, data, state);
+		if (this.#outbox) {
+			return this.#whileApplying(
+				{ entity_type, operation: 'update', id, patch: data },
+				(op_id) => this.#updateQueued(entity_type, id, data, state, op_id),
+			);
+		}
 		const scope = this.#scope;
 
 		// Store the pre-update document for rollback — the indexed sparse doc,
@@ -2328,7 +2368,12 @@ export class DatabaseWorker {
 	async delete(entity_type: string, id: string | number): Promise<void> {
 		const state = this.#entities[entity_type];
 		if (!state) throw unknownEntityType(entity_type);
-		if (this.#outbox) return this.#deleteQueued(entity_type, id, state);
+		if (this.#outbox) {
+			return this.#whileApplying(
+				{ entity_type, operation: 'delete', id, patch: undefined },
+				(op_id) => this.#deleteQueued(entity_type, id, state, op_id),
+			);
+		}
 		const scope = this.#scope;
 
 		// Store for rollback, then remove optimistically
@@ -2441,6 +2486,7 @@ export class DatabaseWorker {
 		id: string | number,
 		data: Record<string, unknown>,
 		state: EntitySyncState,
+		op_id: string,
 	): Promise<Record<string, unknown>> {
 		const scope = this.#scope;
 		const now = Date.now();
@@ -2487,7 +2533,7 @@ export class DatabaseWorker {
 			}
 		}
 
-		await this.#queue(entity_type, 'update', id, data, now);
+		await this.#queue(entity_type, 'update', id, data, now, op_id);
 		return optimistic;
 	}
 
@@ -2496,6 +2542,7 @@ export class DatabaseWorker {
 		entity_type: string,
 		id: string | number,
 		state: EntitySyncState,
+		op_id: string,
 	): Promise<void> {
 		const scope = this.#scope;
 		if (this.#acceptsLocalWrites(entity_type)) {
@@ -2510,7 +2557,7 @@ export class DatabaseWorker {
 			await idbDelete(this.#db, 'entities', `${entity_type}/${id}`);
 			if (scope !== this.#scope) throw scopeChanged();
 		}
-		await this.#queue(entity_type, 'delete', id, undefined, Date.now());
+		await this.#queue(entity_type, 'delete', id, undefined, Date.now(), op_id);
 	}
 
 	/**
@@ -2526,10 +2573,11 @@ export class DatabaseWorker {
 		id: string | number,
 		patch: Record<string, unknown> | undefined,
 		created_at: number,
+		op_id = generateTimestampID(),
 	): Promise<void> {
 		await this.#ensureStore();
 		await this.#outbox!.enqueue({
-			op_id: generateTimestampID(),
+			op_id,
 			entity_type,
 			operation,
 			id,
@@ -2539,6 +2587,26 @@ export class DatabaseWorker {
 			next_attempt_at: 0,
 		});
 		void this.#outbox!.drain();
+	}
+
+	/** Run `apply` with its mutation in {@link #applying} until it is queued. */
+	async #whileApplying<T>(
+		mutation: Pick<OutboxRow, 'entity_type' | 'operation' | 'id' | 'patch'>,
+		apply: (op_id: string) => Promise<T>,
+	): Promise<T> {
+		const row: OutboxRow = {
+			...mutation,
+			op_id: generateTimestampID(),
+			created_at: Date.now(),
+			attempts: 0,
+			next_attempt_at: 0,
+		};
+		this.#applying.add(row);
+		try {
+			return await apply(row.op_id);
+		} finally {
+			this.#applying.delete(row);
+		}
 	}
 
 	/**
@@ -3148,17 +3216,19 @@ export class DatabaseWorker {
 	 * `row` with this row's queued mutations applied in order, the way
 	 * {@link #reapplyPending} applies them to the index. `row` is `undefined`
 	 * when the result is "no such row" (a queued delete, or nothing to start
-	 * from and nothing queued).
+	 * from and nothing queued). `except` leaves one operation out: the one whose
+	 * answer `row` is.
 	 */
 	async #withPending(
 		entity_type: string,
 		id: string | number,
 		row: Record<string, unknown> | undefined,
+		except?: string,
 	): Promise<Record<string, unknown> | undefined> {
 		const state = this.#entities[entity_type];
 		if (!this.#outbox || !state) return row;
-		const pending = (await this.#outbox.pending([entity_type])).filter(
-			(mutation) => String(mutation.id) === String(id),
+		const pending = (await this.#unsent(entity_type, id)).filter(
+			(mutation) => mutation.op_id !== except,
 		);
 		let current = row;
 		for (const mutation of pending) {
@@ -3182,9 +3252,20 @@ export class DatabaseWorker {
 
 	/** Whether the outbox still holds an unsent mutation for this exact row. */
 	async #hasQueuedMutation(entity_type: string, id: string | number): Promise<boolean> {
-		if (!this.#outbox) return false;
-		const rows = await this.#outbox.pending([entity_type]);
-		return rows.some((row) => String(row.id) === String(id));
+		return (await this.#unsent(entity_type, id)).length > 0;
+	}
+
+	/** This row's unsent mutations, oldest first, the ones not queued yet included. */
+	async #unsent(entity_type: string, id: string | number): Promise<OutboxRow[]> {
+		if (!this.#outbox) return [];
+		// Read before the queue is: one that is queued meanwhile is then in both
+		// rather than in neither.
+		const applying = [...this.#applying];
+		const queued = await this.#outbox.pending([entity_type]);
+		const queued_ids = new Set(queued.map((row) => row.op_id));
+		return [...queued, ...applying.filter((row) => !queued_ids.has(row.op_id))].filter(
+			(row) => row.entity_type === entity_type && String(row.id) === String(id),
+		);
 	}
 
 	/** Undo an optimistic index change by rewriting the previous document. */

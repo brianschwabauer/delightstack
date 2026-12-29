@@ -457,3 +457,421 @@ describe('Outbox authentication pause', () => {
 		expect(queued.next_attempt_at - h.clock.now).toBe(300_000);
 	});
 });
+
+/**
+ * The worker owns the connection and replaces it: a server `config_version`
+ * bump reopens the database at a higher version, a `versionchange` from another
+ * connection closes it, a scope switch closes it. A drain that held the
+ * connection it started with across the network round trip then wrote to a
+ * closed one — `InvalidStateError: The database connection is closing` on a
+ * fresh profile's first create, whose sync brought the bump in mid-send — and
+ * the row stayed queued to be sent a second time.
+ */
+describe('a connection replaced while a row is in flight', () => {
+	it('finishes the row on the connection that replaced it', async () => {
+		const db_name = `outbox-${++database_counter}`;
+		let current: IDBDatabase | null = await openDatabase(db_name);
+		const sent: string[] = [];
+		const outbox = new Outbox({
+			getDatabase: () => current,
+			send: async (queued) => {
+				sent.push(queued.op_id);
+				if (sent.length === 1) {
+					// The worker's reopen: close and drop, then open one version up.
+					const old = current as IDBDatabase;
+					old.close();
+					current = null;
+					current = await openDatabase(db_name, old.version + 1);
+				}
+				return { ok: true };
+			},
+			onChange: () => {},
+		});
+		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await outbox.enqueue(row({ op_id: 'a', operation: 'create' }));
+			await outbox.drain();
+
+			expect(errors).not.toHaveBeenCalled();
+			expect(sent).toEqual(['a']);
+			expect(await outbox.pending()).toEqual([]);
+			expect(outbox.snapshot()).toMatchObject({ pending_count: 0, sync_state: 'synced' });
+		} finally {
+			errors.mockRestore();
+			current?.close();
+		}
+	});
+
+	it('waits for a reopen still in flight when the answer comes back', async () => {
+		const db_name = `outbox-${++database_counter}`;
+		let current: IDBDatabase | null = await openDatabase(db_name);
+		let reopening: Promise<IDBDatabase> | null = null;
+		const sent: string[] = [];
+		const outbox = new Outbox({
+			// What the worker hands over: the connection, or the reopen to wait for.
+			getDatabase: () => reopening ?? current,
+			send: async (queued) => {
+				sent.push(queued.op_id);
+				if (sent.length === 1) {
+					const old = current as IDBDatabase;
+					old.close();
+					current = null;
+					reopening = openDatabase(db_name, old.version + 1).then((db) => {
+						current = db;
+						reopening = null;
+						return db;
+					});
+				}
+				return { ok: true };
+			},
+			onChange: () => {},
+		});
+		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await outbox.enqueue(row({ op_id: 'a', operation: 'create' }));
+			await outbox.enqueue(row({ op_id: 'b', id: 'item-2' }));
+			await outbox.drain();
+
+			expect(errors).not.toHaveBeenCalled();
+			expect(sent).toEqual(['a', 'b']);
+			expect(await outbox.pending()).toEqual([]);
+			expect(outbox.snapshot()).toMatchObject({ pending_count: 0, sync_state: 'synced' });
+		} finally {
+			errors.mockRestore();
+			current?.close();
+		}
+	});
+});
+
+/**
+ * No connection and nothing reopening it — a `versionchange` close, or an
+ * upgrade that failed and left the worker without one — is "could not read the
+ * queue", never "the queue is empty". Reporting it as empty tells the app every
+ * edit is saved while the rows still sit in IndexedDB.
+ */
+describe('a connection gone with nothing reopening it', () => {
+	it('keeps the count, settles the snapshot and sends again once a drain can read the queue', async () => {
+		const db_name = `outbox-${++database_counter}`;
+		let current: IDBDatabase | null = await openDatabase(db_name);
+		const clock = createScheduler();
+		const sent: string[] = [];
+		let answered = 0;
+		const heard_after_answer: OutboxSnapshot[] = [];
+		const outbox = new Outbox({
+			getDatabase: () => current,
+			send: async (queued) => {
+				sent.push(queued.op_id);
+				if (sent.length === 1) {
+					// A `versionchange` close: the connection goes, nothing replaces it.
+					current?.close();
+					current = null;
+				}
+				answered = sent.length;
+				return { ok: true };
+			},
+			onChange: (snapshot) => {
+				if (answered === 1) heard_after_answer.push(snapshot);
+			},
+			scheduler: clock.scheduler,
+		});
+		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await outbox.enqueue(row({ op_id: 'a', operation: 'create' }));
+			await outbox.enqueue(row({ op_id: 'b', id: 'item-2' }));
+			outbox.start();
+			await outbox.drain();
+
+			// The answer came back but there was nowhere to remove the row from:
+			// a failed drain, logged, with the count it last knew.
+			expect(errors).toHaveBeenCalledWith(
+				'[database] outbox drain failed',
+				expect.anything(),
+			);
+			expect(outbox.snapshot()).toMatchObject({
+				pending_count: 2,
+				sync_state: 'syncing',
+			});
+			// And the app heard how the attempt ended, not only that it started.
+			expect(heard_after_answer).toEqual([
+				{ pending_count: 2, failed: [], sync_state: 'syncing' },
+			]);
+
+			current = await openDatabase(db_name);
+			await clock.advance(30_000, () => outbox.whenIdle());
+
+			// `a` again under the same op_id, which the server applies once.
+			expect(sent).toEqual(['a', 'a', 'b']);
+			expect(await outbox.pending()).toEqual([]);
+			expect(outbox.snapshot()).toMatchObject({ pending_count: 0, sync_state: 'synced' });
+		} finally {
+			outbox.stop();
+			errors.mockRestore();
+			current?.close();
+		}
+	});
+
+	it('does not read a queue it cannot open as empty', async () => {
+		const db_name = `outbox-${++database_counter}`;
+		let current: IDBDatabase | null = await openDatabase(db_name);
+		const snapshots: OutboxSnapshot[] = [];
+		let armed = false;
+		const outbox = new Outbox({
+			getDatabase: () => current,
+			send: async () => ({ ok: true }),
+			onChange: (snapshot) => {
+				snapshots.push(snapshot);
+				// Gone right after the first row was removed, before the drain
+				// looks at the queue again.
+				if (armed && snapshot.pending_count === 1) {
+					current?.close();
+					current = null;
+				}
+			},
+		});
+		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await outbox.enqueue(row({ op_id: 'a', operation: 'create' }));
+			await outbox.enqueue(row({ op_id: 'b', id: 'item-2' }));
+			armed = true;
+			await outbox.drain();
+
+			expect(errors).toHaveBeenCalledWith(
+				'[database] outbox drain failed',
+				expect.anything(),
+			);
+			expect(snapshots.some((snapshot) => snapshot.pending_count === 0)).toBe(false);
+			expect(outbox.snapshot().pending_count).toBe(1);
+		} finally {
+			errors.mockRestore();
+			current?.close();
+		}
+	});
+});
+
+/**
+ * A sign-out, a wipe or an org switch moves the worker to another database and
+ * stops the old outbox. A drain of the old one that is mid-request then has
+ * nothing left to do: the rows are not this outbox's any more, the connection
+ * (if any) is another database's whose `seq`s name other rows, and the app's
+ * listeners now hear the new outbox.
+ */
+describe('a drain whose owner moved to another database', () => {
+	async function switchedHarness(accessor: 'naive' | 'scoped', reply: SendResult) {
+		const old_db = await openDatabase(`outbox-${++database_counter}`);
+		const new_db = await openDatabase(`outbox-${++database_counter}`);
+		let scope = 1;
+		let current = old_db;
+		const published: OutboxSnapshot[] = [];
+		let switched: () => void = () => {};
+		const switching = new Promise<void>((resolve) => (switched = resolve));
+
+		const old_outbox: Outbox = new Outbox({
+			getDatabase: () => (accessor === 'naive' ? current : scope === 1 ? old_db : null),
+			send: async () => {
+				// The switch happens while the request is out.
+				old_outbox.stop();
+				scope = 2;
+				current = new_db;
+				await switching;
+				return reply;
+			},
+			onChange: (snapshot) => published.push(snapshot),
+		});
+		await old_outbox.enqueue(row({ op_id: 'old', operation: 'create' }));
+
+		const new_outbox = new Outbox({
+			getDatabase: () => new_db,
+			send: async () => ({ ok: true }),
+			onChange: (snapshot) => published.push(snapshot),
+		});
+		await new_outbox.enqueue(row({ op_id: 'new-1', id: 'n1' }));
+		await new_outbox.enqueue(row({ op_id: 'new-2', id: 'n2' }));
+
+		return { old_db, new_db, old_outbox, new_outbox, published, switched };
+	}
+
+	async function rowsIn(db: IDBDatabase): Promise<OutboxRow[]> {
+		const txn = db.transaction(OUTBOX_STORE, 'readonly');
+		return new Promise((resolve, reject) => {
+			const request = txn.objectStore(OUTBOX_STORE).getAll();
+			request.onsuccess = () => resolve(request.result as OutboxRow[]);
+			request.onerror = () => reject(request.error);
+		});
+	}
+
+	it('never writes its row into the new database', async () => {
+		// The accessor hands over whatever is open now: the new scope's database.
+		const h = await switchedHarness('naive', { ok: false, retry: true });
+		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const draining = h.old_outbox.drain();
+			await new Promise((resolve) => setImmediate(resolve));
+			await h.new_outbox.hydrate();
+			h.switched();
+			await draining;
+
+			expect((await rowsIn(h.new_db)).map((queued) => queued.op_id)).toEqual([
+				'new-1',
+				'new-2',
+			]);
+			expect(h.published.at(-1)).toMatchObject({ pending_count: 2 });
+			expect(errors).not.toHaveBeenCalled();
+		} finally {
+			errors.mockRestore();
+			h.old_db.close();
+			h.new_db.close();
+		}
+	});
+
+	it('leaves the count the new scope reported', async () => {
+		// The worker's accessor: nothing once the scope has moved on.
+		const h = await switchedHarness('scoped', { ok: true });
+		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const draining = h.old_outbox.drain();
+			await new Promise((resolve) => setImmediate(resolve));
+			await h.new_outbox.hydrate();
+			const heard = h.published.length;
+			h.switched();
+			await draining;
+
+			expect(h.published.length).toBe(heard);
+			expect(h.published.at(-1)).toMatchObject({ pending_count: 2 });
+			expect((await rowsIn(h.new_db)).map((queued) => queued.op_id)).toEqual([
+				'new-1',
+				'new-2',
+			]);
+			expect(errors).not.toHaveBeenCalled();
+		} finally {
+			errors.mockRestore();
+			h.old_db.close();
+			h.new_db.close();
+		}
+	});
+});
+
+/**
+ * The network coming back. A backoff earned while offline is a guess at when
+ * the network might return; once it has, waiting it out only keeps the user's
+ * edit off the server, and the app's sync dot on Offline, for no reason.
+ */
+describe('Outbox retryNow()', () => {
+	/** Queue `a` and `b`, and let `a` fail `failures` times while offline. */
+	async function backedOff(failures: number) {
+		const h = await createHarness();
+		await h.outbox.enqueue(row({ op_id: 'a' }));
+		await h.outbox.enqueue(row({ op_id: 'b', id: 'other' }));
+		let offline = true;
+		h.reply(() => (offline ? { ok: false, retry: true } : { ok: true }));
+		await h.outbox.drain();
+		// Each rung of the ladder exactly: jitter is pinned to 1.
+		for (let rung = 1; rung < failures; rung++)
+			await h.clock.advance(1_000 * 2 ** (rung - 1));
+		expect(h.sent.length).toBe(failures);
+		const [head] = await h.outbox.pending();
+		expect(head.attempts).toBe(failures);
+		return {
+			h,
+			head,
+			reconnect: () => {
+				offline = false;
+			},
+		};
+	}
+
+	it('skips the wait and sends at once, where an ordinary drain still waits', async () => {
+		const { h, reconnect } = await backedOff(3);
+		reconnect();
+
+		// The tick, a foreground return, `drainOutbox()`: all still honor the wait.
+		await h.outbox.drain();
+		expect(h.sent.length).toBe(3);
+
+		await h.outbox.retryNow();
+		await h.outbox.whenIdle();
+		expect(h.sent.map((r) => r.op_id)).toEqual(['a', 'a', 'a', 'a', 'b']);
+		expect(await h.outbox.pending()).toEqual([]);
+		expect(h.outbox.snapshot()).toMatchObject({ pending_count: 0, sync_state: 'synced' });
+	});
+
+	it('keeps the attempt count', async () => {
+		const { h } = await backedOff(2);
+		const seen: number[] = [];
+		h.reply((queued) => {
+			seen.push(queued.attempts);
+			return { ok: false, retry: true };
+		});
+
+		await h.outbox.retryNow();
+		await h.outbox.whenIdle();
+		expect(seen).toEqual([2]);
+		expect((await h.outbox.pending())[0].attempts).toBe(3);
+	});
+
+	it('puts a retry that fails on the next rung of the ladder', async () => {
+		const { h } = await backedOff(2);
+		await h.outbox.retryNow();
+		await h.outbox.whenIdle();
+		expect(h.sent.length).toBe(3);
+
+		// Third failure: 1s · 2² = 4s, not the 1s a fresh row would wait.
+		const [head] = await h.outbox.pending();
+		expect(head.next_attempt_at - h.clock.now).toBe(4_000);
+		await h.clock.advance(3_999);
+		expect(h.sent.length).toBe(3);
+		await h.clock.advance(1);
+		expect(h.sent.length).toBe(4);
+	});
+
+	it('sends each row once when the signal comes twice during one drain', async () => {
+		// The worker's own `online` and the tab's both fire for one reconnect.
+		const { h, reconnect } = await backedOff(1);
+		reconnect();
+		h.reply(() => {
+			void h.outbox.retryNow();
+			void h.outbox.retryNow();
+			return { ok: true };
+		});
+
+		await h.outbox.retryNow();
+		await h.outbox.whenIdle();
+		expect(h.sent.map((r) => r.op_id)).toEqual(['a', 'a', 'b']);
+		expect(await h.outbox.pending()).toEqual([]);
+	});
+
+	it('does not revive a row the server rejected', async () => {
+		const h = await createHarness();
+		await h.outbox.enqueue(row({ op_id: 'bad', id: 'doomed' }));
+		h.reply(() => ({
+			ok: false,
+			retry: false,
+			error: { message: 'Nope', status: 422, code: 'invalid' },
+		}));
+		await h.outbox.drain();
+		await h.outbox.enqueue(row({ op_id: 'later', id: 'other' }));
+		h.reply(() => ({ ok: false, retry: true }));
+		await h.outbox.drain();
+		expect(h.sent.map((r) => r.op_id)).toEqual(['bad', 'later']);
+
+		h.reply(() => ({ ok: true }));
+		await h.outbox.retryNow();
+		await h.outbox.whenIdle();
+		expect(h.sent.map((r) => r.op_id)).toEqual(['bad', 'later', 'later']);
+		expect(h.outbox.failed().map((failed) => failed.op_id)).toEqual(['bad']);
+		expect(await h.outbox.pending()).toEqual([]);
+	});
+
+	it('leaves no skip behind for a later drain', async () => {
+		// A retry-now that found nothing waiting is used up with its drain: a
+		// backoff earned afterwards is waited out.
+		const h = await createHarness();
+		await h.outbox.retryNow();
+		await h.outbox.whenIdle();
+		// A row restored with a wait still to run (a reload mid-backoff).
+		await h.outbox.enqueue(
+			row({ op_id: 'a', attempts: 2, next_attempt_at: h.clock.now + 2_000 }),
+		);
+		await h.outbox.drain();
+		expect(h.sent.length).toBe(0);
+	});
+});

@@ -3042,11 +3042,15 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 	#foreground_drain: (() => void) | null = null;
 
 	/**
-	 * Drain when the app comes back to the foreground.
+	 * Drain when the app comes back to the foreground, and send at once when
+	 * the network comes back.
 	 *
-	 * The worker already drains on `online` and on its own 30s tick; this covers
-	 * the case those miss — a phone that was asleep, where the connection never
-	 * "changed" but a lot of wall time passed.
+	 * The worker drains on its own 30s tick; the foreground drain covers the
+	 * case that misses — a phone that was asleep, where the connection never
+	 * "changed" but a lot of wall time passed. It honors the queue's backoff.
+	 * `online` does not: the backoff was earned while offline, so the worker
+	 * skips it. The worker listens for `online` itself, but a SharedWorker does
+	 * not always get the event, so the tab passes its own on.
 	 */
 	#attachForegroundDrain(): void {
 		if (this.#foreground_drain || typeof document === 'undefined') return;
@@ -3054,9 +3058,15 @@ export class DatabaseClient<T extends TableMap = TableMap> {
 			if (document.visibilityState !== 'visible') return;
 			void this.#worker?.drainOutbox().catch(() => {});
 		};
+		const on_online = () => {
+			void this.#worker?.retryOutboxNow().catch(() => {});
+		};
 		document.addEventListener('visibilitychange', listener);
-		this.#foreground_drain = () =>
+		if (typeof window !== 'undefined') window.addEventListener('online', on_online);
+		this.#foreground_drain = () => {
 			document.removeEventListener('visibilitychange', listener);
+			if (typeof window !== 'undefined') window.removeEventListener('online', on_online);
+		};
 	}
 
 	/**

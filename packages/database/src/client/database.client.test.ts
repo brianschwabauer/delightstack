@@ -145,6 +145,7 @@ function createFakeWorker() {
 		/** The worker's getter, which the RPC reads with a call. */
 		offline_enabled: vi.fn(async () => false),
 		drainOutbox: vi.fn(async () => {}),
+		retryOutboxNow: vi.fn(async () => {}),
 		destroy: vi.fn(async () => {}),
 		wipe: vi.fn(async () => {}),
 		/** Test helper: what the worker sends after a sync page. */
@@ -958,6 +959,20 @@ describe('DatabaseClient sync triggers', () => {
 		document.dispatchEvent(new Event('visibilitychange'));
 		expect(worker.drainOutbox).toHaveBeenCalledTimes(1);
 		await db.destroy();
+	});
+
+	it('an offline client tells the worker the network is back on every `online`', async () => {
+		// A SharedWorker does not always get `online` itself. Not throttled like
+		// the sync: the worker's drain is single-flight.
+		const db = new DatabaseClient({ tables, db_name: 'client-test', offline: true });
+		await db.init();
+		window.dispatchEvent(new Event('online'));
+		window.dispatchEvent(new Event('online'));
+		expect(worker.retryOutboxNow).toHaveBeenCalledTimes(2);
+		expect(worker.drainOutbox).not.toHaveBeenCalled();
+		await db.destroy();
+		window.dispatchEvent(new Event('online'));
+		expect(worker.retryOutboxNow).toHaveBeenCalledTimes(2);
 	});
 
 	it('leaves it to a live feed when there is one', async () => {
