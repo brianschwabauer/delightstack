@@ -3,6 +3,7 @@ import { flushSync } from 'svelte';
 import { Plugin, PluginKey, TextSelection } from 'prosemirror-state';
 import { Editor } from './editor.svelte.js';
 import { imageBlock } from '../blocks/image.js';
+import { DelightError } from '@delightstack/utilities';
 import type { BlockSpec, JSONContent } from '../types/index.js';
 
 function textDoc(...paragraphs: string[]): JSONContent {
@@ -321,5 +322,77 @@ describe('Editor', () => {
 		expect(
 			() => new Editor({ content: { type: 'doc', content: [{ type: 'nope' }] } }),
 		).toThrow(/Invalid editor content/);
+	});
+
+	it('rejects content whose structure the schema does not allow', () => {
+		const editor = new Editor({ content: textDoc('keep') });
+		const invalid: JSONContent[] = [
+			// Text straight under doc
+			{ type: 'doc', content: [{ type: 'text', text: 'loose' }] },
+			// A paragraph inside a heading
+			{
+				type: 'doc',
+				content: [
+					{
+						type: 'heading',
+						attrs: { level: 2 },
+						content: [{ type: 'paragraph', content: [{ type: 'text', text: 'x' }] }],
+					},
+				],
+			},
+		];
+		for (const content of invalid) {
+			let caught: unknown;
+			try {
+				editor.setContent(content);
+			} catch (error) {
+				caught = error;
+			}
+			expect(DelightError.is(caught) && caught.code).toBe('invalid_editor_content');
+			expect(() => new Editor({ content })).toThrow(/Invalid editor content/);
+		}
+		expect(editor.getText()).toBe('keep');
+		editor.setContent(textDoc('valid'));
+		expect(editor.getText()).toBe('valid');
+		editor.destroy();
+	});
+
+	it('assigns block ids on load, before any edit', () => {
+		const ids = (editor: Editor) =>
+			editor.getJSON().content?.map((node) => node.attrs?.block_id) ?? [];
+		const valid = (list: unknown[]) =>
+			list.length > 0 && list.every((id) => typeof id === 'string' && id.length > 0);
+
+		const editor = new Editor({ content: textDoc('one', 'two') });
+		expect(valid(ids(editor))).toBe(true);
+		expect(new Set(ids(editor)).size).toBe(2);
+
+		editor.setContent(textDoc('three'));
+		expect(valid(ids(editor))).toBe(true);
+
+		const readonly = new Editor({ content: textDoc('ro'), editable: false });
+		expect(valid(ids(readonly))).toBe(true);
+
+		// Ids the content already carries are kept
+		const kept = new Editor({
+			content: {
+				type: 'doc',
+				content: [
+					{
+						type: 'paragraph',
+						attrs: { block_id: 'existing_id1' },
+						content: [{ type: 'text', text: 'a' }],
+					},
+					{ type: 'paragraph', content: [{ type: 'text', text: 'b' }] },
+				],
+			},
+		});
+		const kept_ids = ids(kept);
+		expect(kept_ids[0]).toBe('existing_id1');
+		expect(valid(kept_ids)).toBe(true);
+
+		editor.destroy();
+		readonly.destroy();
+		kept.destroy();
 	});
 });

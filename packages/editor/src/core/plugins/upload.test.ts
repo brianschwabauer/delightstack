@@ -52,6 +52,28 @@ async function tick() {
 }
 
 describe('upload plugin', () => {
+	it('keeps an in-flight placeholder out of editor.doc', async () => {
+		const uploader = deferredUploader();
+		const { editor, el } = mountEditor(uploader);
+
+		editor.uploadFiles([imageFile()]);
+		await tick();
+
+		// The placeholder is in the live document, with its blob preview
+		expect(
+			editor
+				.getJSON({ strip_uploading: false })
+				.content?.some((node) => node.attrs?.uploading === true),
+		).toBe(true);
+		// An autosave reading `editor.doc` must not store it
+		expect(JSON.stringify(editor.doc)).not.toContain('"uploading":true');
+		expect(JSON.stringify(editor.doc)).not.toContain('blob:');
+		expect(editor.doc).toEqual(editor.getJSON());
+
+		editor.destroy();
+		el.remove();
+	});
+
 	it('inserts an optimistic placeholder and swaps in real attrs on completion', async () => {
 		const uploader = deferredUploader();
 		const { editor, el } = mountEditor(uploader);
@@ -212,6 +234,123 @@ describe('upload plugin', () => {
 		expect(done?.attrs?.src).toBe('https://cdn/report.pdf');
 		editor.destroy();
 		el.remove();
+	});
+
+	it('undo→redo across a finished upload restores the real attrs', async () => {
+		const uploader = deferredUploader();
+		const { editor, el } = mountEditor(uploader);
+		editor.uploadFiles([imageFile()]);
+		await tick();
+		uploader.resolve({
+			image: { id: 'img_r', width: 4, height: 3, src: 'https://cdn/r' },
+		});
+		await tick();
+
+		editor.undo();
+		flushSync();
+		expect(editor.getJSON().content?.some((node) => node.type === 'image')).toBe(false);
+		// Redo re-inserts the placeholder version, which the sweep swaps back
+		editor.redo();
+		flushSync();
+		const image = editor
+			.getJSON({ strip_uploading: false })
+			.content?.find((node) => node.type === 'image');
+		expect(image?.attrs?.uploading).toBe(false);
+		expect(image?.attrs?.src).toBe('https://cdn/r');
+		expect(image?.attrs?.image_id).toBe('img_r');
+		editor.destroy();
+		el.remove();
+	});
+
+	it('undo→redo across an aborted upload marks the placeholder interrupted', async () => {
+		const uploader = deferredUploader();
+		const { editor, el } = mountEditor(uploader);
+		editor.uploadFiles([imageFile()]);
+		await tick();
+
+		// Undo removes the placeholder mid-upload, which aborts the request
+		editor.undo();
+		await tick();
+		expect(uploader.aborted()).toBe(true);
+		editor.redo();
+		flushSync();
+		const image = editor
+			.getJSON({ strip_uploading: false })
+			.content?.find((node) => node.type === 'image');
+		expect(image?.attrs?.uploading).toBe(false);
+		expect(image?.attrs?.upload_id).toBe(null);
+		expect(image?.attrs?.upload_error).toMatch(/interrupted/);
+		editor.destroy();
+		el.remove();
+	});
+
+	it('leaves a placeholder it did not create untouched', () => {
+		const editor = new Editor({ blocks: defaultBlocks(), uploader: deferredUploader() });
+		const placeholder = {
+			type: 'image',
+			attrs: { uploading: true, upload_id: 'someone_else', blob_url: 'blob:remote' },
+		};
+		editor.setContent({
+			type: 'doc',
+			content: [
+				placeholder,
+				{ type: 'paragraph', content: [{ type: 'text', text: 'a' }] },
+			],
+		});
+		const before = editor.state.doc.firstChild?.attrs;
+
+		// Any document change runs the orphan sweep
+		editor.dispatch(editor.state.tr.insertText('b', editor.state.doc.content.size - 1));
+
+		expect(editor.state.doc.lastChild?.textContent).toBe('ab');
+		expect(editor.state.doc.firstChild?.attrs).toEqual(before);
+		expect(editor.state.doc.firstChild?.attrs.upload_id).toBe('someone_else');
+		expect(editor.state.doc.firstChild?.attrs.uploading).toBe(true);
+		editor.destroy();
+	});
+
+	it("a peer's in-flight placeholder survives the other editor's edits", async () => {
+		const uploader_a = deferredUploader();
+		const a = mountEditor(uploader_a);
+		const b = mountEditor(deferredUploader());
+
+		a.editor.uploadFiles([imageFile()]);
+		await tick();
+		let pos = -1;
+		a.editor.state.doc.descendants((node, position) => {
+			if (node.type.name === 'image') pos = position;
+		});
+		const remote = a.editor.state.doc.nodeAt(pos);
+		if (!remote) throw new Error('placeholder missing');
+		expect(remote.attrs.uploading).toBe(true);
+
+		// B receives A's placeholder (as a sync binding would deliver it), then
+		// makes its own edit
+		b.editor.dispatch(
+			b.editor.state.tr.insert(pos, b.editor.schema.nodeFromJSON(remote.toJSON())),
+		);
+		b.editor.dispatch(b.editor.state.tr.insertText('typed', 1));
+		flushSync();
+
+		let received: Record<string, unknown> | null = null;
+		b.editor.state.doc.descendants((node) => {
+			if (node.type.name === 'image') received = node.attrs;
+		});
+		expect(b.editor.state.doc.textContent).toContain('typed');
+		expect(received).toEqual(remote.attrs);
+
+		// A's finished upload still finds its node
+		uploader_a.resolve({
+			image: { id: 'img_a', width: 1, height: 1, src: 'https://cdn/a' },
+		});
+		await tick();
+		const done = a.editor.getJSON().content?.find((node) => node.type === 'image');
+		expect(done?.attrs?.src).toBe('https://cdn/a');
+
+		a.editor.destroy();
+		b.editor.destroy();
+		a.el.remove();
+		b.el.remove();
 	});
 
 	it('destroy() aborts in-flight uploads and revokes their blob previews', async () => {

@@ -53,8 +53,10 @@ function mapSlice(slice: Slice, next: (id: string) => string | null): Slice {
 
 /**
  * Ensures every node with a `block_id` attr has a unique, stable id.
- * Runs as an appendTransaction so ids are assigned on load, typing, paste,
- * and drag-copy (duplicates get fresh ids; originals keep theirs).
+ * Runs as an appendTransaction so ids are assigned on typing, paste, and
+ * drag-copy (duplicates get fresh ids; originals keep theirs). Content loaded
+ * through the `Editor` gets its missing ids while it is parsed, since loading
+ * dispatches no transaction for this to follow.
  * Stable ids are the anchor for presence focus, comments fallback anchoring,
  * and FLIP drop animations.
  *

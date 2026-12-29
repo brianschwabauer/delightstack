@@ -152,3 +152,41 @@ describe('link and media URL checks on the way in', () => {
 		editor.destroy();
 	});
 });
+
+describe('pasted JSON the schema rejects', () => {
+	it('declines a markdown parse whose structure the schema does not allow', () => {
+		const { editor, view } = mount({
+			content: { type: 'doc', content: [{ type: 'paragraph' }] },
+			markdown: {
+				// Every type is known, but a heading may not hold a paragraph
+				parse: () => ({
+					type: 'heading',
+					attrs: { level: 2 },
+					content: [{ type: 'paragraph', content: [{ type: 'text', text: 'x' }] }],
+				}),
+			},
+		});
+		view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+		const before = view.state.doc;
+		expect(pasteText(view, '# x')).toBe(false);
+		expect(view.state.doc.eq(before)).toBe(true);
+		editor.destroy();
+	});
+
+	it('still pastes a markdown parse the schema allows', () => {
+		const { editor, view } = mount({
+			content: { type: 'doc', content: [{ type: 'paragraph' }] },
+			markdown: {
+				parse: () => ({
+					type: 'heading',
+					attrs: { level: 2 },
+					content: [{ type: 'text', text: 'x' }],
+				}),
+			},
+		});
+		view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+		expect(pasteText(view, '# x')).toBe(true);
+		expect(editor.getJSON().content?.[0].type).toBe('heading');
+		editor.destroy();
+	});
+});

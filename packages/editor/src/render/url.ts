@@ -25,6 +25,7 @@ export function isSafeURL(value: unknown, kind: URLKind = 'link'): boolean {
 	// both run. Check the string the browser will actually act on; dropping
 	// every control/space character over-approximates that, which can only
 	// make the check stricter.
+	// oxlint-disable-next-line no-control-regex -- matching control characters is the point
 	const cleaned = value.replace(/[\u0000- \u007f]/g, '');
 	if (!cleaned) return false;
 	const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(cleaned)?.[1]?.toLowerCase();

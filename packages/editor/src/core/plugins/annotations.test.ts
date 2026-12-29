@@ -468,7 +468,9 @@ describe('a selection that runs past its block', () => {
 		const view = selectAcross();
 		const anchor = annotationAnchorAt(view.state);
 		expect(anchor?.quote).toBe('paragraph');
-		expect(anchor?.block_id).toBeUndefined();
+		// The block the selection starts in, which has its id from load
+		expect(anchor?.block_id).toBe(view.state.doc.firstChild?.attrs.block_id);
+		expect(anchor?.block_id).toBeTruthy();
 	});
 
 	it('and says that it clamped', () => {

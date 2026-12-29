@@ -265,10 +265,11 @@ export function buildSchema(
 }
 
 /**
- * Content hash of the *structural* parts of the schema (node/mark names,
- * content expressions, groups, attr names + JSON-able defaults). Functions
- * like toDOM/parseDOM don't affect step application, so they're excluded.
- * Used by the collab server to reject steps from stale clients.
+ * Stable content hash of the *structural* parts of the schema (node/mark
+ * names, content expressions, groups, attr names + JSON-able defaults).
+ * Functions like toDOM/parseDOM don't change what a document may contain, so
+ * they're excluded. The same blocks and marks give the same hash on the client
+ * and in a Worker.
  */
 export function schemaHash(
 	blocks: BlockSchemaSpec[] = [],

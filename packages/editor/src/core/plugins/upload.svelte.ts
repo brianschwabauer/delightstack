@@ -41,6 +41,10 @@ export function uploads(editor: Editor): Plugin {
 	// Final attrs of finished uploads, kept so undo→redo across a completed
 	// upload can restore the real content instead of a dead placeholder
 	const completed = new Map<string, Record<string, unknown>>();
+	// Every upload id this editor started. In a shared document another
+	// person's in-flight placeholder arrives here too; only ids in this set
+	// are ever ours to restore or mark interrupted
+	const created = new Set<string>();
 
 	function detectKind(file: File): UploadKind {
 		for (const block of editor.blocks.values()) {
@@ -165,6 +169,7 @@ export function uploads(editor: Editor): Plugin {
 			const type = nodeTypeFor(kind);
 			if (!type) continue;
 			const upload_id = createBlockId();
+			created.add(upload_id);
 			const blob_url = URL.createObjectURL(file);
 			const attrs: Record<string, unknown> = {
 				uploading: true,
@@ -223,6 +228,7 @@ export function uploads(editor: Editor): Plugin {
 			URL.revokeObjectURL(entry.blob_url);
 		}
 		active.clear();
+		created.clear();
 		editor.uploads = [];
 	});
 
@@ -248,13 +254,19 @@ export function uploads(editor: Editor): Plugin {
 		appendTransaction(transactions, oldState, newState) {
 			if (!transactions.some((tr) => tr.docChanged)) return null;
 			const present = new Set<string>();
-			// Placeholders with no live upload behind them (undo→redo across an
-			// in-flight or finished upload re-inserts the placeholder version)
+			// This editor's own placeholders with no live upload behind them
+			// (undo→redo across an in-flight or finished upload re-inserts the
+			// placeholder version). A placeholder another editor created is left
+			// alone: its upload runs over there
 			const orphans: { pos: number; node: PMNode }[] = [];
 			newState.doc.descendants((node, pos) => {
 				if (typeof node.attrs.upload_id !== 'string') return true;
 				present.add(node.attrs.upload_id);
-				if (node.attrs.uploading && !active.has(node.attrs.upload_id)) {
+				if (
+					node.attrs.uploading &&
+					created.has(node.attrs.upload_id) &&
+					!active.has(node.attrs.upload_id)
+				) {
 					orphans.push({ pos, node });
 				}
 				return true;

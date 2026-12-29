@@ -50,7 +50,9 @@ const uploader: Uploader = {
 };
 ```
 
-Dropped/pasted files insert an optimistic placeholder node immediately (blob preview + progress); the real attrs swap in when the upload completes. Deleting the placeholder aborts the upload. `getJSON()` strips in-flight placeholders so storage never sees blob URLs.
+Dropped/pasted files insert an optimistic placeholder node immediately (blob preview + progress); the real attrs swap in when the upload completes. Deleting the placeholder aborts the upload. `getJSON()` and `editor.doc` both leave in-flight placeholders out, so storage never sees blob URLs.
+
+In a shared document each editor only manages the placeholders it created: another person's in-flight upload shows as a placeholder and is left alone until their editor swaps in the result. If the uploader goes away mid-upload (closes the tab), that placeholder stays until someone deletes it.
 
 ## Custom blocks
 
@@ -80,11 +82,13 @@ new Editor({ blocks: [...defaultBlocks(), pricing] });
 
 Non-atom blocks mark their editable hole with the `content` attachment: `<div {@attach content}>`.
 
-If you plan to use collaborative editing later, define custom block *schemas* with `defineBlockSchema()` in a file shared with your Worker, and compose UI on the client — `buildSchema()` + `schemaHash()` from `@delightstack/editor/schema` are worker-safe.
+If you need the schema on the server too (a Durable Object deriving a document from a shared `@delightstack/crdt` document, say), define custom block *schemas* with `defineBlockSchema()` in a file shared with your Worker, and compose UI on the client — `buildSchema()` + `schemaHash()` from `@delightstack/editor/schema` are worker-safe.
 
 ## Block IDs
 
-Every block-level node carries a stable `block_id` attr, assigned automatically. It is the anchor
+Every block-level node carries a stable `block_id` attr, assigned automatically: when content
+loads (the constructor and `setContent`, read-only editors included) and as blocks are created
+afterwards. It is the anchor
 for block references, per-block restore, structural diff, presence focus and comment fallback
 anchoring — anything that needs to name a block across edits.
 
@@ -639,4 +643,6 @@ like:
 
 ## Roadmap (designed, not yet built)
 
-Collaboration (on the Loro-based `@delightstack/crdt`, whose `@delightstack/crdt/prosemirror` binding plugs in through the `history` option), presence cursors (`@delightstack/presence`), comments (`@delightstack/database`), version history / time travel, AI suggestions (`@delightstack/ai`), `@` mentions, and layout/columns blocks. The core ships the seams these need: isomorphic schema + `schemaHash`, injectable history, a wrappable dispatch funnel, stable `block_id` attrs, the generic trigger-menu plugin, multi-source decorations, read-only state swap, and `EditorTransport`.
+Presence cursors (`@delightstack/presence`), comments (`@delightstack/database`), version history / time travel, AI suggestions (`@delightstack/ai`), `@` mentions, and layout/columns blocks. The core ships the seams these need: isomorphic schema + `schemaHash`, injectable history, a wrappable dispatch funnel, stable `block_id` attrs, the generic trigger-menu plugin, multi-source decorations, and read-only state swap.
+
+Collaboration is not on this list: it ships as the Loro-based binding in `@delightstack/crdt/prosemirror`, installed through the `history` option (see [Replacing undo](#replacing-undo-history)).

@@ -28,7 +28,7 @@ import { baseInputRules, linkURLOnEnter } from './input-rules.js';
 import { insertNode, toggleBlockType, toggleMark } from './commands.js';
 import { tableEditing, tableKeymap, tableTypes } from './tables.js';
 import { placeholder, type PlaceholderOption } from './plugins/placeholder.js';
-import { blockIds } from './plugins/block-id.js';
+import { blockIds, createBlockId } from './plugins/block-id.js';
 import { todoClicks } from './plugins/todo.js';
 import { uploads } from './plugins/upload.svelte.js';
 import { paste, type PasteOptions } from './plugins/paste.js';
@@ -90,8 +90,8 @@ export interface EditorOptions {
 	plugins?: (ctx: { schema: Schema; editor: Editor }) => Plugin[];
 	/**
 	 * Undo/redo. `false` disables, an options object configures
-	 * prosemirror-history, and a factory replaces it entirely (the seam the
-	 * collab extension uses to install rebase-aware history).
+	 * prosemirror-history, and a factory replaces it entirely (the seam
+	 * `@delightstack/crdt/prosemirror` uses to install its binding).
 	 *
 	 * A factory that returns a {@link HistoryImplementation} rather than a bare
 	 * plugin list also takes over `undo()`, `redo()`, `can_undo` and `can_redo`
@@ -275,11 +275,18 @@ export class Editor {
 
 	// ---- reactive getters ----
 
-	/** The document as JSON (lazily serialized; reading it is reactive) */
+	/**
+	 * The document as JSON (lazily serialized; reading it is reactive). Like
+	 * `getJSON()`, it leaves out in-flight upload placeholders, so an autosave
+	 * reading it never stores a blob URL.
+	 */
 	get doc(): JSONContent {
 		const tick = this.#docTick;
 		if (this.#docCache?.tick !== tick) {
-			this.#docCache = { tick, json: this.#pmState.doc.toJSON() as JSONContent };
+			this.#docCache = {
+				tick,
+				json: withoutUploads(this.#pmState.doc.toJSON() as JSONContent),
+			};
 		}
 		return this.#docCache.json;
 	}
@@ -421,13 +428,7 @@ export class Editor {
 	getJSON(opts: { strip_uploading?: boolean } = {}): JSONContent {
 		const json = this.#pmState.doc.toJSON() as JSONContent;
 		if (opts.strip_uploading === false) return json;
-		const stripped = stripUploading(json);
-		// Stripping a lone in-flight placeholder can leave `content: []`, which
-		// violates the schema (`doc: block+`) — fall back to an empty paragraph
-		if (!stripped || !stripped.content?.length) {
-			return { type: 'doc', content: [{ type: 'paragraph' }] };
-		}
-		return stripped;
+		return withoutUploads(json);
 	}
 
 	/** Plaintext extraction (search indexing, AI context) */
@@ -766,7 +767,11 @@ export class Editor {
 			return this.schema.node('doc', null, [this.schema.node('paragraph')]);
 		}
 		try {
-			return PMNode.fromJSON(this.schema, content);
+			const doc = PMNode.fromJSON(this.schema, withBlockIds(this.schema, content));
+			// `fromJSON` only builds nodes; text straight under `doc` or a
+			// paragraph inside a heading would load and fail later, in a transform
+			doc.check();
+			return doc;
 		} catch (error) {
 			throw new DelightError({
 				message: `Invalid editor content: ${error instanceof Error ? error.message : String(error)}`,
@@ -976,6 +981,41 @@ function computeActiveBlock(state: EditorState): ActiveBlockInfo | null {
 		}
 	}
 	return null;
+}
+
+/**
+ * Fills in every missing `block_id` before the content becomes a document. The
+ * block-id plugin only runs after a transaction, so without this a document
+ * loaded with no ids would keep `null` until the first edit, and a read-only
+ * editor forever.
+ */
+function withBlockIds(schema: Schema, node: JSONContent): JSONContent {
+	const spec_attrs = schema.nodes[node.type]?.spec.attrs;
+	const needs_id =
+		!!spec_attrs &&
+		'block_id' in spec_attrs &&
+		!(typeof node.attrs?.block_id === 'string' && node.attrs.block_id);
+	if (!needs_id && !node.content) return node;
+	return {
+		...node,
+		...(needs_id ? { attrs: { ...node.attrs, block_id: createBlockId() } } : {}),
+		...(node.content
+			? { content: node.content.map((child) => withBlockIds(schema, child)) }
+			: {}),
+	};
+}
+
+/**
+ * The document without in-flight upload placeholders, whose `blob_url` dies
+ * with this page. Stripping a lone placeholder can leave `content: []`, which
+ * violates the schema (`doc: block+`), so that falls back to an empty paragraph.
+ */
+function withoutUploads(json: JSONContent): JSONContent {
+	const stripped = stripUploading(json);
+	if (!stripped || !stripped.content?.length) {
+		return { type: 'doc', content: [{ type: 'paragraph' }] };
+	}
+	return stripped;
 }
 
 function stripUploading(node: JSONContent): JSONContent | null {

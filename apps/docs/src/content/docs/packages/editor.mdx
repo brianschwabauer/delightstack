@@ -50,16 +50,16 @@ ${'  '});
 - **Markdown everywhere** — `# `, `- `, `[] `, `> `, ` ``` `, `**bold**` while typing; plain-text
   markdown pastes become rich content; Word/Google Docs pastes are scrubbed to clean semantics.
 - **Optimistic uploads** — placeholder nodes with blob previews and progress; deletion aborts;
-  failures show an error state (gallery uploads can retry); `getJSON()` never leaks blob URLs.
+  failures show an error state (gallery uploads can retry); `getJSON()` and `editor.doc` never leak blob URLs.
 - **Magnetic snap resize** — configurable snap points with gravity easing and hysteresis, labeled
   ghost badges while dragging.
 - **Block system** — `defineBlock()` registers schema + Svelte node view + interactive chrome +
   settings popover + menu entries in one object.
 - **Server renderer** — `@delightstack/editor/render` has zero dependencies (no svelte, no
   prosemirror) and runs in Cloudflare Workers.
-- **Collab-ready seams** — isomorphic schema + `schemaHash`, injectable history, wrappable dispatch,
-  stable `block_id` attrs, and an `EditorTransport` interface for collaboration on the Loro-based
-  `@delightstack/crdt` package.
+- **Collaboration** — the Loro-based binding from `@delightstack/crdt/prosemirror` plugs in through
+  the `history` option and takes over undo with it; isomorphic schema + `schemaHash`, wrappable
+  dispatch and stable `block_id` attrs are there for the rest.
 
 ## Install
 
@@ -174,7 +174,7 @@ Add `interactive: { resize: { attr: 'width_pct' } }` for magnetic-snap resizing,
 `interactive: false` to opt out of all chrome.
 
 <Aside type="tip">
-	Planning to use collaborative editing later? Define custom block **schemas** with
+	Need the schema on the server too? Define custom block **schemas** with
 	`defineBlockSchema()` in a file shared with your Worker and compose the UI half client-side —
 	`buildSchema()` and `schemaHash()` from `@delightstack/editor/schema` are worker-safe.
 </Aside>
@@ -203,10 +203,26 @@ source renders nothing; embeds need an `https://` URL and come out with the same
 editor. The same check (`isSafeURL`, exported from `@delightstack/editor` and `/render`) guards
 links and media pasted into the editor, and `link.validate` runs after it wherever a link is added.
 
+## Collaboration
+
+Collaborative editing runs on Loro through [`@delightstack/crdt`](/packages/crdt/). Its ProseMirror binding is
+installed with the `history` option, and it brings its own undo stack, scoped to the local peer, so
+`Cmd+Z` never undoes a collaborator's edit:
+
+```typescript
+import { loroPlugins, undo, redo, canUndo, canRedo } from '@delightstack/crdt/prosemirror';
+
+const editor = new Editor({
+	doc_id: node_id,
+	history: () => ({ plugins: loroPlugins({ crdt: handle }), undo, redo, canUndo, canRedo }),
+});
+```
+
+A collaborator's in-flight upload shows as a placeholder until their editor swaps in the result; if
+they close the tab mid-upload, it stays a placeholder until someone deletes it.
+
 ## Roadmap
 
-Designed and planned, landing in phases: collaborative editing on the Loro-based
-`@delightstack/crdt` package, live cursors via
-[`presence`](/packages/presence/), comments anchored through the step log
-([`database`](/packages/database/)), version history / time travel, AI writing suggestions via
+Designed and planned, landing in phases: live cursors via
+[`presence`](/packages/presence/), comments ([`database`](/packages/database/)), version history / time travel, AI writing suggestions via
 [`ai`](/packages/ai/), `@` mentions, and layout/column blocks.

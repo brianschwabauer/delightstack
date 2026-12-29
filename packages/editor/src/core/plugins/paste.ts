@@ -234,9 +234,17 @@ function parseURL(text: string): URL | null {
 
 function jsonToNodes(view: EditorView, blocks: unknown[]): PMNode[] | null {
 	try {
-		return blocks.map((block) => PMNode.fromJSON(view.state.schema, block));
+		return blocks.map((block) => {
+			const node = PMNode.fromJSON(view.state.schema, block);
+			// `fromJSON` builds whatever it is given; a paragraph inside a
+			// heading would only fail later, inside the replace
+			node.check();
+			return node;
+		});
 	} catch {
-		return null; // schema mismatch (e.g. node disabled) — fall back to plain paste
+		// Schema mismatch (a disabled node, content the schema does not allow):
+		// decline, and the paste falls through to the next handler
+		return null;
 	}
 }
 

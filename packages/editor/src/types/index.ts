@@ -422,26 +422,6 @@ export interface UploadState {
 }
 
 /**
- * Transport seam for collaborative editing (phase 2). V1 only defines the
- * interface so the collab extension can be built without core changes.
- */
-export interface EditorTransport {
-	open(doc_id: string): Promise<{ doc: JSONContent; version: number }>;
-	sendSteps(payload: {
-		doc_id: string;
-		version: number;
-		steps: unknown[];
-		client_id: string;
-	}): void;
-	pull(since: number): void;
-	onUpdate(
-		cb: (update: { version: number; steps: unknown[]; client_ids: string[] }) => void,
-	): () => void;
-	onReject(cb: (info: { version: number }) => void): () => void;
-	readonly connected: boolean;
-}
-
-/**
  * Implemented (with `$state`) by menu components; the generic suggestion
  * plugin routes trigger/typing/keydown events here so all UI state lives in
  * Svelte while the ProseMirror plugin stays dumb.
