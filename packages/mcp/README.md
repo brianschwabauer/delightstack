@@ -201,6 +201,10 @@ What it enforces, and why each one is not optional:
 - **A scheme allowlist on registration.** `https`, loopback `http`, or a reverse-DNS private-use
   scheme (RFC 8252 §7.1). `javascript:`, `data:`, `blob:` and `file:` are all perfectly good
   absolute URIs, and none of them is a place to send a user.
+- **Bounded, https-only client metadata.** `client_uri`, `logo_uri`, `policy_uri` and `tos_uri`
+  must be absent or `https:` URLs, since your consent page renders them on the issuer's origin and
+  a `javascript:` link there runs as you. `client_name`, `software_id` and `software_version` are capped at 200 characters each, every URI at
+  2,000, and `redirect_uris` at 20 entries. A registration over any of these is refused with 400.
 - **Single-use codes**, taken and deleted in one store call, expiring after 60 seconds.
 - **Audience binding.** Every token records the resource it was minted for, and a token issued for
   a different resource is refused at the door.
@@ -213,6 +217,15 @@ What it enforces, and why each one is not optional:
   it. The row remembers the token it rotated away from: implement the optional
   `getByPreviousRefreshHash` on your token store and replaying a superseded refresh token revokes
   the whole family, as OAuth 2.1 §4.3.1 asks. Leave it out and the replay is merely refused.
+- **An idle limit on refresh.** Each refresh starts `refresh_token_ttl_ms` (60 days by default)
+  again, so a client in regular use stays connected and one left alone that long has to authorize
+  again.
+- **Refresh re-checks the user.** A refresh has no browser session, so `resolveUser` cannot run.
+  Supply `resolveGrant({ subject, org_id, scopes })` and it is called on every refresh: return the
+  scopes the subject still holds in that org and the new token is narrowed to the overlap, or
+  return `null` (or nothing that overlaps) and the grant's row is deleted and the refresh refused
+  with `invalid_grant`. Without it, a user removed from an org keeps refreshing that org's tokens
+  for as long as the client keeps refreshing.
 - **A registration rate-limit hook.** `registration.rateLimit` runs before a client row is written.
   Dynamic client registration is unauthenticated by design, so an unmetered one is an open row
   factory; the counter is injected for the same reason the MCP server's is.
@@ -274,10 +287,10 @@ the same tool implementations, and it should not have to make an HTTP request to
 
 ## Sessions
 
-Protocol versions `2025-03-26` through `2025-11-25` carry a session id in `Mcp-Session-Id`. Supply
-a `McpSessionStore` and the server mints one on `initialize`, requires it afterwards, answers an
-unknown one with 404 (the client's cue to re-initialize), and ends it on `DELETE`. Omit the store
-and the server runs stateless.
+Both supported protocol versions, `2025-06-18` and `2025-03-26`, carry a session id in
+`Mcp-Session-Id`. Supply a `McpSessionStore` and the server mints one on `initialize` and requires
+it on every later POST: a request without it gets 400, an unknown one gets 404 (the client's cue to
+re-initialize), and `DELETE` ends it. Omit the store and the server runs stateless.
 
 `createMemorySessionStore()` is for tests and dev, for the same isolate-recycling reason as above.
 In production, back the interface with the Durable Object that owns the data.
@@ -286,8 +299,8 @@ In production, back the interface with the Durable Object that owns the data.
 
 ## Protocol versions
 
-`2025-06-18` and `2025-03-26` — the `initialize` handshake, sessions, and the SSE stream. That is
-what shipping clients speak.
+Two versions are supported: `2025-06-18` and `2025-03-26`. Both have the `initialize` handshake,
+sessions, and the SSE stream, and they are what shipping clients speak.
 
 Revision `2026-07-28` removes protocol-level sessions and the GET stream and moves the handshake
 into per-request `_meta`. It is deliberately not implemented yet: implementing a revision no client

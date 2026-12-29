@@ -196,9 +196,24 @@ export interface OauthProviderOptions {
 		 */
 		rateLimit?: (request: Request) => void | Promise<void>;
 	};
+	/**
+	 * Re-checks a grant on every refresh: returns the scopes the subject still
+	 * holds in that org, or `null` to revoke. A refresh only ever narrows, so the
+	 * new token carries the intersection; when nothing is left, the grant's row
+	 * is deleted and the client has to authorize again.
+	 *
+	 * Needed because a refresh carries no browser session, so `resolveUser`
+	 * cannot run, and without it a user removed from an org keeps minting tokens
+	 * for that org for as long as the client keeps refreshing.
+	 */
+	resolveGrant?: (grant: {
+		subject: string;
+		org_id?: string;
+		scopes: string[];
+	}) => string[] | null | Promise<string[] | null>;
 	/** @default 1 hour */
 	access_token_ttl_ms?: number;
-	/** @default 60 days. `0` issues no refresh token. */
+	/** @default 60 days since the last refresh. `0` issues no refresh token. */
 	refresh_token_ttl_ms?: number;
 	/** @default 60 seconds — OAuth 2.1 wants codes short-lived. */
 	code_ttl_ms?: number;
@@ -251,6 +266,17 @@ const PRIVATE_USE_SCHEME = /^[a-z][a-z0-9+.-]*\.[a-z0-9+.-]+:$/;
  * only part of PKCE's strength a server can enforce on a client's behalf.
  */
 const CODE_VERIFIER = /^[A-Za-z0-9\-._~]{43,128}$/;
+
+/**
+ * Registration caps. Registration is unauthenticated, and everything it stores
+ * is later handed to the app's consent page, so nothing in it is unbounded.
+ */
+const MAX_CLIENT_NAME_LENGTH = 200;
+const MAX_URI_LENGTH = 2_000;
+const MAX_REDIRECT_URIS = 20;
+
+/** The client metadata URIs a consent page is likely to render as links or images. */
+const CLIENT_URI_FIELDS = ['client_uri', 'logo_uri', 'policy_uri', 'tos_uri'] as const;
 
 function jsonResponse(
 	body: unknown,
@@ -491,9 +517,63 @@ export function createOauthProvider(options: OauthProviderOptions): OauthProvide
 				'At least one redirect_uri is required',
 			);
 		}
+		if (redirect_uris.length > MAX_REDIRECT_URIS) {
+			return oauthError(
+				400,
+				'invalid_redirect_uri',
+				`At most ${MAX_REDIRECT_URIS} redirect_uris may be registered`,
+			);
+		}
 		for (const uri of redirect_uris) {
+			if (uri.length > MAX_URI_LENGTH) {
+				return oauthError(
+					400,
+					'invalid_redirect_uri',
+					`redirect_uris must be at most ${MAX_URI_LENGTH} characters`,
+				);
+			}
 			const problem = validateRedirectUri(uri);
 			if (problem) return oauthError(400, 'invalid_redirect_uri', problem);
+		}
+
+		for (const field of ['client_name', 'software_id', 'software_version'] as const) {
+			const value = body[field];
+			if (typeof value === 'string' && value.length > MAX_CLIENT_NAME_LENGTH) {
+				return oauthError(
+					400,
+					'invalid_client_metadata',
+					`${field} must be at most ${MAX_CLIENT_NAME_LENGTH} characters`,
+				);
+			}
+		}
+		// The consent page renders these on the issuer's origin, where a
+		// `javascript:` link in `<a href={client.client_uri}>` runs as the issuer.
+		// https is the only scheme a client's homepage, logo or policy needs.
+		const client_uris: Partial<Record<(typeof CLIENT_URI_FIELDS)[number], string>> = {};
+		for (const field of CLIENT_URI_FIELDS) {
+			const value = body[field];
+			if (value === undefined || value === null) continue;
+			if (typeof value !== 'string' || value.length > MAX_URI_LENGTH) {
+				return oauthError(
+					400,
+					'invalid_client_metadata',
+					`${field} must be an https URL of at most ${MAX_URI_LENGTH} characters`,
+				);
+			}
+			let protocol: string;
+			try {
+				protocol = new URL(value).protocol;
+			} catch {
+				protocol = '';
+			}
+			if (protocol !== 'https:') {
+				return oauthError(
+					400,
+					'invalid_client_metadata',
+					`${field} must be an https URL`,
+				);
+			}
+			client_uris[field] = value;
 		}
 
 		const requested_auth_method =
@@ -548,10 +628,7 @@ export function createOauthProvider(options: OauthProviderOptions): OauthProvide
 			token_endpoint_auth_method:
 				requested_auth_method as OauthClient['token_endpoint_auth_method'],
 			client_secret_hash: client_secret ? await hashToken(client_secret) : undefined,
-			client_uri: typeof body.client_uri === 'string' ? body.client_uri : undefined,
-			logo_uri: typeof body.logo_uri === 'string' ? body.logo_uri : undefined,
-			policy_uri: typeof body.policy_uri === 'string' ? body.policy_uri : undefined,
-			tos_uri: typeof body.tos_uri === 'string' ? body.tos_uri : undefined,
+			...client_uris,
 			software_id: typeof body.software_id === 'string' ? body.software_id : undefined,
 			software_version:
 				typeof body.software_version === 'string' ? body.software_version : undefined,
@@ -999,11 +1076,29 @@ export function createOauthProvider(options: OauthProviderOptions): OauthProvide
 				return oauthError(400, 'invalid_grant', 'The refresh token expired');
 			}
 
+			// The subject's access may have changed since consent, so the grant is
+			// re-checked here; what they no longer hold leaves the token too.
+			let held = record.scopes;
+			if (options.resolveGrant) {
+				const allowed = await options.resolveGrant({
+					subject: record.subject,
+					org_id: record.org_id,
+					scopes: [...record.scopes],
+				});
+				held = allowed ? record.scopes.filter((scope) => allowed.includes(scope)) : [];
+				if (!held.length) {
+					await options.tokens.delete(record.id);
+					return oauthError(
+						400,
+						'invalid_grant',
+						'The subject no longer holds this grant; it has been revoked',
+					);
+				}
+			}
+
 			// A refresh may narrow the grant but never widen it.
 			const asked = parseScopes(form.get('scope'));
-			const scopes = asked.length
-				? asked.filter((scope) => record.scopes.includes(scope))
-				: record.scopes;
+			const scopes = asked.length ? asked.filter((scope) => held.includes(scope)) : held;
 			if (!scopes.length) return oauthError(400, 'invalid_scope', 'No overlapping scope');
 
 			return issueToken({

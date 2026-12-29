@@ -350,7 +350,15 @@ export function createMcpServer<Locals = unknown>(
 		const initializing = raw_messages.some(
 			(m) => isJsonRpcRequest(m) && m.method === 'initialize',
 		);
-		if (options.sessions && session_header && !initializing) {
+		if (options.sessions && !initializing) {
+			// 400 rather than 404: the transport reserves 404 for a session that
+			// ended, and a request that never named one has nothing to re-open.
+			if (!session_header) {
+				return jsonRpcResponse(
+					failure(null, JSON_RPC_ERROR.invalid_request, 'Mcp-Session-Id is required'),
+					400,
+				);
+			}
 			const session = await options.sessions.get(session_header);
 			if (!session || !sessionBelongsTo(session, auth)) {
 				// 404 is the transport's signal to start a new session, and the

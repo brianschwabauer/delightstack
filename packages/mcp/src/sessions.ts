@@ -2,9 +2,9 @@ import type { McpSession, McpSessionStore } from './types.js';
 import { randomToken } from './crypto.js';
 
 /**
- * Session bookkeeping for the protocol versions that have sessions
- * (`2025-03-26` through `2025-11-25`). Revision `2026-07-28` removed them; the
- * server negotiates and only mints an id when the negotiated version wants one.
+ * Session bookkeeping for the two protocol versions the server supports,
+ * `2025-06-18` and `2025-03-26`, both of which have sessions. Revision
+ * `2026-07-28` removed them and is not implemented.
  */
 
 /** Mints a session id. Opaque, ASCII-visible, unguessable. */

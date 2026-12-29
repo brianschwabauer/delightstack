@@ -164,6 +164,90 @@ describe('dynamic client registration hardening', () => {
 		expect(response.status).toBe(400);
 	});
 
+	it('refuses client metadata URIs that are not https', async () => {
+		const { provider } = buildOauth();
+		for (const field of ['client_uri', 'logo_uri', 'policy_uri', 'tos_uri']) {
+			for (const value of [
+				'javascript:alert(document.domain)',
+				'data:text/html,<script>alert(1)</script>',
+				'http://app.example.com/',
+				'not a url',
+				42,
+			]) {
+				const response = await register(provider, {
+					redirect_uris: [REDIRECT],
+					[field]: value,
+				});
+				expect(response.status, `${field}=${value} must be refused`).toBe(400);
+				expect((await response.json()) as ErrorBody).toMatchObject({
+					error: 'invalid_client_metadata',
+				});
+			}
+		}
+	});
+
+	it('refuses registration metadata over its caps', async () => {
+		const { provider } = buildOauth();
+		const long_name = await register(provider, {
+			redirect_uris: [REDIRECT],
+			client_name: 'x'.repeat(201),
+		});
+		expect(long_name.status).toBe(400);
+
+		for (const field of ['software_id', 'software_version']) {
+			const long_field = await register(provider, {
+				redirect_uris: [REDIRECT],
+				[field]: 'x'.repeat(201),
+			});
+			expect(long_field.status).toBe(400);
+		}
+
+		const long_uri = await register(provider, {
+			redirect_uris: [REDIRECT],
+			client_uri: `https://app.example.com/${'x'.repeat(2_000)}`,
+		});
+		expect(long_uri.status).toBe(400);
+
+		const long_redirect = await register(provider, {
+			redirect_uris: [`https://app.example.com/${'x'.repeat(2_000)}`],
+		});
+		expect(long_redirect.status).toBe(400);
+
+		const many_redirects = await register(provider, {
+			redirect_uris: Array.from(
+				{ length: 21 },
+				(_, i) => `http://localhost:${4000 + i}/cb`,
+			),
+		});
+		expect(many_redirects.status).toBe(400);
+		expect((await many_redirects.json()) as ErrorBody).toMatchObject({
+			error: 'invalid_redirect_uri',
+		});
+	});
+
+	it('accepts and stores https metadata within the caps', async () => {
+		const { provider, clients } = buildOauth();
+		const response = await register(provider, {
+			client_name: 'x'.repeat(200),
+			redirect_uris: Array.from(
+				{ length: 20 },
+				(_, i) => `http://localhost:${4000 + i}/cb`,
+			),
+			client_uri: 'https://app.example.com/',
+			logo_uri: 'https://app.example.com/logo.png',
+			policy_uri: 'https://app.example.com/privacy',
+			tos_uri: 'https://app.example.com/terms',
+		});
+		expect(response.status).toBe(201);
+		const stored = await clients.get(((await response.json()) as ClientBody).client_id);
+		expect(stored).toMatchObject({
+			client_uri: 'https://app.example.com/',
+			logo_uri: 'https://app.example.com/logo.png',
+			policy_uri: 'https://app.example.com/privacy',
+			tos_uri: 'https://app.example.com/terms',
+		});
+	});
+
 	it('runs the injected registration rate limiter before creating a client', async () => {
 		const seen: string[] = [];
 		const { provider, clients } = buildOauth({

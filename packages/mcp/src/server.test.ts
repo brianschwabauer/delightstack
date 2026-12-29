@@ -167,6 +167,32 @@ describe('sessions', () => {
 		expect(response.status).toBe(200);
 	});
 
+	it('400s a later request with no session id once a store is configured', async () => {
+		const server = build({ sessions: createMemorySessionStore() });
+		const init = await server.fetch(
+			rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+		);
+		expect(init.status, 'initialize needs no session id').toBe(200);
+		const id = init.headers.get('Mcp-Session-Id')!;
+
+		const without = await server.fetch(
+			rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+		);
+		expect(without.status).toBe(400);
+		const body = await json(without);
+		expect(body.error.code).toBe(JSON_RPC_ERROR.invalid_request);
+		expect(body.error.message).toContain('Mcp-Session-Id');
+
+		const with_header = await server.fetch(
+			rpc(
+				{ jsonrpc: '2.0', id: 3, method: 'tools/list' },
+				{ headers: { 'Mcp-Session-Id': id } },
+			),
+		);
+		expect(with_header.status).toBe(200);
+		expect((await json(with_header)).result.tools.length).toBeGreaterThan(0);
+	});
+
 	it('404s an unknown session, which is the client’s cue to re-initialize', async () => {
 		const server = build({ sessions: createMemorySessionStore() });
 		const response = await server.fetch(

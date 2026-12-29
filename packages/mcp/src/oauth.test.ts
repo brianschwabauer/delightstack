@@ -784,8 +784,10 @@ describe('bearer validation', () => {
 });
 
 describe('refresh', () => {
-	async function refreshable() {
-		const context = build();
+	async function refreshable(
+		overrides?: Partial<Parameters<typeof createOauthProvider>[0]>,
+	) {
+		const context = build(overrides);
 		const client = await register(context.provider);
 		const { verifier, challenge } = await pkce();
 		const consented = await consent(context.provider, client.client_id, challenge);
@@ -876,6 +878,97 @@ describe('refresh', () => {
 			client_id: other.client_id,
 		});
 		expect(response.status).toBe(400);
+	});
+
+	it('starts the refresh lifetime again on every refresh, and refuses an idle one', async () => {
+		let clock = 1_000_000;
+		const { provider, client, issued } = await refreshable({
+			refresh_token_ttl_ms: 10_000,
+			now: () => clock,
+		});
+		const refresh = (refresh_token: string) =>
+			token(provider, {
+				grant_type: 'refresh_token',
+				refresh_token,
+				client_id: client.client_id,
+			});
+
+		let current = issued.refresh_token;
+		for (let rotation = 0; rotation < 4; rotation++) {
+			clock += 9_000;
+			const response = await refresh(current);
+			expect(response.status).toBe(200);
+			current = (await json<TokenBody>(response)).refresh_token;
+		}
+
+		clock += 10_001;
+		const late = await refresh(current);
+		expect(late.status).toBe(400);
+		expect((await json<ErrorBody>(late)).error).toBe('invalid_grant');
+	});
+
+	it('revokes the grant when the subject no longer holds any of it', async () => {
+		let allowed: string[] | null = ['vault:read', 'vault:write'];
+		const seen: { subject: string; org_id?: string; scopes: string[] }[] = [];
+		const { provider, tokens, client, issued } = await refreshable({
+			resolveGrant: (grant) => {
+				seen.push(grant);
+				return allowed;
+			},
+		});
+		const access_hash = await sha256Base64Url(issued.access_token);
+
+		allowed = null;
+		const revoked = await token(provider, {
+			grant_type: 'refresh_token',
+			refresh_token: issued.refresh_token,
+			client_id: client.client_id,
+		});
+		expect(revoked.status).toBe(400);
+		expect((await json<ErrorBody>(revoked)).error).toBe('invalid_grant');
+		expect(seen).toEqual([
+			{ subject: 'user_1', org_id: 'org_1', scopes: ['vault:read', 'vault:write'] },
+		]);
+		expect(await tokens.getByAccessHash(access_hash)).toBeUndefined();
+		expect(
+			await tokens.getByRefreshHash(await sha256Base64Url(issued.refresh_token)),
+		).toBeUndefined();
+	});
+
+	it('revokes the grant when the subject’s ceiling no longer overlaps it', async () => {
+		const { provider, tokens, client, issued } = await refreshable({
+			resolveGrant: () => ['vault:admin'],
+		});
+		const response = await token(provider, {
+			grant_type: 'refresh_token',
+			refresh_token: issued.refresh_token,
+			client_id: client.client_id,
+		});
+		expect(response.status).toBe(400);
+		expect((await json<ErrorBody>(response)).error).toBe('invalid_grant');
+		expect(
+			await tokens.getByRefreshHash(await sha256Base64Url(issued.refresh_token)),
+		).toBeUndefined();
+	});
+
+	it('narrows a refresh to the subject’s current ceiling', async () => {
+		const { provider, client, issued } = await refreshable({
+			resolveGrant: () => ['vault:read', 'vault:admin'],
+		});
+		const response = await token(provider, {
+			grant_type: 'refresh_token',
+			refresh_token: issued.refresh_token,
+			client_id: client.client_id,
+		});
+		expect(response.status).toBe(200);
+		const refreshed = await json<TokenBody>(response);
+		expect(refreshed.scope).toBe('vault:read');
+		const auth = await provider.authenticate(
+			new Request(RESOURCE, {
+				headers: { Authorization: `Bearer ${refreshed.access_token}` },
+			}),
+		);
+		expect(auth?.scopes).toEqual(['vault:read']);
 	});
 
 	it('issues no refresh token when the lifetime is zero', async () => {
