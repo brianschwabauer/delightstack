@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { DelightError } from '@delightstack/utilities';
 import { createAiGateway } from './ai.gateway.js';
 
 const MESSAGES = [{ role: 'user' as const, content: 'hi' }];
@@ -111,5 +112,128 @@ describe('stream() cancellation', () => {
 
 		await expect(pending).rejects.toMatchObject({ code: 'STREAM_INTERRUPTED' });
 		expect(cancelled).toBe(true);
+	});
+});
+
+describe('provider errors', () => {
+	function failingGateway(status: number, body: string) {
+		return createAiGateway({
+			ai: {
+				gateway: () => ({ run: async () => new Response(body, { status }) }),
+			} as unknown as Ai,
+			gateway: 'gw',
+		});
+	}
+
+	it('a provider 401 becomes a 502 PROVIDER_ERROR without the body', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const body = 'Invalid API key sk-live-123 for account acme-billing-42';
+		const error = await failingGateway(401, body)
+			.complete({ messages: MESSAGES, model: 'openai/gpt-4o' })
+			.then(
+				() => {
+					throw new Error('expected a provider error');
+				},
+				(e: unknown) => e as DelightError,
+			);
+
+		expect(error).toBeInstanceOf(DelightError);
+		expect(error).toMatchObject({ status: 502, code: 'PROVIDER_ERROR' });
+		expect(error.message).not.toContain('acme');
+		const serialized = JSON.stringify(error.toJSON()) + (await error.toResponse().text());
+		expect(serialized).not.toContain('acme');
+		expect(serialized).not.toContain('401');
+		expect(log).toHaveBeenCalledWith(expect.stringContaining(body));
+		log.mockRestore();
+	});
+
+	it('maps 429 to RATE_LIMITED and 404 to MODEL_NOT_FOUND, streaming too', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		await expect(
+			failingGateway(429, 'slow down, org acme').complete({
+				messages: MESSAGES,
+				model: 'openai/gpt-4o',
+			}),
+		).rejects.toMatchObject({
+			status: 429,
+			code: 'RATE_LIMITED',
+			message: expect.not.stringContaining('acme'),
+		});
+		await expect(
+			failingGateway(404, 'no such model for org acme')
+				.stream({ messages: MESSAGES, model: 'openai/gpt-5' })
+				.next(),
+		).rejects.toMatchObject({
+			status: 404,
+			code: 'MODEL_NOT_FOUND',
+			message: expect.not.stringContaining('acme'),
+		});
+		log.mockRestore();
+	});
+
+	it('an embed 401 becomes a 502 PROVIDER_ERROR without the body', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const body = 'Invalid API key sk-live-123 for account acme-billing-42';
+		const error = await failingGateway(401, body)
+			.embed({ input: 'hi', model: 'openai/text-embedding-3-small' })
+			.then(
+				() => {
+					throw new Error('expected a provider error');
+				},
+				(e: unknown) => e as DelightError,
+			);
+
+		expect(error).toBeInstanceOf(DelightError);
+		expect(error).toMatchObject({ status: 502, code: 'PROVIDER_ERROR' });
+		const serialized = JSON.stringify(error.toJSON()) + (await error.toResponse().text());
+		expect(serialized).not.toContain('acme');
+		expect(serialized).not.toContain('401');
+		expect(log).toHaveBeenCalledWith(expect.stringContaining(body));
+		log.mockRestore();
+	});
+});
+
+describe('Workers AI errors', () => {
+	function throwingGateway() {
+		const run = vi.fn(async () => {
+			throw new Error('account 123 quota: secret detail');
+		});
+		return createAiGateway({ ai: { run } as unknown as Ai });
+	}
+
+	it('complete() and embed() replace the thrown text with a fixed message', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const expected = {
+			status: 502,
+			code: 'PROVIDER_ERROR',
+			message: 'The AI provider returned an error',
+		};
+		await expect(
+			throwingGateway().complete({ messages: MESSAGES, model: '@cf/meta/x' }),
+		).rejects.toMatchObject(expected);
+		await expect(throwingGateway().embed({ input: 'hi' })).rejects.toMatchObject(
+			expected,
+		);
+		await expect(
+			throwingGateway().stream({ messages: MESSAGES, model: '@cf/meta/x' }).next(),
+		).rejects.toMatchObject(expected);
+		expect(log).toHaveBeenCalledTimes(3);
+		log.mockRestore();
+	});
+
+	it('an aborted call stays an abort', async () => {
+		const controller = new AbortController();
+		const run = vi.fn(async () => {
+			controller.abort();
+			throw new DOMException('aborted', 'AbortError');
+		});
+		const gateway = createAiGateway({ ai: { run } as unknown as Ai });
+		await expect(
+			gateway.complete({
+				messages: MESSAGES,
+				model: '@cf/meta/x',
+				signal: controller.signal,
+			}),
+		).rejects.toMatchObject({ code: 'STREAM_INTERRUPTED' });
 	});
 });

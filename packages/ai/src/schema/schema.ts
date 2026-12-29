@@ -51,7 +51,7 @@ export function defineAiTable(
 	// Validate that custom fields don't shadow reserved AI fields.
 	const custom = customFields(createMockSchema());
 	for (const key of Object.keys(custom)) {
-		if (RESERVED_AI_FIELDS.has(key as any)) {
+		if ((RESERVED_AI_FIELDS as ReadonlySet<string>).has(key)) {
 			throw new DelightError({
 				message: `defineAiTable: custom field '${key}' conflicts with a reserved AI field`,
 				code: 'RESERVED_FIELD',

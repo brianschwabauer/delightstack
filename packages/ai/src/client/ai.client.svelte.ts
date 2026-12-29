@@ -104,6 +104,16 @@ export class ChatStream {
 	 */
 	#early: (AiStreamChunkMessage | AiStreamErrorMessage)[] = [];
 
+	/**
+	 * Chunks that start past the end of `content`: something before them was
+	 * missed. They wait here until a resume fills the gap.
+	 */
+	#held: AiStreamChunkMessage[] = [];
+	/** A resume request is in flight; only one runs at a time */
+	#resuming = false;
+	/** Another resume is wanted once the one in flight answers */
+	#resume_again = false;
+
 	#unsub_chunk: (() => void) | null = null;
 	#unsub_error: (() => void) | null = null;
 	#unsub_reconnect: (() => void) | null = null;
@@ -264,18 +274,45 @@ export class ChatStream {
 		});
 
 		this.#unsub_reconnect = ws.on('ws:connected', () => {
-			if (this.#streaming && this.#stream_id) {
-				try {
-					this.#ws.send({
-						event: 'ai:stream:resume',
-						stream_id: this.#stream_id,
-						last_offset: this.#content.length,
-					});
-				} catch {
-					// Best effort
-				}
-			}
+			if (this.#streaming && this.#stream_id) void this.#resume();
 		});
+	}
+
+	/**
+	 * Ask for the text from the end of `content` on: after a reconnect, or
+	 * when a chunk shows a gap. Over HTTP, because the stream buffers live in
+	 * the server the handle reaches, not in the WebSocket server. The reply is
+	 * one more chunk, placed by its offset.
+	 */
+	async #resume(): Promise<void> {
+		if (this.#resuming) {
+			// The request in flight may have been read before what we now miss
+			this.#resume_again = true;
+			return;
+		}
+		this.#resuming = true;
+		let replay: AiStreamChunkMessage | null = null;
+		try {
+			const response = await fetch(`${this.#api_path}/resume`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					stream_id: this.#stream_id,
+					last_offset: this.#content.length,
+				}),
+			});
+			if (response.ok) replay = (await response.json()) as AiStreamChunkMessage | null;
+		} catch {
+			// Best effort: live chunks keep arriving over the socket, and the
+			// next gap asks again
+		}
+		this.#resuming = false;
+		if (!this.#streaming) return;
+		if (replay && replay.stream_id === this.#stream_id) this.#handleChunk(replay);
+		if (this.#resume_again && this.#streaming) {
+			this.#resume_again = false;
+			void this.#resume();
+		}
 	}
 
 	#handleError(msg: AiStreamErrorMessage): void {
@@ -283,10 +320,40 @@ export class ChatStream {
 		this.#finish('error');
 	}
 
+	/**
+	 * Place a chunk by its offset. Chunks that start at or before the end of
+	 * `content` apply now (only the part past the end adds text, so overlap
+	 * is never repeated); one that starts past the end waits for a resume to
+	 * fill the gap, then applies in offset order.
+	 */
 	#handleChunk(msg: AiStreamChunkMessage): void {
-		if (msg.delta) {
-			this.#content += msg.delta;
+		this.#held.push(msg);
+		let done = false;
+		while (this.#streaming) {
+			let next = -1;
+			for (let i = 0; i < this.#held.length; i++) {
+				const offset = this.#held[i]!.offset;
+				if (offset > this.#content.length) continue;
+				if (next === -1 || offset < this.#held[next]!.offset) next = i;
+			}
+			if (next === -1) break;
+			const [chunk] = this.#held.splice(next, 1);
+			this.#applyChunk(chunk!);
+			// Finish only after the loop: a resume reply can mark the stream
+			// done while the held final chunk, with usage, is still to apply
+			if (chunk!.done) done = true;
 		}
+		if (!this.#streaming) return;
+		if (done) {
+			this.#finish('done');
+			return;
+		}
+		if (this.#held.length) void this.#resume();
+	}
+
+	#applyChunk(msg: AiStreamChunkMessage): void {
+		const skip = this.#content.length - msg.offset;
+		if (msg.delta.length > skip) this.#content += msg.delta.slice(skip);
 
 		if (msg.tool_calls?.length) {
 			const updated = [...this.#tool_calls];
@@ -317,13 +384,9 @@ export class ChatStream {
 			this.#tool_calls = updated;
 		}
 
-		if (msg.done) {
-			if (msg.accumulated != null) this.#content = msg.accumulated;
-			if (msg.usage) this.#usage = msg.usage;
-			if (msg.finish_reason) {
-				this.#finish_reason = msg.finish_reason as CompletionResult['finish_reason'];
-			}
-			this.#finish('done');
+		if (msg.usage) this.#usage = msg.usage;
+		if (msg.finish_reason) {
+			this.#finish_reason = msg.finish_reason as CompletionResult['finish_reason'];
 		}
 	}
 
@@ -331,6 +394,7 @@ export class ChatStream {
 		if (!this.#streaming) return;
 		this.#streaming = false;
 		this.#early = [];
+		this.#held = [];
 		this.#unsub_chunk?.();
 		this.#unsub_error?.();
 		this.#unsub_reconnect?.();

@@ -1,4 +1,4 @@
-import type { DatabaseServer } from '@delightstack/database';
+import type { Database, DatabaseServer } from '@delightstack/database';
 import type { AiBroadcastChannel } from './ai.server.js';
 import type {
 	AiProcessingOptions,
@@ -10,23 +10,9 @@ import { DelightError } from '@delightstack/utilities';
 import { createAiGateway, type AiGatewayClient } from './ai.gateway.js';
 import { createAiError } from './ai.errors.js';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyDatabaseServer = DatabaseServer<any>;
+type AnyDatabaseServer = DatabaseServer<Record<string, Database.Table>>;
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
-
-/**
- * Schedule an alarm using "set only if earlier" strategy.
- * Ensures we never push an existing alarm further into the future.
- * Same pattern as packages/images/src/integration.ts
- */
-async function scheduleAlarm(storage: DurableObjectStorage): Promise<void> {
-	const now = Date.now();
-	const existing = await storage.getAlarm();
-	if (existing === null || existing > now) {
-		await storage.setAlarm(now);
-	}
-}
 
 /**
  * Simple synchronous hash for change detection.
@@ -116,7 +102,6 @@ interface EmbeddingRecord {
  * Usage in a Durable Object:
  *   const embeddings = aiEmbeddings(db, {
  *     ai: () => env.AI,
- *     storage: this.ctx.storage,
  *     fields: [
  *       { entity_type: 'article', source_fields: ['title', 'body'] },
  *       { entity_type: 'product', source_fields: ['name', 'description'] },
@@ -126,20 +111,18 @@ interface EmbeddingRecord {
  *   // After create/update:
  *   await embeddings.scheduleIfChanged('article', article.id, article);
  *
- *   // In the DO alarm handler:
- *   async alarm() { await embeddings.processAlarm(); }
+ *   // Run it on the database's alarm, which it arms through db.armAlarm():
+ *   db.registerAlarm('embeddings', () => embeddings.processAlarm());
  */
 export function aiEmbeddings(
 	db: AnyDatabaseServer,
 	options: AiProcessingOptions & {
 		fields: EmbeddingFieldConfig[];
-		storage: DurableObjectStorage;
 		ws?: () => AiBroadcastChannel | undefined;
 		/** Pre-built gateway client (shared with aiProcessing to avoid duplicate instances) */
 		gateway_client?: AiGatewayClient;
 	},
 ) {
-	const storage = options.storage;
 	const embeddingModel = options.embedding_model ?? '@cf/baai/bge-base-en-v1.5';
 	const MAX_RETRIES = options.max_retries ?? 5;
 	const BATCH_SIZE = 10;
@@ -208,17 +191,13 @@ export function aiEmbeddings(
 			// Skip if the source text hasn't changed
 			if (existingHash === newHash) return;
 
-			db.update(
-				entity_type,
-				id as string,
-				{
-					embedding_status: 'pending',
-					_embedding_source: newHash,
-					embedding_error: null,
-				} as any,
-			);
+			db.update(entity_type, id as string, {
+				embedding_status: 'pending',
+				_embedding_source: newHash,
+				embedding_error: null,
+			});
 
-			await scheduleAlarm(storage);
+			await db.armAlarm(Date.now());
 		},
 
 		/**
@@ -255,14 +234,10 @@ export function aiEmbeddings(
 				const errorMessage = error instanceof Error ? error.message : 'Unknown error';
 
 				const newStatus = retries >= MAX_RETRIES ? 'failed' : 'pending';
-				db.update(
-					job.entity_type,
-					job.record.id as string,
-					{
-						embedding_status: newStatus,
-						embedding_error: errorMessage,
-					} as any,
-				);
+				db.update(job.entity_type, job.record.id as string, {
+					embedding_status: newStatus,
+					embedding_error: errorMessage,
+				});
 				if (newStatus === 'failed') {
 					retryTracker.delete(job.key);
 					broadcastEmbeddingUpdate(job.entity_type, job.record.id, 'failed');
@@ -305,25 +280,17 @@ export function aiEmbeddings(
 						retryTracker.set(key, retries);
 
 						if (retries > MAX_RETRIES) {
-							db.update(
-								entityType,
-								record.id as string,
-								{
-									embedding_status: 'failed',
-									embedding_error: 'Max retries exceeded (stuck processing)',
-								} as any,
-							);
+							db.update(entityType, record.id as string, {
+								embedding_status: 'failed',
+								embedding_error: 'Max retries exceeded (stuck processing)',
+							});
 							retryTracker.delete(key);
 							broadcastEmbeddingUpdate(entityType, record.id, 'failed');
 						} else {
-							db.update(
-								entityType,
-								record.id as string,
-								{
-									embedding_status: 'pending',
-									embedding_error: null,
-								} as any,
-							);
+							db.update(entityType, record.id as string, {
+								embedding_status: 'pending',
+								embedding_error: null,
+							});
 							totalPending++;
 						}
 					}
@@ -349,16 +316,12 @@ export function aiEmbeddings(
 						continue;
 					}
 					if (!text.trim()) {
-						db.update(
-							entityType,
-							record.id as string,
-							{
-								embedding_status: 'embedded',
-								embedding: null,
-								embedding_model: null,
-								embedding_error: null,
-							} as any,
-						);
+						db.update(entityType, record.id as string, {
+							embedding_status: 'embedded',
+							embedding: null,
+							embedding_model: null,
+							embedding_error: null,
+						});
 						retryTracker.delete(key);
 						continue;
 					}
@@ -418,28 +381,20 @@ export function aiEmbeddings(
 						// so the next run embeds what it says now.
 						const current_hash = hashText(extractSourceText(current, job.config));
 						if (current_hash !== hashText(job.text)) {
-							db.update(
-								job.entity_type,
-								job.record.id as string,
-								{
-									embedding_status: 'pending',
-									_embedding_source: current_hash,
-								} as any,
-							);
+							db.update(job.entity_type, job.record.id as string, {
+								embedding_status: 'pending',
+								_embedding_source: current_hash,
+							});
 							return;
 						}
 
 						// Update record with embedding
-						db.update(
-							job.entity_type,
-							job.record.id as string,
-							{
-								embedding: vector,
-								embedding_status: 'embedded',
-								embedding_model: embeddingModel,
-								embedding_error: null,
-							} as any,
-						);
+						db.update(job.entity_type, job.record.id as string, {
+							embedding: vector,
+							embedding_status: 'embedded',
+							embedding_model: embeddingModel,
+							embedding_error: null,
+						});
 						retryTracker.delete(job.key);
 						broadcastEmbeddingUpdate(job.entity_type, job.record.id, 'embedded');
 					} catch (error: unknown) {
@@ -458,7 +413,7 @@ export function aiEmbeddings(
 
 			// Reschedule if more pending
 			if (totalPending > 0) {
-				await scheduleAlarm(storage);
+				await db.armAlarm(Date.now());
 			}
 		},
 
@@ -478,17 +433,13 @@ export function aiEmbeddings(
 			// Reset retry counter
 			retryTracker.delete(retryKey(entity_type, id));
 
-			db.update(
-				entity_type,
-				id as string,
-				{
-					embedding_status: 'pending',
-					embedding_error: null,
-					_embedding_source: newHash,
-				} as any,
-			);
+			db.update(entity_type, id as string, {
+				embedding_status: 'pending',
+				embedding_error: null,
+				_embedding_source: newHash,
+			});
 
-			await scheduleAlarm(storage);
+			await db.armAlarm(Date.now());
 		},
 
 		/**
@@ -515,16 +466,12 @@ export function aiEmbeddings(
 				// Records with no source text get marked as embedded (nothing to embed)
 				if (!sourceText.trim()) {
 					try {
-						db.update(
-							entity_type,
-							record.id as string,
-							{
-								embedding_status: 'embedded',
-								embedding: null,
-								embedding_model: null,
-								embedding_error: null,
-							} as any,
-						);
+						db.update(entity_type, record.id as string, {
+							embedding_status: 'embedded',
+							embedding: null,
+							embedding_model: null,
+							embedding_error: null,
+						});
 						processed++;
 					} catch {
 						failed++;
@@ -534,15 +481,11 @@ export function aiEmbeddings(
 
 				try {
 					const hash = hashText(sourceText);
-					db.update(
-						entity_type,
-						record.id as string,
-						{
-							embedding_status: 'pending',
-							_embedding_source: hash,
-							embedding_error: null,
-						} as any,
-					);
+					db.update(entity_type, record.id as string, {
+						embedding_status: 'pending',
+						_embedding_source: hash,
+						embedding_error: null,
+					});
 					processed++;
 					pendingCount++;
 				} catch {
@@ -552,7 +495,7 @@ export function aiEmbeddings(
 
 			// Schedule alarm only if records were set to pending
 			if (pendingCount > 0) {
-				await scheduleAlarm(storage);
+				await db.armAlarm(Date.now());
 			}
 
 			return { processed, failed };

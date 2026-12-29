@@ -14,6 +14,7 @@ function createDb(rows: Row[], parse: (row: Row) => Row = (row) => ({ ...row }))
 	const table = new Map(rows.map((row) => [row.id, { ...row }]));
 	const db = {
 		table,
+		armAlarm: vi.fn(async (_at: number) => {}),
 		get(_entity_type: string, id: string) {
 			const row = table.get(id);
 			if (!row) throw { status: 404 };
@@ -55,14 +56,12 @@ function setup(
 	const gateway = { embed: vi.fn(embed) } as unknown as AiGatewayClient & {
 		embed: ReturnType<typeof vi.fn>;
 	};
-	const storage = { getAlarm: vi.fn(async () => null), setAlarm: vi.fn(async () => {}) };
 	const embeddings = aiEmbeddings(db as unknown as Parameters<typeof aiEmbeddings>[0], {
 		ai: () => ({}) as Ai,
-		storage: storage as unknown as DurableObjectStorage,
 		fields: [{ entity_type: 'article', source_fields }],
 		gateway_client: gateway,
 	});
-	return { db, gateway, storage, embeddings };
+	return { db, gateway, embeddings };
 }
 
 const vectorsFor = (input: string | string[]) =>
@@ -70,7 +69,6 @@ const vectorsFor = (input: string | string[]) =>
 
 describe('embedding race', () => {
 	it('discards a vector whose source text changed during the request', async () => {
-		let db!: ReturnType<typeof createDb>;
 		const context = setup(
 			[{ id: 'a1', title: 'old title', embedding_status: 'pending' }],
 			async (options) => {
@@ -83,7 +81,8 @@ describe('embedding race', () => {
 				};
 			},
 		);
-		db = context.db;
+		// The embed callback above runs during processAlarm, after this is set
+		const db = context.db;
 
 		await context.embeddings.processAlarm();
 
@@ -91,7 +90,7 @@ describe('embedding race', () => {
 		expect(row.embedding).toBeUndefined();
 		expect(row.embedding_status).toBe('pending');
 		// And the next run is scheduled to embed the new text
-		expect(context.storage.setAlarm).toHaveBeenCalled();
+		expect(context.db.armAlarm).toHaveBeenCalled();
 
 		context.gateway.embed.mockImplementation(async (options: EmbeddingOptions) => ({
 			vectors: vectorsFor(options.input),
@@ -126,7 +125,7 @@ describe('embedding race', () => {
 	});
 
 	it('embeds a record with a JSON array source field in one run, with no second call', async () => {
-		const { db, gateway, storage, embeddings } = setup(
+		const { db, gateway, embeddings } = setup(
 			[{ id: 'a1', title: 'Post', tags: '["a","b"]', embedding_status: 'pending' }],
 			async (options) => ({
 				vectors: vectorsFor(options.input),
@@ -150,7 +149,7 @@ describe('embedding race', () => {
 			embedding: [0, 1],
 			embedding_status: 'embedded',
 		});
-		expect(storage.setAlarm).not.toHaveBeenCalled();
+		expect(db.armAlarm).not.toHaveBeenCalled();
 
 		await embeddings.processAlarm();
 		expect(gateway.embed).toHaveBeenCalledTimes(1);
@@ -276,5 +275,34 @@ describe('errors', () => {
 			status: 400,
 			code: 'UNKNOWN_ENTITY_TYPE',
 		});
+	});
+});
+
+describe('alarm', () => {
+	// The re-arm after a run that leaves records pending is covered by
+	// 'discards a vector whose source text changed during the request'.
+	it('asks for the alarm through db.armAlarm, for now', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			const now = Date.now();
+			const { db, embeddings } = setup(
+				[
+					{ id: 'a1', title: 'First', embedding_status: 'embedded' },
+					{ id: 'a2', title: 'Second' },
+				],
+				async (options) => ({
+					vectors: vectorsFor(options.input),
+					model: 'm',
+					usage: { prompt_tokens: 0, total_tokens: 0 },
+				}),
+			);
+
+			await embeddings.scheduleIfChanged('article', 'a1', { id: 'a1', title: 'Edited' });
+			await embeddings.reembed('article', 'a1');
+			await embeddings.backfill('article');
+			expect(db.armAlarm.mock.calls).toEqual([[now], [now], [now]]);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

@@ -48,9 +48,27 @@ describe('ChatStream before stream_id is known', () => {
 		const { release } = deferredStreamResponse();
 		const stream = new AiClient({ ws }).chat(OPTIONS);
 
-		emit({ event: 'ai:stream:chunk', stream_id: 'mine', delta: 'Hel', done: false });
-		emit({ event: 'ai:stream:chunk', stream_id: 'other', delta: 'NOPE', done: false });
-		emit({ event: 'ai:stream:chunk', stream_id: 'mine', delta: 'lo', done: false });
+		emit({
+			event: 'ai:stream:chunk',
+			stream_id: 'mine',
+			delta: 'Hel',
+			offset: 0,
+			done: false,
+		});
+		emit({
+			event: 'ai:stream:chunk',
+			stream_id: 'other',
+			delta: 'NOPE',
+			offset: 0,
+			done: false,
+		});
+		emit({
+			event: 'ai:stream:chunk',
+			stream_id: 'mine',
+			delta: 'lo',
+			offset: 3,
+			done: false,
+		});
 		expect(stream.content).toBe('');
 
 		release('mine');
@@ -60,7 +78,13 @@ describe('ChatStream before stream_id is known', () => {
 		expect(stream.content).toBe('Hello');
 		expect(stream.streaming).toBe(true);
 
-		emit({ event: 'ai:stream:chunk', stream_id: 'mine', delta: '!', done: false });
+		emit({
+			event: 'ai:stream:chunk',
+			stream_id: 'mine',
+			delta: '!',
+			offset: 5,
+			done: false,
+		});
 		expect(stream.content).toBe('Hello!');
 	});
 
@@ -71,12 +95,18 @@ describe('ChatStream before stream_id is known', () => {
 		let finished = false;
 		void stream.finished.then(() => (finished = true));
 
-		emit({ event: 'ai:stream:chunk', stream_id: 'quick', delta: 'Hi', done: false });
+		emit({
+			event: 'ai:stream:chunk',
+			stream_id: 'quick',
+			delta: 'Hi',
+			offset: 0,
+			done: false,
+		});
 		emit({
 			event: 'ai:stream:chunk',
 			stream_id: 'quick',
 			delta: '',
-			accumulated: 'Hi',
+			offset: 2,
 			done: true,
 			finish_reason: 'stop',
 			usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
@@ -122,10 +152,149 @@ describe('ChatStream before stream_id is known', () => {
 			event: 'ai:stream:chunk',
 			stream_id: 's',
 			delta: 'x',
+			offset: 0,
 			done: true,
-			accumulated: 'x',
 		});
-		emit({ event: 'ai:stream:chunk', stream_id: 's', delta: 'late', done: false });
+		emit({
+			event: 'ai:stream:chunk',
+			stream_id: 's',
+			delta: 'late',
+			offset: 1,
+			done: false,
+		});
 		expect(stream.content).toBe('x');
+	});
+});
+
+/**
+ * A fetch that starts stream 's' and holds every /resume request until the
+ * test answers it, recording the offsets asked for.
+ */
+function resumableFetch() {
+	const asked: number[] = [];
+	const pending: ((reply: Record<string, unknown> | null) => void)[] = [];
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async (url: string, init?: RequestInit) => {
+			if (url === '/api/ai/stream') return Response.json({ stream_id: 's' });
+			if (url === '/api/ai/resume') {
+				const body = JSON.parse(String(init?.body)) as { last_offset: number };
+				asked.push(body.last_offset);
+				return new Promise<Response>((resolve) => {
+					pending.push((reply) => resolve(Response.json(reply)));
+				});
+			}
+			throw new Error(`unexpected ${url}`);
+		}),
+	);
+	return {
+		asked,
+		/** Answer the oldest open resume request */
+		async answer(reply: Record<string, unknown> | null) {
+			pending.shift()?.(reply);
+			await flush();
+		},
+	};
+}
+
+function chunk(delta: string, offset: number, extra: Record<string, unknown> = {}) {
+	return {
+		event: 'ai:stream:chunk',
+		stream_id: 's',
+		delta,
+		offset,
+		done: false,
+		...extra,
+	};
+}
+
+describe('ChatStream places chunks by offset', () => {
+	it('a delta that beats the resume reply is neither lost nor repeated', async () => {
+		const { ws, emit } = createWs();
+		const resume = resumableFetch();
+		const stream = new AiClient({ ws }).chat(OPTIONS);
+		await flush();
+
+		emit(chunk('Hel', 0));
+		// Reconnected: the server reads "Hello " for the reply, then produces
+		// "wor", which the socket delivers before the reply lands
+		emit({ event: 'ws:connected' });
+		emit(chunk('wor', 6));
+		expect(stream.content).toBe('Hel');
+
+		await resume.answer(chunk('lo ', 3));
+		expect(stream.content).toBe('Hello wor');
+		expect(resume.asked).toEqual([3, 9]);
+		await resume.answer(null);
+
+		emit(chunk('ld', 9));
+		emit(chunk('', 11, { done: true }));
+		await stream.finished;
+		expect(stream.content).toBe('Hello world');
+		expect(ws.send).not.toHaveBeenCalled();
+	});
+
+	it('deltas out of order wait for the gap to fill, then apply in order', async () => {
+		const { ws, emit } = createWs();
+		const resume = resumableFetch();
+		const stream = new AiClient({ ws }).chat(OPTIONS);
+		await flush();
+
+		emit(chunk('Hel', 0));
+		emit(chunk('ld', 9));
+		emit(chunk(' wor', 5));
+		expect(stream.content).toBe('Hel');
+		expect(resume.asked).toEqual([3]);
+
+		emit(chunk('lo', 3));
+		expect(stream.content).toBe('Hello world');
+
+		// The reply for the gap is all old text by now
+		await resume.answer(chunk('lo world', 3));
+		expect(stream.content).toBe('Hello world');
+
+		emit(chunk('', 11, { done: true }));
+		await stream.finished;
+		expect(stream.content).toBe('Hello world');
+	});
+
+	it('a duplicated delta adds its text once', async () => {
+		const { ws, emit } = createWs();
+		const resume = resumableFetch();
+		const stream = new AiClient({ ws }).chat(OPTIONS);
+		await flush();
+
+		emit(chunk('Hel', 0));
+		emit(chunk('Hel', 0));
+		emit(chunk('lo', 3));
+		emit(chunk('lo', 3));
+		emit(chunk('', 5, { done: true }));
+		await stream.finished;
+
+		expect(stream.content).toBe('Hello');
+		expect(resume.asked).toEqual([]);
+	});
+
+	it('a final chunk held behind a gap still delivers its usage', async () => {
+		const { ws, emit } = createWs();
+		const resume = resumableFetch();
+		const stream = new AiClient({ ws }).chat(OPTIONS);
+		await flush();
+
+		emit(chunk('Hel', 0));
+		emit(
+			chunk('', 11, {
+				done: true,
+				finish_reason: 'stop',
+				usage: { prompt_tokens: 1, completion_tokens: 4, total_tokens: 5 },
+			}),
+		);
+		expect(stream.streaming).toBe(true);
+
+		await resume.answer(chunk('lo world', 3, { done: true }));
+		await stream.finished;
+		expect(stream.content).toBe('Hello world');
+		expect(stream.usage?.total_tokens).toBe(5);
+		expect(stream.finish_reason).toBe('stop');
 	});
 });

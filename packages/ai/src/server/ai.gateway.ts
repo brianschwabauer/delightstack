@@ -1,4 +1,4 @@
-import { generateTimestampID } from '@delightstack/utilities';
+import { DelightError, generateTimestampID } from '@delightstack/utilities';
 import type {
 	CompletionOptions,
 	CompletionResult,
@@ -56,6 +56,33 @@ function throwIfAborted(signal?: AbortSignal): void {
 	if (signal?.aborted) {
 		throw createAiError('STREAM_INTERRUPTED', { message: 'Request was aborted' });
 	}
+}
+
+/**
+ * Turn a failed provider response into an AI error with a fixed message. The
+ * provider's status and body go to the server log only: a 401 for a bad key,
+ * with account details in its text, must not reach the browser.
+ */
+async function providerError(response: Response) {
+	const body = await response.text().catch(() => '');
+	console.error(`[@delightstack/ai] AI provider answered ${response.status}: ${body}`);
+	if (response.status === 429) return createAiError('RATE_LIMITED');
+	if (response.status === 404) return createAiError('MODEL_NOT_FOUND');
+	return createAiError('PROVIDER_ERROR');
+}
+
+/**
+ * The error a failed Workers AI call becomes. A model throws plain errors
+ * whose text can name the account or its quota, so that text goes to the
+ * server log only. A DelightError (an abort we raised) passes through.
+ */
+function workersAiError(error: unknown, signal?: AbortSignal): DelightError {
+	if (DelightError.is(error)) return error;
+	if (signal?.aborted) {
+		return createAiError('STREAM_INTERRUPTED', { message: 'Request was aborted' });
+	}
+	console.error('[@delightstack/ai] Workers AI model failed:', error);
+	return createAiError('PROVIDER_ERROR');
 }
 
 const FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'content_filter']);
@@ -242,14 +269,14 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 			if (isWorkersAiModel(opts.model)) {
 				throwIfAborted(opts.signal);
 
-				const result = (await ai.run(
-					opts.model as Parameters<Ai['run']>[0],
-					buildWorkersAiBody(opts),
-					{
+				const result = (await ai
+					.run(opts.model as Parameters<Ai['run']>[0], buildWorkersAiBody(opts), {
 						...(gateway ? { gateway: { id: gateway } } : {}),
 						signal: opts.signal,
-					},
-				)) as Record<string, unknown>;
+					})
+					.catch((error: unknown) => {
+						throw workersAiError(error, opts.signal);
+					})) as Record<string, unknown>;
 
 				// Most models answer `{ response, tool_calls, usage }`; some answer
 				// OpenAI-shaped `choices`.
@@ -282,13 +309,7 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 			// External models via gateway compat endpoint
 			const response = await gatewayFetch(opts, false);
 
-			if (!response.ok) {
-				const error = await response.text().catch(() => 'Unknown error');
-				throw createAiError('PROVIDER_ERROR', {
-					status: response.status,
-					message: error,
-				});
-			}
+			if (!response.ok) throw await providerError(response);
 
 			const json = (await response.json()) as Record<string, unknown>;
 			const choice = (json.choices as Record<string, unknown>[])?.[0] ?? {};
@@ -332,11 +353,15 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 				if (isWorkersAiModel(opts.model)) {
 					throwIfAborted(signal);
 
-					const result = await ai.run(
-						opts.model as Parameters<Ai['run']>[0],
-						{ ...buildWorkersAiBody(opts), stream: true },
-						{ ...(gateway ? { gateway: { id: gateway } } : {}), signal },
-					);
+					const result = await ai
+						.run(
+							opts.model as Parameters<Ai['run']>[0],
+							{ ...buildWorkersAiBody(opts), stream: true },
+							{ ...(gateway ? { gateway: { id: gateway } } : {}), signal },
+						)
+						.catch((error: unknown) => {
+							throw workersAiError(error, signal);
+						});
 
 					// Workers AI streaming returns a ReadableStream
 					const stream = result as unknown as ReadableStream<Uint8Array>;
@@ -410,13 +435,7 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 				// External models via gateway
 				const response = await gatewayFetch({ ...opts, signal }, true);
 
-				if (!response.ok) {
-					const error = await response.text().catch(() => 'Unknown error');
-					throw createAiError('PROVIDER_ERROR', {
-						status: response.status,
-						message: error,
-					});
-				}
+				if (!response.ok) throw await providerError(response);
 
 				const body = response.body;
 				if (!body) {
@@ -511,13 +530,17 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 
 			// Workers AI embedding models
 			if (model.startsWith('@cf/')) {
-				const result = (await ai.run(
-					model as Parameters<Ai['run']>[0],
-					{
-						text: inputs,
-					} as Record<string, unknown>,
-					gatewayOpts,
-				)) as Record<string, unknown>;
+				const result = (await ai
+					.run(
+						model as Parameters<Ai['run']>[0],
+						{
+							text: inputs,
+						} as Record<string, unknown>,
+						gatewayOpts,
+					)
+					.catch((error: unknown) => {
+						throw workersAiError(error);
+					})) as Record<string, unknown>;
 
 				const data = result.data as number[][] | undefined;
 				if (!data) {
@@ -552,13 +575,7 @@ export function createAiGateway(options: AiGatewayOptions): AiGatewayClient {
 				} as unknown as Record<string, string>,
 			})) as unknown as Response;
 
-			if (!response.ok) {
-				const error = await response.text().catch(() => 'Unknown error');
-				throw createAiError('EMBEDDING_FAILED', {
-					status: response.status,
-					message: error,
-				});
-			}
+			if (!response.ok) throw await providerError(response);
 
 			const json = (await response.json()) as Record<string, unknown>;
 			const embeddings =

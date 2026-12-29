@@ -8,6 +8,7 @@ import type {
 	ToolDefinition,
 } from '../types/index.js';
 import type { AiServer } from './ai.server.js';
+import { createAiError } from './ai.errors.js';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -39,12 +40,38 @@ export interface AiHandleOptions {
 	authorize?: (event: RequestEventLike) => boolean | Promise<boolean>;
 
 	/**
-	 * Model validation hook. Called before any completion, stream, or embed
-	 * request. Throw or return false to reject the model (403). Use this to
-	 * restrict which models clients can access (e.g. block expensive models).
-	 * Default: allows all models.
+	 * The chat models a client may request for completions and streams. Any
+	 * other model answers 400. Required and non-empty: without it any signed-in
+	 * user could spend your provider budget on any model the gateway routes.
+	 */
+	models: string[];
+
+	/**
+	 * The embedding models a client may request. Any other model answers 400.
+	 * Default: `['@cf/baai/bge-base-en-v1.5']`, the model used when an embed
+	 * request names none.
+	 */
+	embedding_models?: string[];
+
+	/**
+	 * Extra model check, run after the `models` list for completions and
+	 * streams, and after the `embedding_models` list for embed requests. Throw
+	 * or return false to reject the model (403).
 	 */
 	validateModel?: (model: string, event: RequestEventLike) => boolean | Promise<boolean>;
+
+	/**
+	 * Called before every provider call (complete, stream, embed). Throw a
+	 * `DelightError` with status 429 to refuse; it becomes the response.
+	 * Injected rather than built in: the only correct counter on Workers lives
+	 * in a Durable Object the application owns. `user_id` is null for an
+	 * anonymous caller.
+	 */
+	rateLimit?: (ctx: {
+		event: RequestEventLike;
+		user_id: string | null;
+		model: string;
+	}) => void | Promise<void>;
 
 	/**
 	 * The authenticated user's ID, sent to AI Gateway as `user_id` and recorded
@@ -62,9 +89,10 @@ export interface AiHandleOptions {
 	allow_client_tools?: boolean;
 
 	/**
-	 * Accept a `system` string from the client. When off, a client-sent
-	 * `system` is ignored. When on, it counts toward `max_message_chars` like
-	 * message content. Default: false
+	 * Accept a `system` string and `role: 'system'` messages from the client.
+	 * When off, a client-sent `system` is ignored and a system message answers
+	 * 400. When on, they count toward `max_message_chars` like other message
+	 * content. Default: false
 	 */
 	allow_client_system?: boolean;
 
@@ -273,6 +301,9 @@ function validateCompletionOptions(
 		) {
 			throw DelightError.badRequest('Each message must have a valid role');
 		}
+		if (m.role === 'system' && !handleOpts.allow_client_system) {
+			throw DelightError.badRequest('System messages are not accepted from the client');
+		}
 		// Assistant messages may have null content (e.g. tool-call-only messages)
 		if (m.role === 'assistant') {
 			if (m.content != null && typeof m.content !== 'string') {
@@ -392,6 +423,24 @@ async function checkModel(
 	}
 }
 
+async function checkChatModel(
+	model: string,
+	event: RequestEventLike,
+	handleOpts: AiHandleOptions,
+): Promise<void> {
+	if (!handleOpts.models.includes(model)) {
+		throw DelightError.badRequest(`Model '${model}' is not available`);
+	}
+	await checkModel(model, event, handleOpts);
+}
+
+/** A DelightError thrown in a Durable Object arrives as a plain Error with its own `status` */
+function isCrossedDelightError(error: unknown): boolean {
+	return (
+		error instanceof Error && typeof (error as { status?: unknown }).status === 'number'
+	);
+}
+
 function userIdFor(event: RequestEventLike, handleOpts: AiHandleOptions): string | null {
 	return (
 		(handleOpts.getUserId ? handleOpts.getUserId(event) : sessionUserId(event)) ?? null
@@ -412,6 +461,19 @@ function validateStreamId(body: unknown): { stream_id: string } {
 	return { stream_id: obj.stream_id };
 }
 
+function validateResume(body: unknown): { stream_id: string; last_offset: number } {
+	const { stream_id } = validateStreamId(body);
+	const { last_offset } = body as Record<string, unknown>;
+	if (
+		typeof last_offset !== 'number' ||
+		!Number.isInteger(last_offset) ||
+		last_offset < 0
+	) {
+		throw DelightError.badRequest('last_offset must be a non-negative integer');
+	}
+	return { stream_id, last_offset };
+}
+
 // ── Handle ──────────────────────────────────────────────────────────────────
 
 /**
@@ -421,19 +483,25 @@ function validateStreamId(body: unknown): { stream_id: string } {
  * - POST /api/ai/embed      — Generate embeddings
  * - POST /api/ai/stream     — Start a streaming completion (returns stream_id, streams via WebSocket)
  * - POST /api/ai/cancel     — Cancel an active stream
+ * - POST /api/ai/resume     — Replay what a reconnecting client missed of a stream
  *
- * Resume is handled via WebSocket messages (ai:stream:resume), not HTTP.
- * Use createAiMessageHandler() to wire up resume/cancel in your WebSocket server.
+ * Resume and cancel go over HTTP because the stream buffers live in the
+ * `AiServer` that `getAi` returns, not in the WebSocket server.
  *
  * Usage:
  *   const aiHandle = createAiHandle({
  *     getAi: (event) => event.locals.ai,
- *     validateModel: (model) => !model.startsWith('dynamic/admin'),
+ *     models: ['@cf/meta/llama-3.1-8b-instruct', 'openai/gpt-4o-mini'],
  *   });
  *   export const handle = sequence(authHandle, aiHandle, databaseHandle);
  */
 export function createAiHandle(options: AiHandleOptions): Handle {
 	const prefix = options.path ?? '/api/ai';
+	if (!Array.isArray(options.models) || options.models.length === 0) {
+		throw new DelightError(
+			'createAiHandle needs a non-empty `models` list of the chat models clients may request',
+		);
+	}
 
 	return async ({ event, resolve }) => {
 		const { pathname } = event.url;
@@ -479,6 +547,8 @@ export function createAiHandle(options: AiHandleOptions): Handle {
 					return await handleStream(event, ai, options);
 				case '/cancel':
 					return await handleCancel(event, ai, options);
+				case '/resume':
+					return await handleResume(event, ai, options);
 				default:
 					return new Response(JSON.stringify({ status: 404, message: 'Not found' }), {
 						status: 404,
@@ -501,12 +571,24 @@ async function handleComplete(
 ): Promise<Response> {
 	const body = await parseJsonBody(event.request);
 	const options = validateCompletionOptions(body, handleOpts);
-	await checkModel(options.model, event, handleOpts);
+	await checkChatModel(options.model, event, handleOpts);
 
 	const user_id = userIdFor(event, handleOpts);
 	if (user_id) options.user_id = user_id;
+	await handleOpts.rateLimit?.({ event, user_id, model: options.model });
 
-	const result = await ai.complete(options);
+	let result;
+	try {
+		result = await ai.complete(options);
+	} catch (error: unknown) {
+		// A DelightError's message is meant for the browser; anything else (a
+		// Workers AI model throwing, say) can hold account details. One that
+		// crossed a Durable Object RPC boundary keeps its `status` but not its
+		// class, so that counts as a DelightError too.
+		if (DelightError.is(error) || isCrossedDelightError(error)) throw error;
+		console.error('[@delightstack/ai] Completion failed:', error);
+		throw createAiError('PROVIDER_ERROR');
+	}
 	return Response.json(result);
 }
 
@@ -517,7 +599,13 @@ async function handleEmbed(
 ): Promise<Response> {
 	const body = await parseJsonBody(event.request);
 	const options = validateEmbeddingOptions(body, handleOpts);
-	await checkModel(options.model ?? DEFAULT_EMBEDDING_MODEL, event, handleOpts);
+	const model = options.model ?? DEFAULT_EMBEDDING_MODEL;
+	const embedding_models = handleOpts.embedding_models ?? [DEFAULT_EMBEDDING_MODEL];
+	if (!embedding_models.includes(model)) {
+		throw DelightError.badRequest(`Model '${model}' is not available`);
+	}
+	await checkModel(model, event, handleOpts);
+	await handleOpts.rateLimit?.({ event, user_id: userIdFor(event, handleOpts), model });
 	const result = await ai.embed(options);
 	return Response.json(result);
 }
@@ -529,10 +617,11 @@ async function handleStream(
 ): Promise<Response> {
 	const body = await parseJsonBody(event.request);
 	const options = validateCompletionOptions(body, handleOpts);
-	await checkModel(options.model, event, handleOpts);
+	await checkChatModel(options.model, event, handleOpts);
 
 	const user_id = userIdFor(event, handleOpts);
 	if (user_id) options.user_id = user_id;
+	await handleOpts.rateLimit?.({ event, user_id, model: options.model });
 
 	const result = await ai.streamToClient(options);
 	return Response.json(result);
@@ -548,4 +637,21 @@ async function handleCancel(
 	// null (not undefined) so an anonymous caller is checked, not trusted
 	ai.cancelStream(stream_id, userIdFor(event, handleOpts));
 	return Response.json({ ok: true });
+}
+
+async function handleResume(
+	event: RequestEventLike,
+	ai: AiServer,
+	handleOpts: AiHandleOptions,
+): Promise<Response> {
+	const body = await parseJsonBody(event.request);
+	const { stream_id, last_offset } = validateResume(body);
+	// Awaited because `getAi` may hand back a Durable Object stub, whose
+	// methods answer with promises. null (not undefined) as for cancel.
+	const replay = await ai.resumeStream(
+		stream_id,
+		last_offset,
+		userIdFor(event, handleOpts),
+	);
+	return Response.json(replay);
 }

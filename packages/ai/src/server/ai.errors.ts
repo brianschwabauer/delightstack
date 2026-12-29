@@ -8,9 +8,6 @@ function statusForCode(code: AiErrorCode): number {
 			return 429;
 		case 'MODEL_NOT_FOUND':
 			return 404;
-		case 'CONTEXT_TOO_LONG':
-		case 'CONTENT_FILTERED':
-			return 400;
 		case 'PROVIDER_ERROR':
 		case 'GATEWAY_ERROR':
 			return 502;
@@ -22,13 +19,23 @@ function statusForCode(code: AiErrorCode): number {
 	}
 }
 
+/** The message each code carries when the caller gives none */
+const MESSAGES: Record<AiErrorCode, string> = {
+	PROVIDER_ERROR: 'The AI provider returned an error',
+	GATEWAY_ERROR: 'AI Gateway error',
+	RATE_LIMITED: 'The AI provider is rate limiting requests, try again shortly',
+	MODEL_NOT_FOUND: 'The AI provider does not have this model',
+	STREAM_INTERRUPTED: 'The stream was interrupted',
+	EMBEDDING_FAILED: 'Embedding generation failed',
+	INTERNAL_ERROR: 'Internal AI error',
+};
+
 /** Construct a DelightError for a given AI error code */
 export function createAiError(
 	code: AiErrorCode,
 	details?: Record<string, unknown>,
 ): DelightError {
-	// Use details.message as the human-readable message if available
-	const message = typeof details?.message === 'string' ? details.message : code;
+	const message = typeof details?.message === 'string' ? details.message : MESSAGES[code];
 	const detail = details ? JSON.stringify(details) : undefined;
 	const status =
 		typeof details?.status === 'number' ? details.status : statusForCode(code);

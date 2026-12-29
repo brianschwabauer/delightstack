@@ -29,7 +29,7 @@ pnpm add @delightstack/ai
 
 | Import | Use |
 | --- | --- |
-| `@delightstack/ai/server` | `aiProcessing`, `createAiHandle`, `createAiMessageHandler` |
+| `@delightstack/ai/server` | `aiProcessing`, `createAiHandle` |
 | `@delightstack/ai/client` | `AiClient`, `ChatStream` — reactive Svelte 5 client |
 | `@delightstack/ai/schema` | `defineAiTable`, `defineAiConversationTable` |
 
@@ -55,20 +55,32 @@ const articleTable = defineAiTable('article', (schema) => ({
 import { createAiHandle } from '@delightstack/ai/server';
 
 export const aiHandle = createAiHandle({
-	getAi: (event) => event.platform.env.AI,
-	// exposes /api/ai/complete, /api/ai/stream, /api/ai/embed, /api/ai/cancel
+	// the AiServer from aiProcessing(), e.g. on your database Durable Object
+	getAi: (event) => event.locals.ai,
+	// required: the chat models clients may request; anything else answers 400
+	models: ['@cf/meta/llama-3.1-8b-instruct', 'openai/gpt-4o-mini'],
+	// optional: the embedding models clients may request (default: ['@cf/baai/bge-base-en-v1.5'])
+	embedding_models: ['@cf/baai/bge-base-en-v1.5'],
+	// optional: called before every provider call; throw (e.g. a 429 DelightError) to refuse
+	rateLimit: ({ user_id, model }) => checkQuota(user_id, model),
+	// exposes /api/ai/complete, /api/ai/stream, /api/ai/embed, /api/ai/cancel, /api/ai/resume
 });
 ```
 
-`createAiMessageHandler()` wires resume/cancel messages into your WebSocket server so streams survive
-page transitions and network drops. Pass it the session: only the user who started a stream can
-resume or cancel it.
+Streams survive page transitions and network drops. Every chunk carries `offset`, where its text
+starts, and the client places chunks by it: on reconnect, or when a chunk shows a gap, it posts to
+`/api/ai/resume` and gets back what it missed, with nothing lost or repeated. Resume and cancel go
+over HTTP because the stream buffers live in the `AiServer` that `getAi` returns, not in the
+WebSocket server, which needs no AI wiring. Only the user who started a stream can resume or cancel
+it.
 
 The handle takes only `messages`, `model`, `max_tokens`, `temperature`, `top_p` and
 `response_format` from the request body (plus `tools` and `metadata` with `allow_client_tools`,
-and `system` with `allow_client_system`),
+and `system` with `allow_client_system`; without it a `role: 'system'` message answers 400),
 sets `user_id` from the session, and limits each request to 200 messages and 200,000 characters by
-default. A failed `authorize` answers 401.
+default. A failed `authorize` answers 401. Provider failures reach the client as `RATE_LIMITED`,
+`MODEL_NOT_FOUND` or a 502 `PROVIDER_ERROR` with a fixed message; the provider's own reply, or the
+text of an error a Workers AI model throws, is only logged on the server.
 
 ## 3. The reactive client
 
@@ -81,7 +93,7 @@ default. A failed `authorize` answers 401.
 	let reply = $state(null);
 
 	function ask() {
-		reply = ai.chat({ messages: [{ role: 'user', content: 'Hello!' }], model: 'gpt-4o' });
+		reply = ai.chat({ messages: [{ role: 'user', content: 'Hello!' }], model: 'openai/gpt-4o-mini' });
 	}
 </script>
 

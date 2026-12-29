@@ -7,8 +7,12 @@ export interface AiStreamChunkMessage {
 	event: 'ai:stream:chunk';
 	stream_id: string;
 	delta: string;
-	/** Full accumulated text. Only sent on the final chunk (done=true). */
-	accumulated?: string;
+	/**
+	 * Where `delta` starts in the stream's text. The client places each chunk
+	 * by it, so a resume reply and live chunks that overlap or arrive out of
+	 * order still add up to the text exactly once.
+	 */
+	offset: number;
 	done: boolean;
 	usage?: TokenUsage;
 	finish_reason?: string;
@@ -23,20 +27,6 @@ export interface AiStreamErrorMessage {
 	code: AiErrorCode;
 }
 
-/** Client requests to resume a disconnected stream */
-export interface AiStreamResumeMessage {
-	event: 'ai:stream:resume';
-	stream_id: string;
-	/** Character offset of the last chunk received */
-	last_offset: number;
-}
-
-/** Client requests to cancel a stream */
-export interface AiStreamCancelMessage {
-	event: 'ai:stream:cancel';
-	stream_id: string;
-}
-
 /** Embedding status changed (broadcast after alarm processing) */
 export interface AiEmbeddingUpdatedMessage {
 	event: 'ai:embedding:updated';
@@ -49,6 +39,4 @@ export interface AiEmbeddingUpdatedMessage {
 export type AiWebsocketMessage =
 	| AiStreamChunkMessage
 	| AiStreamErrorMessage
-	| AiStreamResumeMessage
-	| AiStreamCancelMessage
 	| AiEmbeddingUpdatedMessage;

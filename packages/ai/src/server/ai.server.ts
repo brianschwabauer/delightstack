@@ -1,9 +1,8 @@
-import type { DatabaseServer } from '@delightstack/database';
-import type { ErrorMessage, WebsocketMessage } from '@delightstack/websocket/types';
+import type { Database, DatabaseServer } from '@delightstack/database';
+import type { WebsocketMessage } from '@delightstack/websocket/types';
 import { DelightError } from '@delightstack/utilities';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyDatabaseServer = DatabaseServer<any>;
+type AnyDatabaseServer = DatabaseServer<Record<string, Database.Table>>;
 import type {
 	AiProcessingOptions,
 	CompletionOptions,
@@ -148,7 +147,6 @@ function assertStreamOwner(
  * Usage:
  *   const ai = aiProcessing(db, {
  *     ai: () => env.AI,
- *     storage: this.ctx.storage,
  *     gateway: 'my-gateway',
  *     ws: () => this.ws,
  *     fields: [
@@ -162,8 +160,8 @@ function assertStreamOwner(
  *   // Streaming (via WebSocket for resumability)
  *   const { stream_id } = await ai.streamToClient({ messages: [...], model: 'gpt-4o' });
  *
- *   // Embedding alarm (call from DO alarm handler)
- *   async alarm() { await ai.processAlarm(); }
+ *   // Embedding jobs run on the database's alarm: aiProcessing() registers its
+ *   // handler with db.registerAlarm(), so there's no alarm() to write.
  */
 export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): AiServer {
 	// Lazy gateway creation — AI binding may not be available at construction time
@@ -178,20 +176,18 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 		return _gateway;
 	}
 
-	// Only create embeddings processor when fields and storage are provided.
+	// Only create embeddings processor when fields are provided.
 	// Pass gateway_client getter so embeddings shares our gateway instance.
-	const embeddings =
-		options.fields?.length && options.storage
-			? aiEmbeddings(db, {
-					...options,
-					fields: options.fields,
-					storage: options.storage,
-					ws: options.ws,
-					get gateway_client() {
-						return getGateway();
-					},
-				})
-			: null;
+	const embeddings = options.fields?.length
+		? aiEmbeddings(db, {
+				...options,
+				fields: options.fields,
+				ws: options.ws,
+				get gateway_client() {
+					return getGateway();
+				},
+			})
+		: null;
 
 	// In-memory stream buffers for resumability
 	const streamBuffers = new Map<string, StreamBuffer>();
@@ -286,15 +282,16 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 						// Cancelled: stop relaying at once, even if the provider
 						// already produced more
 						if (buffer.cancelled) break;
+						const offset = buffer.accumulated.length;
 						buffer.accumulated = chunk.accumulated;
 
-						// Only send delta per chunk; send accumulated + metadata on final chunk
+						// Only send delta per chunk; send metadata on final chunk
 						if (chunk.done) {
 							emit({
 								event: 'ai:stream:chunk',
 								stream_id,
 								delta: chunk.delta,
-								accumulated: chunk.accumulated,
+								offset,
 								done: true,
 								usage: chunk.usage,
 								finish_reason: chunk.finish_reason,
@@ -305,6 +302,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 								event: 'ai:stream:chunk',
 								stream_id,
 								delta: chunk.delta,
+								offset,
 								done: false,
 								tool_calls: chunk.tool_calls,
 							} satisfies AiStreamChunkMessage);
@@ -313,6 +311,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 								event: 'ai:stream:chunk',
 								stream_id,
 								delta: chunk.delta,
+								offset,
 								done: false,
 							} satisfies AiStreamChunkMessage);
 						}
@@ -324,15 +323,22 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 					}
 				} catch (error: unknown) {
 					if (!buffer.cancelled) {
-						const code: AiErrorCode =
-							(error as { code?: AiErrorCode })?.code ?? 'STREAM_INTERRUPTED';
-						const message = error instanceof Error ? error.message : 'Stream interrupted';
+						// A DelightError already carries a message meant for the
+						// browser. Anything else (a Workers AI model throwing, say)
+						// can hold account details, so it goes to the log only.
+						let err: DelightError;
+						if (DelightError.is(error)) {
+							err = error;
+						} else {
+							console.error('[@delightstack/ai] Stream failed:', error);
+							err = createAiError('STREAM_INTERRUPTED');
+						}
 
 						emit({
 							event: 'ai:stream:error',
 							stream_id,
-							message,
-							code,
+							message: err.message,
+							code: (err.code as AiErrorCode | undefined) ?? 'STREAM_INTERRUPTED',
 						} satisfies AiStreamErrorMessage);
 					}
 				}
@@ -346,7 +352,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 						event: 'ai:stream:chunk',
 						stream_id,
 						delta: '',
-						accumulated: buffer.accumulated,
+						offset: buffer.accumulated.length,
 						done: true,
 						finish_reason: 'stop',
 					} satisfies AiStreamChunkMessage);
@@ -368,14 +374,15 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 			if (!buffer) return null;
 			assertStreamOwner(buffer, user_id);
 
-			// Replay missed content from the buffer
+			// Replay missed content from the buffer, placed by offset like any
+			// live chunk
 			const missed = buffer.accumulated.slice(last_offset);
 			if (missed) {
 				return {
 					event: 'ai:stream:chunk',
 					stream_id,
 					delta: missed,
-					accumulated: buffer.accumulated,
+					offset: last_offset,
 					done: buffer.done,
 				};
 			} else if (buffer.done) {
@@ -384,7 +391,7 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 					event: 'ai:stream:chunk',
 					stream_id,
 					delta: '',
-					accumulated: buffer.accumulated,
+					offset: buffer.accumulated.length,
 					done: true,
 				};
 			}
@@ -423,81 +430,4 @@ export function aiProcessing(db: AnyDatabaseServer, options: AiServerOptions): A
 	db.registerAlarm?.('ai', () => server.processAlarm());
 
 	return server;
-}
-
-// ── WebSocket message handler ───────────────────────────────────────────────
-
-/** Result from the AI message handler */
-export type AiMessageHandlerResult = {
-	/** Whether the message was an AI event (consumed by this handler) */
-	handled: true;
-	/**
-	 * Optional reply to send back to the requesting client: a replay chunk,
-	 * or a 403 `error` when the session does not own the stream
-	 */
-	reply?: AiStreamChunkMessage | ErrorMessage;
-} | null;
-
-/** The part of a WebSocket session the message handler reads */
-export interface AiMessageSession {
-	meta?: { user_id?: string };
-}
-
-/**
- * Creates an onMessage handler that wires AI-specific WebSocket messages
- * (resume, cancel) to the AiServer automatically.
- *
- * Returns `{ handled: true, reply? }` for AI events, or `null` for
- * unrecognized events. When `reply` is present, return it from onMessage
- * so the WebsocketServer framework sends it back to the requesting client.
- *
- * Usage in a WebsocketServer subclass:
- *   const ai = aiProcessing(db, { ... });
- *   const aiMessageHandler = createAiMessageHandler(ai);
- *
- *   super({
- *     onMessage: (msg, session, server) => {
- *       const result = aiMessageHandler(msg, session);
- *       if (result) return result.reply;
- *
- *       // Handle other messages...
- *     },
- *   }, ctx, env);
- *
- * Pass the session: resume and cancel are only allowed for the user who
- * started the stream (`session.meta.user_id`), so without it they are
- * refused for every stream that has an owner.
- */
-export function createAiMessageHandler(ai: AiServer) {
-	return (
-		msg: { event: string; [key: string]: unknown },
-		session?: AiMessageSession,
-	): AiMessageHandlerResult => {
-		const user_id = session?.meta?.user_id ?? null;
-		try {
-			switch (msg.event) {
-				case 'ai:stream:resume': {
-					if (typeof msg.stream_id === 'string' && typeof msg.last_offset === 'number') {
-						const replay = ai.resumeStream(msg.stream_id, msg.last_offset, user_id);
-						return { handled: true, reply: replay ?? undefined };
-					}
-					return { handled: true };
-				}
-				case 'ai:stream:cancel': {
-					if (typeof msg.stream_id === 'string') {
-						ai.cancelStream(msg.stream_id, user_id);
-					}
-					return { handled: true };
-				}
-				default:
-					return null;
-			}
-		} catch (error: unknown) {
-			const err = DelightError.from(error);
-			return {
-				handled: true,
-				reply: { event: 'error', message: err.message, status: err.status },
-			};
-		}
-	};
 }
