@@ -1,5 +1,14 @@
 # @delightstack/components
 
+## 3.0.1
+
+### Patch Changes
+
+- 7903c81: A Carousel narrower than the window now fits a wide photo inside its own box instead of cropping it, because its slides measure themselves rather than the window.
+- 7903c81: A Carousel no longer shows a thin line of the next or previous slide at its edges when its box sits at a fractional pixel position. At rest only the active slide is drawn; the neighbors still show while you drag, while a slide or fade transition runs, and while the slides spring back after a short drag. Known limit: with `animation="zoom"` (the Gallery slideshow) the neighbors stay drawn, so the line can still show there.
+- 7903c81: A Carousel given new items and a new `slide` at the same time now shows that slide instead of jumping to the last item when the new list is shorter than the old position.
+- 471eafd: Modal: a button in the header's end sits as far from the panel's side as from its top.
+
 ## 3.0.0
 
 ### Major Changes
