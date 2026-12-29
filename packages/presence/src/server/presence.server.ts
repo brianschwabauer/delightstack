@@ -139,6 +139,7 @@ export function createPresenceServer<
 			// the snapshot is empty but this connection's peers are still on
 			// every client's screen.
 			const prefix = `${session.ws_session_id}:`;
+			// oxlint-disable-next-line no-useless-spread -- the loop deletes from `snapshot`, so it walks a copy
 			for (const presence_id of [...snapshot.keys()]) {
 				if (presence_id.startsWith(prefix)) snapshot.delete(presence_id);
 			}

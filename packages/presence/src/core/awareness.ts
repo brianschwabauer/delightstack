@@ -86,6 +86,7 @@ export function removeSession(
 ): boolean {
 	const prefix = `${ws_session_id}:`;
 	let removed = false;
+	// oxlint-disable-next-line no-useless-spread -- the loop deletes from `peers`, so it walks a copy
 	for (const id of [...peers.keys()]) {
 		if (id.startsWith(prefix)) removed = peers.delete(id) || removed;
 	}

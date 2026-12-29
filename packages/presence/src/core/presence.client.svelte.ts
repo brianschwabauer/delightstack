@@ -1,4 +1,5 @@
 import { generateID } from '@delightstack/utilities';
+import { untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import type {
 	PresenceTransport,
@@ -230,84 +231,99 @@ export class PresenceClient {
 	/** Subscribe to the transport, announce presence, and start activity tracking. */
 	start(): void {
 		if (this.#started) return;
-		this.#started = true;
-		this.#page = this.#resolvePage();
+		// Apps call start() inside an `$effect`. Untracked, so the reactive reads
+		// below (the connection, the page, and the user and state that announce()
+		// sends) don't become that effect's dependencies; otherwise every cursor
+		// move or reconnect would run destroy() and start() again.
+		untrack(() => {
+			this.#started = true;
+			this.#page = this.#resolvePage();
 
-		this.#unsub = this.#transport.on((message) => this.#onMessage(message));
+			this.#unsub = this.#transport.on((message) => this.#onMessage(message));
 
-		// React to local identity changes: re-announce on sign-in / org switch /
-		// profile change, withdraw presence on sign-out. The first run is skipped —
-		// the explicit announce below covers startup.
-		let first = true;
-		let had_user = false;
-		this.#effect_cleanup = $effect.root(() => {
-			$effect(() => {
-				const user = this.#self_user;
-				if (first) {
-					first = false;
+			// React to local identity changes: re-announce on sign-in / org switch /
+			// profile change, withdraw presence on sign-out. The first run is skipped —
+			// the explicit announce below covers startup.
+			let first = true;
+			let had_user = false;
+			this.#effect_cleanup = $effect.root(() => {
+				$effect(() => {
+					const user = this.#self_user;
+					if (first) {
+						first = false;
+						had_user = !!user;
+						return;
+					}
+					if (this.#started) {
+						// Untracked: the update reads the local state and page, which would
+						// make every cursor move re-run this and send at once, unthrottled
+						if (user) untrack(() => this.#scheduleUpdate(true));
+						else if (had_user) this.#leave(); // signed out: don't linger until TTL
+					}
 					had_user = !!user;
-					return;
-				}
-				if (this.#started) {
-					if (user) this.#scheduleUpdate(true);
-					else if (had_user) this.#leave(); // signed out: don't linger until TTL
-				}
-				had_user = !!user;
+				});
 			});
+
+			this.#prune_timer = setInterval(
+				() => {
+					if (pruneStale(this.#peers, Date.now(), this.#ttl_ms).length > 0)
+						this.#notify();
+				},
+				Math.min(this.#ttl_ms, 10_000),
+			);
+
+			// Heartbeat: re-announce periodically so peers keep us in their roster even
+			// when we're not moving the cursor or changing state. Without this, a quiet
+			// but connected user is TTL-pruned and flickers in and out everywhere.
+			this.#heartbeat_timer = setInterval(() => {
+				if (this.#started && this.#self_user) this.#scheduleUpdate(true);
+			}, this.#heartbeat_ms);
+
+			// Announce ourselves and ask the room/server for the current snapshot.
+			// Immediately when the transport is already connected; otherwise on its
+			// connected edge — start() usually runs while the socket is still
+			// handshaking, and an announce sent before the connect is dropped by the
+			// adapter. The edge watcher also re-announces after every reconnect, so a
+			// network blip can't leave us invisible until the next heartbeat.
+			const announce = () => {
+				this.#scheduleUpdate(true);
+				this.#transport.send({
+					event: 'presence:request',
+					presence_id: this.presence_id,
+				});
+			};
+			let was_connected = this.#transport.connected;
+			if (was_connected) announce();
+			this.#connect_effect_cleanup = $effect.root(() => {
+				$effect(() => {
+					const connected = this.#transport.connected;
+					// Untracked for the same reason: only the connection drives this
+					if (connected && !was_connected && this.#started) untrack(announce);
+					was_connected = connected;
+				});
+			});
+
+			if (typeof window !== 'undefined') {
+				window.addEventListener('pointermove', this.#activity, { passive: true });
+				window.addEventListener('keydown', this.#activity);
+				// `pagehide` fires on bfcache/mobile navigations where `beforeunload`
+				// doesn't; both withdraw our presence promptly on the way out.
+				window.addEventListener('beforeunload', this.#leave);
+				window.addEventListener('pagehide', this.#leave);
+			}
+			if (typeof document !== 'undefined') {
+				document.addEventListener('visibilitychange', this.#visibility);
+			}
+			this.#resetIdleTimer();
 		});
-
-		this.#prune_timer = setInterval(
-			() => {
-				if (pruneStale(this.#peers, Date.now(), this.#ttl_ms).length > 0) this.#notify();
-			},
-			Math.min(this.#ttl_ms, 10_000),
-		);
-
-		// Heartbeat: re-announce periodically so peers keep us in their roster even
-		// when we're not moving the cursor or changing state. Without this, a quiet
-		// but connected user is TTL-pruned and flickers in and out everywhere.
-		this.#heartbeat_timer = setInterval(() => {
-			if (this.#started && this.#self_user) this.#scheduleUpdate(true);
-		}, this.#heartbeat_ms);
-
-		// Announce ourselves and ask the room/server for the current snapshot.
-		// Immediately when the transport is already connected; otherwise on its
-		// connected edge — start() usually runs while the socket is still
-		// handshaking, and an announce sent before the connect is dropped by the
-		// adapter. The edge watcher also re-announces after every reconnect, so a
-		// network blip can't leave us invisible until the next heartbeat.
-		const announce = () => {
-			this.#scheduleUpdate(true);
-			this.#transport.send({
-				event: 'presence:request',
-				presence_id: this.presence_id,
-			});
-		};
-		let was_connected = this.#transport.connected;
-		if (was_connected) announce();
-		this.#connect_effect_cleanup = $effect.root(() => {
-			$effect(() => {
-				const connected = this.#transport.connected;
-				if (connected && !was_connected && this.#started) announce();
-				was_connected = connected;
-			});
-		});
-
-		if (typeof window !== 'undefined') {
-			window.addEventListener('pointermove', this.#activity, { passive: true });
-			window.addEventListener('keydown', this.#activity);
-			// `pagehide` fires on bfcache/mobile navigations where `beforeunload`
-			// doesn't; both withdraw our presence promptly on the way out.
-			window.addEventListener('beforeunload', this.#leave);
-			window.addEventListener('pagehide', this.#leave);
-		}
-		if (typeof document !== 'undefined') {
-			document.addEventListener('visibilitychange', this.#visibility);
-		}
-		this.#resetIdleTimer();
 	}
 
-	/** Tear everything down: announce departure, drop listeners and timers. */
+	/**
+	 * Announce departure, unsubscribe from the transport, clear peers, and stop
+	 * timers and window listeners. `onReaction` and `onChange` subscriptions stay:
+	 * the components that registered them unsubscribe themselves, and they keep
+	 * working across a later start().
+	 */
 	destroy(): void {
 		this.#leave();
 		this.#unsub?.();
@@ -330,8 +346,6 @@ export class PresenceClient {
 			document.removeEventListener('visibilitychange', this.#visibility);
 		}
 		this.#peers.clear();
-		this.#reaction_listeners.clear();
-		this.#change_listeners.clear();
 		this.#started = false;
 	}
 
