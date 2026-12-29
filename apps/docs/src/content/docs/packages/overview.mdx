@@ -6,8 +6,9 @@ description: DelightStack's edge-native backend packages for Cloudflare Workers 
 import { Card, CardGrid, LinkCard, Aside } from '@astrojs/starlight/components';
 
 DelightStack's **backend packages** are for building full-stack apps on **Cloudflare Workers**.
-Each package is edge-native, built on **Durable Objects**, and designed to work together — but
-every one of them stands on its own.
+Each one is edge-native, built on **Durable Objects**, and designed to work together — but
+every one of them stands on its own. Two **shared libraries**, `diff` and `utilities`, need no
+Durable Objects and run anywhere.
 
 <Aside type="note">
 The backend packages are a separate product from the [component library](/getting-started/introduction/).
@@ -21,15 +22,24 @@ You can use the components without the backend, the backend without the componen
 	<LinkCard title="@delightstack/database" href="/packages/database/" description="Type-safe reactive SQLite on Durable Objects, with a built-in full-text + vector search engine, dependency-free schema validation, and automatic migrations." />
 	<LinkCard title="@delightstack/websocket" href="/packages/websocket/" description="Room-scoped realtime with reactive presence, typed events, hibernation, and live database sync." />
 	<LinkCard title="@delightstack/presence" href="/packages/presence/" description="Live cursors, online roster, cursor chat, reactions, and field presence — on a swappable transport and identity." />
+	<LinkCard title="@delightstack/crdt" href="/packages/crdt/" description="Collaborative documents on Durable Objects: a Loro CRDT with an op log, offline-first client, checkpoints, time travel, and a ProseMirror binding." />
 	<LinkCard title="@delightstack/ai" href="/packages/ai/" description="Chat completions, resumable streaming over WebSocket, and async vector embeddings via Cloudflare AI Gateway." />
+	<LinkCard title="@delightstack/mcp" href="/packages/mcp/" description="A Model Context Protocol server for Workers: Streamable HTTP transport, validated tools, and an OAuth 2.1 provider." />
 	<LinkCard title="@delightstack/stripe" href="/packages/stripe/" description="Stripe billing — products, subscriptions, metered usage, webhooks, and subscription guards." />
 	<LinkCard title="@delightstack/images" href="/packages/images/" description="Image processing via Cloudflare Containers — variants, ThumbHash, EXIF, color extraction, and face-aware crops." />
 	<LinkCard title="@delightstack/rate-limiter" href="/packages/rate-limiter/" description="Token-bucket rate limiting as a Durable Object, with zero runtime dependencies." />
 </CardGrid>
 
+## Shared libraries
+
+<CardGrid>
+	<LinkCard title="@delightstack/diff" href="/packages/diff/" description="Zero-dependency word and line diffs, plus a key-based structural diff that detects moves." />
+	<LinkCard title="@delightstack/utilities" href="/packages/utilities/" description="DelightError, sortable IDs, fractional sort keys, formatting, and Svelte 5 attachments, shared across the stack." />
+</CardGrid>
+
 ## What they share
 
-- **Durable Objects everywhere.** Each package's server lives in a Durable Object, giving you a
+- **Durable Objects everywhere.** Each backend package's server lives in a Durable Object, giving you a
   **single-writer model** — one instance handles all writes for a given key, so there are no race
   conditions. SQLite provides durable, transactional storage inside the DO.
 - **Edge-native.** No external database, queue, or cache to provision. Everything runs on
@@ -39,7 +49,8 @@ You can use the components without the backend, the backend without the componen
 - **SvelteKit handles.** Most packages expose a `create*Handle()` that plugs into SvelteKit's
   `handle` hook, wiring API routes, auth, and CSRF for you.
 - **`DelightError` for errors.** Every package throws the single `DelightError` class from
-  `@delightstack/utilities` for consistent, serializable error responses.
+  `@delightstack/utilities` for consistent, serializable error responses. The zero-dependency
+  `diff` package throws a `DiffError` with the same shape.
 
 ## Not drop-in libraries — infrastructure
 

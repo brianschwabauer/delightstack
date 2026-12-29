@@ -57,7 +57,9 @@
 		type="color"
 		label="Primary"
 		value={theme.prefs.colors.primary ?? theme.defaults.primary ?? '#000000'}
-		oninput={(e: { value: string }) => theme.setColor('primary', e.value)} />
+		oninput={({ value }) => {
+			if (typeof value === 'string') theme.setColor('primary', value);
+		}} />
 	<div class="presets" role="group" aria-label="Preset themes">
 		{#each PRESETS as preset (preset.name)}
 			<button
@@ -131,7 +133,9 @@
 						value={theme.prefs.colors[token.key] ??
 							theme.defaults[token.key] ??
 							'#000000'}
-						oninput={(e: { value: string }) => theme.setColor(token.key, e.value)} />
+						oninput={({ value }) => {
+							if (typeof value === 'string') theme.setColor(token.key, value);
+						}} />
 				{/each}
 			</div>
 		</div>

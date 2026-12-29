@@ -21,6 +21,15 @@
 				collapsed: boolean;
 				badge?: SidebarBadge;
 		  };
+
+	/** What each tree node carries. Declared here so the snippet below can name it. */
+	interface NodeData {
+		href?: string;
+		isCurrent?: boolean;
+		badge?: SidebarBadge;
+		group?: boolean;
+		collapsed?: boolean;
+	}
 </script>
 
 <script lang="ts">
@@ -37,14 +46,6 @@
 	 */
 	const STORAGE_KEY = 'ds-sidebar-state';
 	const SCROLLER_ID = 'starlight__sidebar';
-
-	interface NodeData {
-		href?: string;
-		isCurrent?: boolean;
-		badge?: SidebarBadge;
-		group?: boolean;
-		collapsed?: boolean;
-	}
 
 	let { entries = [] as SidebarEntry[] } = $props();
 

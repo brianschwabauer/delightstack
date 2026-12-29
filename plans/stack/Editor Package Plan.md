@@ -1,5 +1,7 @@
 # @delightstack/editor — Rich Text / Block Editor Package
 
+Shipped as v1. Collaboration differs from this plan: it uses Loro through `@delightstack/crdt/prosemirror`, not prosemirror-collab.
+
 ## Context
 
 Many of Brian's apps need rich text editing. Rather than adopting tiptap/lexical/blocknote, we build it "the delightstack way": a Svelte 5 block editor on **raw ProseMirror**, with delightful UX (magnetic resize, drop animations, optimistic uploads), simple DX (one `BlockSpec` object registers a block everywhere), and clean seams for the delightstack backend packages (images, ai, websocket/presence, database) — all of which stay **optional**.

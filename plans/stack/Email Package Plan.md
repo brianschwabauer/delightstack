@@ -1,5 +1,7 @@
 # @delightstack/email — Design Spec
 
+Status: not started
+
 ## Status check (2026-12-16)
 
 Not built yet. Eight apps send email, in four ways:

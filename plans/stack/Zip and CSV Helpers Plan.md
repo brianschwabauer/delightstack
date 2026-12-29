@@ -1,5 +1,7 @@
 # Zip and CSV helpers (utilities) — Design Spec
 
+Status: not started
+
 ## Why
 
 Apps have written four zip writers, one zip reader and two CSV parsers, and

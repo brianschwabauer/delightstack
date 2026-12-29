@@ -1,5 +1,7 @@
 # @delightstack/jobs — Design Spec
 
+Status: not started
+
 ## Status check (2026-12-16)
 
 Not built yet. What the apps do instead:

@@ -1,5 +1,7 @@
 # New Packages — Overview
 
+Status: not started
+
 Four packages close the infrastructure gaps that keep delightstack from being a
 complete product-building stack. Each has its own self-contained design spec:
 

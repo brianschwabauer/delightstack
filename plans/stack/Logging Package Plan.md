@@ -1,5 +1,7 @@
 # @delightstack/logging — Design Spec
 
+Status: not started
+
 ## Status check (2026-12-16)
 
 Not built yet. Four apps set up Sentry on their own, with the official SDKs:

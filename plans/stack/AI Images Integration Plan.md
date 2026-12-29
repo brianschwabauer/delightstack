@@ -1,5 +1,7 @@
 # AI × Images × Database Integration — Design Spec
 
+Status: not started
+
 ## Why this exists
 
 The stack already has three pieces that are individually strong but never talk

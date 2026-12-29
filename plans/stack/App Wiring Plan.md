@@ -1,5 +1,7 @@
 # App wiring — Design Spec
 
+Status: not started
+
 ## Why
 
 Every delightstack app writes the same server setup by hand. Seven apps have a

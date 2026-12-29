@@ -21,7 +21,7 @@ processing, billing, and AI — designed to work together, usable on their own.
 | [`@delightstack/presence`](packages/presence) | Online roster, live cursors, cursor chat, reactions, and field presence for Svelte 5 |
 | [`@delightstack/crdt`](packages/crdt) | Collaborative document storage on Durable Objects — a Loro CRDT with an op log, checkpoints, and time travel |
 | [`@delightstack/diff`](packages/diff) | Zero-dependency word, line, and structural diffing with move detection |
-| [`@delightstack/rate-limiter`](packages/rate-limiter) | Sliding-window rate limiting (Durable Objects) |
+| [`@delightstack/rate-limiter`](packages/rate-limiter) | Token-bucket rate limiting (Durable Objects) |
 | [`@delightstack/images`](packages/images) | Image processing via Cloudflare Containers + Sharp |
 | [`@delightstack/ai`](packages/ai) | Embeddings, AI Gateway, and a reactive streaming client |
 | [`@delightstack/stripe`](packages/stripe) | Stripe billing, metered usage, webhooks |
@@ -42,7 +42,8 @@ custom properties shipped by `@delightstack/styles` — install it alongside the
 it once at the root of your app (`import '@delightstack/styles';`).
 
 All packages are published as ESM and target `moduleResolution: "bundler"` (SvelteKit, Vite, and
-Wrangler all use this). Svelte 5 is an optional peer dependency for packages with reactive clients.
+Wrangler all use this). Svelte 5 is an optional peer dependency for packages with reactive clients,
+and a required one for `components` and `utilities`.
 
 ## AI coding agents
 
@@ -61,6 +62,7 @@ See the [AI Agents guide](https://docs.thedelight.co/guides/ai-agents/) for deta
 
 Every package uses `DelightError` from `@delightstack/utilities` as the single operational error
 class. Never throw plain objects, `new Error()`, or other custom error classes for operational errors.
+The one exception is the zero-dependency `diff`, whose `DiffError` has the same shape.
 
 ```ts
 import { DelightError } from '@delightstack/utilities';

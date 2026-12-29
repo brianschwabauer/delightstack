@@ -1,5 +1,7 @@
 # @delightstack/support — Design Spec
 
+Status: not started
+
 ## Why
 
 Two apps run the same support system as separate copies:

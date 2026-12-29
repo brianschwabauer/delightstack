@@ -1,5 +1,7 @@
 # create-delightstack — Design Spec
 
+Status: not started
+
 ## Why this package exists
 
 Delightstack's biggest adoption problem isn't capability — it's the first two

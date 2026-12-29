@@ -1069,7 +1069,7 @@
   import { Button, Modal } from '@delightstack/components';
 
   let open = $state(false);
-</script>
+<\/script>
 
 <Button onclick={() => open = true}>
   Open Settings

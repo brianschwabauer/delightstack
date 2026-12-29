@@ -105,9 +105,11 @@ everything runs on Cloudflare's network, close to your users.
 
 <CardGrid>
 	<LinkCard title="Auth" href="/packages/auth/" description="JWT sessions, Argon2id, OAuth, magic links, multi-org, invitations, and SvelteKit route guards." />
-	<LinkCard title="Database" href="/packages/database/" description="Type-safe reactive SQLite with full-text + vector search, Zod validation, and automatic migrations." />
+	<LinkCard title="Database" href="/packages/database/" description="Type-safe reactive SQLite with full-text + vector search, dependency-free schema validation, and automatic migrations." />
 	<LinkCard title="Realtime" href="/packages/websocket/" description="Room-scoped WebSockets with reactive presence, typed events, and live database sync." />
+	<LinkCard title="CRDT" href="/packages/crdt/" description="Collaborative documents with an offline-first client, checkpoints, time travel, and a ProseMirror binding." />
 	<LinkCard title="AI" href="/packages/ai/" description="Chat completions, resumable streaming, and vector embeddings via Cloudflare AI Gateway." />
+	<LinkCard title="MCP" href="/packages/mcp/" description="A Model Context Protocol server with a Streamable HTTP transport, validated tools, and an OAuth 2.1 provider." />
 	<LinkCard title="Billing" href="/packages/stripe/" description="Stripe subscriptions, metered usage, webhooks, and subscription guards." />
 	<LinkCard title="Images" href="/packages/images/" description="Variants, ThumbHash, EXIF, color extraction, and face-aware crops via Cloudflare Containers." />
 	<LinkCard title="Rate Limiter" href="/packages/rate-limiter/" description="Token-bucket rate limiting as a Durable Object, with zero runtime dependencies." />
@@ -116,6 +118,13 @@ everything runs on Cloudflare's network, close to your users.
 Most packages ship a **reactive Svelte 5 client** (`$state`/`$derived` with optimistic updates) and
 a `create*Handle()` that plugs straight into SvelteKit's `handle` hook. The
 [Architecture](/getting-started/architecture/) page explains how the pieces are wired together.
+
+## Shared libraries
+
+<CardGrid>
+	<LinkCard title="Diff" href="/packages/diff/" description="Zero-dependency word and line diffs, plus a key-based structural diff that detects moves." />
+	<LinkCard title="Utilities" href="/packages/utilities/" description="DelightError, sortable IDs, fractional sort keys, formatting, and Svelte 5 attachments." />
+</CardGrid>
 
 ## Next steps
 

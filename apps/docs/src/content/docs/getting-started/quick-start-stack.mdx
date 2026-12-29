@@ -61,14 +61,35 @@ A typical request flow:
 ```typescript
 // hooks.server.ts (simplified)
 import { sequence } from '@sveltejs/kit/hooks';
-import { createAuthHandle } from '@delightstack/auth/server';
+import { createAuthHandle, type AuthServer } from '@delightstack/auth/server';
 import { createWebsocketHandle } from '@delightstack/websocket/server';
+import { createDatabaseHandle } from '@delightstack/database/server';
+import { createAiHandle } from '@delightstack/ai/server';
 
-const auth = createAuthHandle({ config: authConfig, getDb: (e) => e.platform.env.AUTH });
-const ws = createWebsocketHandle({ getServer: (e) => e.platform.env.WS });
+const auth = createAuthHandle({
+	config: authConfig,
+	getAuthServer: (event) =>
+		event.platform.env.AUTH.get(event.platform.env.AUTH.idFromName('main')) as unknown as AuthServer,
+});
+const ws = createWebsocketHandle({
+	getWebsocket: (event, session_meta) =>
+		event.platform.env.WS.get(event.platform.env.WS.idFromName(session_meta.room!)),
+});
+// requireAuth (on by default) answers 401 to reads and writes without a session
+const db = createDatabaseHandle({ getDatabase: (event) => event.locals.db, tables });
+// models is required: a request for any other model answers 400
+const ai = createAiHandle({
+	getAi: (event) => event.locals.db?.ai,
+	authorize: (event) => !!event.locals.session,
+	models: ['@cf/meta/llama-3.1-8b-instruct'],
+});
 
-export const handle = sequence(auth, ws, appHandle);
+export const handle = sequence(auth, appHandle, ws, db, ai);
 ```
+
+If your auth config sends emails (magic links, verification, password reset), set
+`email.link_paths` to the app page each kind of email links to. See
+[Auth](/packages/auth/).
 
 ## Deploying
 

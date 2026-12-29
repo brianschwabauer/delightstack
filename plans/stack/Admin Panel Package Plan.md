@@ -1,5 +1,7 @@
 # @delightstack/admin — Design Spec
 
+Status: not started
+
 ## Why this package exists
 
 Every product eventually needs a back-office: someone has to answer "why can't
