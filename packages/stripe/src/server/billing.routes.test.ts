@@ -631,6 +631,7 @@ describe('one-time plans (no interval)', () => {
 
 	beforeEach(() => {
 		stripe_mock.prices.list.mockResolvedValue({ data: [{ id: 'price_1' }] });
+		stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
 		stripe_mock.checkout.sessions.create.mockResolvedValue({
 			client_secret: 'cs_test',
 		});
@@ -1079,6 +1080,149 @@ describe('org scope without an org', () => {
 				handleBillingRoute(event, config, path, 'POST', {}),
 			).rejects.toMatchObject({ status: 400 });
 			expect(stripe_mock.customers.create).not.toHaveBeenCalled();
+		});
+	}
+});
+
+describe('new subscriptions: duplicates, trials and archived plans', () => {
+	const trial_config = defineBillingConfig({
+		secret_key: 'sk_test_routes',
+		publishable_key: 'pk_test_routes',
+		app_url: 'https://app.test',
+		plans: [
+			{
+				id: 'pro',
+				name: 'Pro',
+				lookup_key: 'pro_monthly',
+				amount: 999,
+				interval: 'month',
+				trial_days: 14,
+			},
+			{
+				id: 'team',
+				name: 'Team',
+				lookup_key: 'team_monthly',
+				amount: 2999,
+				interval: 'month',
+			},
+			{
+				id: 'legacy',
+				name: 'Legacy',
+				lookup_key: 'legacy_monthly',
+				amount: 499,
+				interval: 'month',
+				archived: true,
+			},
+		],
+	});
+
+	function sub(status: string) {
+		return {
+			id: `sub_${status}`,
+			status,
+			created: 1000,
+			items: {
+				data: [{ id: 'si_1', price: { product: { metadata: { plan_id: 'pro' } } } }],
+			},
+			current_period_start: 1000,
+			current_period_end: 2000,
+			cancel_at: null,
+			canceled_at: null,
+			trial_start: null,
+			trial_end: null,
+		};
+	}
+
+	beforeEach(() => {
+		stripe_mock.prices.list.mockResolvedValue({ data: [{ id: 'price_1' }] });
+		stripe_mock.subscriptions.create.mockResolvedValue({
+			id: 'sub_new',
+			status: 'active',
+		});
+		stripe_mock.checkout.sessions.create.mockResolvedValue({ client_secret: 'cs_test' });
+	});
+
+	function post(path: '/subscription' | '/checkout', plan_id: string) {
+		const event = makeEvent({
+			method: 'POST',
+			path,
+			body: { plan_id },
+			locals: baseLocals(),
+		});
+		return handleBillingRoute(event, trial_config, path, 'POST', {});
+	}
+
+	for (const status of ['active', 'trialing', 'past_due']) {
+		it(`refuses checkout for a recurring plan when the customer has a ${status} subscription`, async () => {
+			stripe_mock.subscriptions.list.mockResolvedValue({
+				data: [sub(status)],
+				has_more: false,
+			});
+
+			await expect(post('/checkout', 'team')).rejects.toMatchObject({ status: 409 });
+			expect(stripe_mock.subscriptions.list).toHaveBeenCalledWith(
+				expect.objectContaining({ customer: 'cus_me', status: 'all' }),
+			);
+			expect(stripe_mock.checkout.sessions.create).not.toHaveBeenCalled();
+		});
+	}
+
+	it('creates the checkout session when the only prior subscription is canceled', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({
+			data: [sub('canceled')],
+			has_more: false,
+		});
+
+		const response = await post('/checkout', 'team');
+
+		expect(response.status).toBe(200);
+		expect(stripe_mock.checkout.sessions.create).toHaveBeenCalledWith(
+			expect.objectContaining({ mode: 'subscription' }),
+		);
+	});
+
+	it('gives a new customer the trial on checkout and on POST /subscription', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+
+		await post('/checkout', 'pro');
+		await post('/subscription', 'pro');
+
+		expect(stripe_mock.checkout.sessions.create).toHaveBeenCalledWith(
+			expect.objectContaining({ subscription_data: { trial_period_days: 14 } }),
+		);
+		expect(stripe_mock.subscriptions.create).toHaveBeenCalledWith(
+			expect.objectContaining({ trial_period_days: 14 }),
+			expect.anything(),
+		);
+	});
+
+	it('gives no second trial to a customer with a canceled subscription', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({
+			data: [sub('canceled')],
+			has_more: false,
+		});
+
+		await post('/checkout', 'pro');
+		await post('/subscription', 'pro');
+
+		const checkout_args = stripe_mock.checkout.sessions.create.mock
+			.calls[0]![0] as Record<string, unknown>;
+		expect(checkout_args.subscription_data).toBeUndefined();
+		const create_args = stripe_mock.subscriptions.create.mock.calls[0]![0] as Record<
+			string,
+			unknown
+		>;
+		expect(create_args.trial_period_days).toBeUndefined();
+	});
+
+	for (const path of ['/subscription', '/checkout'] as const) {
+		it(`POST ${path} refuses an archived plan`, async () => {
+			stripe_mock.subscriptions.list.mockResolvedValue({ data: [], has_more: false });
+
+			await expect(post(path, 'legacy')).rejects.toMatchObject({ status: 400 });
+			expect(stripe_mock.customers.create).not.toHaveBeenCalled();
+			expect(stripe_mock.subscriptions.create).not.toHaveBeenCalled();
+			expect(stripe_mock.checkout.sessions.create).not.toHaveBeenCalled();
 		});
 	}
 });

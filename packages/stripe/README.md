@@ -6,7 +6,7 @@ subscription guards. Part of the [Delightstack](https://thedelight.co).
 ## Install
 
 ```bash
-pnpm add @delightstack/stripe stripe
+pnpm add @delightstack/stripe
 ```
 
 ## Entry points
@@ -68,7 +68,13 @@ defineBillingConfig({
 
 A customer with an `active`, `trialing` or `past_due` subscription is switched to the new plan
 rather than given a second subscription. New subscriptions are created with an idempotency key, so
-a double submit returns the same subscription.
+a double submit returns the same subscription. `POST /checkout` for a recurring plan returns 409
+for such a customer, since Checkout can only start a new subscription; switch plans with
+`POST /subscription` instead.
+
+A plan's `trial_days` apply only to a customer's first subscription: a customer who has had any
+subscription before, canceled ones included, gets no trial on either route. Both routes return 400
+for an `archived` plan.
 
 ## Checkout options
 

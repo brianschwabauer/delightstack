@@ -24,8 +24,10 @@ const REQUIRED_EVENTS: Stripe.WebhookEndpointCreateParams.EnabledEvent[] = [
  * Called automatically on the first webhook request in dev mode when
  * webhook_secret is not provided (never outside dev mode).
  *
- * In dev mode: deletes any existing webhook with the same URL and creates a fresh one.
- * In production: warns that webhook_secret should be configured.
+ * Deletes any existing webhook with the same URL and creates a fresh one. Called
+ * directly outside dev mode, it throws `billing/webhook_secret_missing` when an
+ * endpoint with this URL already exists, since that endpoint's secret cannot be
+ * read back from Stripe.
  *
  * Returns the webhook signing secret.
  */

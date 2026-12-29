@@ -411,6 +411,7 @@ export async function handleBillingRoute(
 
 			const plan = config.plans?.find((p) => p.id === plan_id);
 			if (!plan) throw DelightError.badRequest(`Unknown plan: ${plan_id}`);
+			if (plan.archived) throw DelightError.badRequest(`Plan is archived: ${plan_id}`);
 
 			// Clients may only apply coupons the app lists in allowed_coupons
 			let coupon: string | undefined;
@@ -467,6 +468,10 @@ export async function handleBillingRoute(
 					}),
 				);
 			} else {
+				// The list above covers every status, so an empty one means the
+				// customer never had a subscription: a trial is granted once.
+				const trial_days = subs.data.length === 0 ? plan.trial_days : undefined;
+
 				// Create new subscription. The idempotency key makes a double submit
 				// return the same subscription instead of creating a second one. It
 				// covers every client-chosen parameter, since Stripe rejects a reused
@@ -491,7 +496,7 @@ export async function handleBillingRoute(
 							customer: customer_id,
 							items: [{ price: price.id }],
 							...(payment_method_id ? { default_payment_method: payment_method_id } : {}),
-							...(plan.trial_days ? { trial_period_days: plan.trial_days } : {}),
+							...(trial_days ? { trial_period_days: trial_days } : {}),
 							...(coupon ? { coupon } : {}),
 						},
 						{ idempotencyKey: idempotency_key },
@@ -673,6 +678,7 @@ export async function handleBillingRoute(
 
 			const plan = config.plans?.find((p) => p.id === plan_id);
 			if (!plan) throw DelightError.badRequest(`Unknown plan: ${plan_id}`);
+			if (plan.archived) throw DelightError.badRequest(`Plan is archived: ${plan_id}`);
 
 			// Validate the user-provided return_url (open-redirect protection)
 			// before making any Stripe calls
@@ -694,6 +700,32 @@ export async function handleBillingRoute(
 			// Plans without an interval are one-time purchases (`mode: 'payment'`).
 			// plan_id metadata lets the webhook resolve the plan for onOneTimePurchase.
 			const one_time = !plan.interval;
+
+			// Checkout always starts a new subscription, so a customer who already
+			// has a live one must switch plans through POST /subscription instead of
+			// being billed for both. An empty list (every status) also means the
+			// customer never had a subscription: a trial is granted once.
+			let trial_days: number | undefined;
+			if (!one_time) {
+				const subs = await stripeCall(() =>
+					stripe.subscriptions.list({
+						customer: customer_id,
+						status: 'all',
+						limit: 100,
+					}),
+				);
+				const existing = subs.data.find((s) =>
+					['active', 'trialing', 'past_due'].includes(s.status),
+				);
+				if (existing) {
+					throw new DelightError({
+						message: 'This customer already has a subscription; change its plan instead',
+						status: 409,
+					});
+				}
+				if (subs.data.length === 0) trial_days = plan.trial_days;
+			}
+
 			const extra =
 				typeof config.checkout_options === 'function'
 					? config.checkout_options(plan)
@@ -709,10 +741,10 @@ export async function handleBillingRoute(
 					metadata: { plan_id: plan.id },
 					...(one_time
 						? { invoice_creation: { enabled: true } }
-						: plan.trial_days
+						: trial_days
 							? {
 									subscription_data: {
-										trial_period_days: plan.trial_days,
+										trial_period_days: trial_days,
 									},
 								}
 							: {}),

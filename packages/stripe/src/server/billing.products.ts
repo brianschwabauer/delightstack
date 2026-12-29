@@ -126,6 +126,7 @@ export async function syncMeters(config: ResolvedBillingConfig): Promise<void> {
 					display_name: meter.display_name,
 					event_name: meter.event_name,
 					default_aggregation: {
+						// Stripe accepts 'last', but the SDK's types only list 'sum' and 'count'
 						formula: meter.aggregation as 'sum' | 'count',
 					},
 					customer_mapping: {

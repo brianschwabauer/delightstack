@@ -57,7 +57,7 @@ export interface MeterDefinition {
 	/** Event name used in meter event API */
 	event_name: string;
 	/** Aggregation formula */
-	aggregation: 'sum' | 'count' | 'max' | 'last';
+	aggregation: 'sum' | 'count' | 'last';
 	/** Value key in the event payload @default 'value' */
 	value_key?: string;
 }
