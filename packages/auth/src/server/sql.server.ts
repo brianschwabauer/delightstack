@@ -76,7 +76,7 @@ export type SqlEntityQueryWhereClause<
 				| 'IN'
 				| 'NOT IN';
 			/** The value to compare against */
-			value: any;
+			value: unknown;
 	  };
 
 /** Data in an object form used to make a string sqlite query */
@@ -309,7 +309,7 @@ export class SqlServer<Schema extends SqlDatabaseSchema = SqlDatabaseSchema> {
 		let where = ``;
 		let limit = ``;
 		let offset = ``;
-		const values: any[] = [];
+		const values: unknown[] = [];
 
 		// Select the appropriate columns
 		if (query?.select?.length) {
@@ -332,7 +332,7 @@ export class SqlServer<Schema extends SqlDatabaseSchema = SqlDatabaseSchema> {
 		if (query?.where) {
 			function buildWhereClause(
 				where: SqlEntityQuery<TableData>['where'],
-			): { clause: string; values: any[] } | undefined {
+			): { clause: string; values: unknown[] } | undefined {
 				if (!where) return;
 				if ('and' in where) {
 					const clauses = where.and.map(buildWhereClause).filter((v) => !!v);
@@ -484,7 +484,8 @@ export class SqlServer<Schema extends SqlDatabaseSchema = SqlDatabaseSchema> {
 				status: 400,
 			});
 		}
-		if (!(parsed as any)?.__safelyInterpretedSql__) {
+		// The marker is set at runtime only: SqlPreparedQuery's type leaves it out
+		if (!(parsed as { __safelyInterpretedSql__?: boolean }).__safelyInterpretedSql__) {
 			throw new DelightError({
 				message: "Must use the 'sql' tagged template literal to build SQL queries",
 				status: 400,
@@ -535,13 +536,20 @@ export class SqlServer<Schema extends SqlDatabaseSchema = SqlDatabaseSchema> {
 		return new Proxy(this, {
 			get(target, prop: keyof SqlServer<Schema>) {
 				if (typeof target[prop] === 'function') {
-					return (...args: any[]) => {
+					return (...args: unknown[]) => {
 						try {
-							return (target[prop] as any)(...args);
-						} catch (error: any) {
+							return (target[prop] as (...args: unknown[]) => unknown)(...args);
+						} catch (error: unknown) {
+							const thrown_status =
+								typeof error === 'object' && error !== null && 'status' in error
+									? error.status
+									: undefined;
 							throw new DelightError({
 								message,
-								status: status || error?.status || 500,
+								status:
+									status ||
+									(typeof thrown_status === 'number' ? thrown_status : 0) ||
+									500,
 								detail: error ? error.toString() : undefined,
 							});
 						}
@@ -553,12 +561,14 @@ export class SqlServer<Schema extends SqlDatabaseSchema = SqlDatabaseSchema> {
 	}
 
 	/** Formats the given data and returns a valid database value (for SQLite) */
-	private formatData(data: any): boolean | number | string | null | ArrayBuffer {
+	private formatData(
+		data: unknown,
+	): boolean | number | string | null | ArrayBuffer | Blob {
 		if (data === null || data === undefined) return null;
 		if (typeof data === 'number') return data;
 		if (typeof data === 'string') return data;
 		if (typeof data === 'boolean') return data;
-		if (data instanceof ArrayBuffer || data instanceof Blob) return data as any;
+		if (data instanceof ArrayBuffer || data instanceof Blob) return data;
 		if (data instanceof Date) return data.getTime();
 		if (typeof data === 'object') return JSON.stringify(data);
 		throw new DelightError({ message: `Invalid data type: ${typeof data}`, status: 400 });
@@ -567,22 +577,23 @@ export class SqlServer<Schema extends SqlDatabaseSchema = SqlDatabaseSchema> {
 	/** Executes the given query and writes better error messages than the default sqlite ones */
 	private exec<T extends Record<string, SqlStorageValue>>(
 		query: string,
-		...bindings: any[]
+		...bindings: unknown[]
 	): SqlStorageCursor<T> {
 		try {
 			const result = this.storage.sql.exec<T>(query, ...bindings);
 			return result;
-		} catch (error: any) {
+		} catch (error: unknown) {
+			const error_message = error instanceof Error ? error.message : undefined;
 			console.log(
 				'Database error while running query',
-				error?.message || 'Unknown error',
+				error_message || 'Unknown error',
 				'\n',
 				query.replace(/\t+/g, ''),
 			);
 			throw new DelightError({
 				message: 'Uh oh, a database error occurred. Please try again later.',
 				status: 500,
-				detail: error?.message || 'Unknown database error',
+				detail: error_message || 'Unknown database error',
 			});
 		}
 	}

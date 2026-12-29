@@ -229,12 +229,9 @@ export async function setPreferencesCookie(
 		return;
 	}
 	const value = await signState(data, secret, config.cookies.preferences_name);
-	cookies.set(config.cookies.preferences_name, value, {
-		path: config.cookies.path,
-		httpOnly: config.cookies.http_only,
-		secure: config.cookies.secure,
-		sameSite: config.cookies.same_site,
-	});
+	// Same attributes as serializePreferencesCookie, so the cookie lives as long
+	// whichever path wrote it
+	cookies.set(config.cookies.preferences_name, value, sessionCookieOptions(config));
 }
 
 /** Deletes the user preferences cookie */
@@ -282,12 +279,8 @@ export async function setOrgStateCookie(
 		return;
 	}
 	const value = await signState(data, secret, name);
-	cookies.set(name, value, {
-		path: config.cookies.path,
-		httpOnly: config.cookies.http_only,
-		secure: config.cookies.secure,
-		sameSite: config.cookies.same_site,
-	});
+	// Same attributes as serializeOrgStateCookie
+	cookies.set(name, value, sessionCookieOptions(config));
 }
 
 /** Deletes an org's state cookie */

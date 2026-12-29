@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import type { Cookies } from '@sveltejs/kit';
 import {
 	signState,
 	verifyState,
@@ -6,7 +7,11 @@ import {
 	serializeDeleteSessionCookie,
 	serializePreferencesCookie,
 	serializeOrgStateCookie,
+	setPreferencesCookie,
+	setOrgStateCookie,
 } from './cookies.js';
+
+type CookieSerializeOptions = Parameters<Cookies['set']>[2];
 
 // A valid hex-encoded HMAC-SHA256 secret (64 hex chars = 32 bytes)
 const SECRET = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2';
@@ -254,5 +259,71 @@ describe('serializing cookies for hand-built responses', () => {
 			'app-org-org_1=; Path=/; Max-Age=0',
 		);
 		expect(serializeDeleteSessionCookie(CONFIG)).toBe('app-session=; Path=/; Max-Age=0');
+	});
+});
+
+describe('cookies.set and the serializers write the same cookie', () => {
+	const CONFIG = {
+		cookies: {
+			session_name: 'app-session',
+			preferences_name: 'app-pref',
+			org_state_prefix: 'app-org-',
+			path: '/',
+			http_only: true,
+			secure: true,
+			same_site: 'lax',
+		},
+		session: { max_age: 86400 },
+	} as unknown as Parameters<typeof serializeSessionCookie>[0];
+
+	/** The attributes of a cookie written through SvelteKit's `cookies.set` */
+	function captureSet() {
+		const written: { name: string; value: string; attributes: string }[] = [];
+		const cookies = {
+			set: (name: string, value: string, opts: CookieSerializeOptions) => {
+				const parts: string[] = [];
+				if (opts.path) parts.push(`Path=${opts.path}`);
+				if (opts.maxAge) parts.push(`Max-Age=${opts.maxAge}`);
+				if (opts.httpOnly) parts.push('HttpOnly');
+				if (opts.secure) parts.push('Secure');
+				if (typeof opts.sameSite === 'string') {
+					parts.push(
+						`SameSite=${opts.sameSite.charAt(0).toUpperCase()}${opts.sameSite.slice(1)}`,
+					);
+				}
+				written.push({ name, value, attributes: parts.join('; ') });
+			},
+		} as unknown as Cookies;
+		return { cookies, written };
+	}
+
+	function split(header: string) {
+		const [pair, ...attributes] = header.split('; ');
+		const at = pair.indexOf('=');
+		return {
+			name: pair.slice(0, at),
+			value: decodeURIComponent(pair.slice(at + 1)),
+			attributes: attributes.join('; '),
+		};
+	}
+
+	it('gives the preferences cookie the same lifetime and flags either way', async () => {
+		const { cookies, written } = captureSet();
+		await setPreferencesCookie(cookies, CONFIG, SECRET, { theme: 'dark' });
+		const serialized = split(
+			await serializePreferencesCookie(CONFIG, SECRET, { theme: 'dark' }),
+		);
+		expect(written).toEqual([serialized]);
+		expect(serialized.attributes).toContain('Max-Age=86400');
+	});
+
+	it('gives an org state cookie the same lifetime and flags either way', async () => {
+		const { cookies, written } = captureSet();
+		await setOrgStateCookie(cookies, CONFIG, SECRET, 'org_1', { plan: 'pro' });
+		const serialized = split(
+			await serializeOrgStateCookie(CONFIG, SECRET, 'org_1', { plan: 'pro' }),
+		);
+		expect(written).toEqual([serialized]);
+		expect(serialized.attributes).toContain('Max-Age=86400');
 	});
 });

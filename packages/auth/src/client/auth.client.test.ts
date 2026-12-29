@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { AuthClient, type AuthClientData } from './auth.client.svelte.js';
 import type { SessionToken } from '../types/index.js';
 
@@ -26,7 +26,6 @@ function makeSession(
 
 function makeData(overrides: Partial<AuthClientData> = {}): AuthClientData {
 	return {
-		jwt: 'test-jwt',
 		session: makeSession(),
 		org_id: 'org_1',
 		preferences: { theme: 'dark' },
@@ -43,8 +42,10 @@ describe('AuthClient', () => {
 			const data = makeData();
 			const client = new AuthClient(data);
 
-			expect(client.jwt).toBe('test-jwt');
+			expect(client.signed_in).toBe(true);
+			expect(client.id).toBe('user_1');
 			expect(client.session).toEqual(data.session);
+			expect('jwt' in client).toBe(false);
 			expect(client.preferences).toEqual({ theme: 'dark' });
 			expect(client.org_state).toEqual({ last_page: '/dashboard' });
 		});
@@ -52,7 +53,7 @@ describe('AuthClient', () => {
 		it('initializes with empty data', () => {
 			const client = new AuthClient();
 
-			expect(client.jwt).toBeNull();
+			expect(client.signed_in).toBe(false);
 			expect(client.session).toBeNull();
 			expect(client.preferences).toEqual({});
 			expect(client.org_state).toEqual({});
@@ -100,7 +101,7 @@ describe('AuthClient', () => {
 			});
 
 			const json = client.toJSON();
-			expect(json.jwt).toBe('test-jwt');
+			expect(json).not.toHaveProperty('jwt');
 			expect(json.session).toEqual(data.session);
 			expect(json.org_id).toBe('org_1');
 			expect(json.preferences).toEqual({ theme: 'dark' });
@@ -112,7 +113,6 @@ describe('AuthClient', () => {
 			const client = new AuthClient();
 			const json = client.toJSON();
 
-			expect(json.jwt).toBeNull();
 			expect(json.session).toBeNull();
 			expect(json.org_id).toBeNull();
 			expect(json.preferences).toEqual({});
@@ -126,7 +126,7 @@ describe('AuthClient', () => {
 			const data = makeData();
 			const client = AuthClient.from(data);
 
-			expect(client.jwt).toBe('test-jwt');
+			expect(client.signed_in).toBe(true);
 			expect(client.session).toEqual(data.session);
 		});
 
@@ -146,7 +146,7 @@ describe('AuthClient', () => {
 			const json = original.toJSON();
 			const restored = AuthClient.from(json);
 
-			expect(restored.jwt).toBe(original.jwt);
+			expect(restored.signed_in).toBe(true);
 			expect(restored.session).toEqual(original.session);
 			expect(restored.toJSON()).toEqual(json);
 		});
@@ -412,14 +412,12 @@ describe('AuthClient', () => {
 	describe('signIn.emailCode', () => {
 		it('posts the email + code and stores the returned session', async () => {
 			const session = makeSession();
-			const fetch = vi
-				.fn()
-				.mockResolvedValue(
-					new Response(
-						JSON.stringify({ jwt: 'new-jwt', decoded_jwt: session, org_id: 'org_1' }),
-						{ status: 200, headers: { 'Content-Type': 'application/json' } },
-					),
-				);
+			const fetch = vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ decoded_jwt: session, org_id: 'org_1' }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' },
+				}),
+			);
 			const client = new AuthClient(undefined, { fetch });
 			const result = await client.signIn.emailCode({
 				email: 'test@example.com',
@@ -432,8 +430,58 @@ describe('AuthClient', () => {
 				email: 'test@example.com',
 				code: 'a3k9qx',
 			});
-			expect(result.jwt).toBe('new-jwt');
-			expect(client.jwt).toBe('new-jwt');
+			expect(result.decoded_jwt).toEqual(session);
+			expect(client.signed_in).toBe(true);
+			expect(client.session).toEqual(session);
+			expect(client.toJSON()).not.toHaveProperty('jwt');
+		});
+	});
+
+	describe('signIn.emailToken', () => {
+		it("posts the link's token and stores the returned session", async () => {
+			const session = makeSession();
+			const fetch = vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ decoded_jwt: session }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' },
+				}),
+			);
+			const client = new AuthClient(undefined, { fetch });
+			const result = await client.signIn.emailToken({
+				token: 'signin.jwt',
+				invitation_id: 'inv_1',
+			});
+
+			expect(fetch).toHaveBeenCalledOnce();
+			expect(fetch.mock.calls[0][0]).toContain('/signin/email/verify');
+			expect(fetch.mock.calls[0][1].method).toBe('POST');
+			expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+				token: 'signin.jwt',
+				invitation_id: 'inv_1',
+			});
+			expect(result.decoded_jwt).toEqual(session);
+			expect(client.signed_in).toBe(true);
+			expect(client.session).toEqual(session);
+		});
+	});
+
+	describe('emailVerification.confirmWithToken', () => {
+		it("posts the link's token and stores the refreshed session", async () => {
+			const session = makeSession({ verified: true });
+			const fetch = vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ decoded_jwt: session }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' },
+				}),
+			);
+			const client = new AuthClient(makeData(), { fetch });
+			const result = await client.emailVerification.confirmWithToken('verify.jwt');
+
+			expect(fetch).toHaveBeenCalledOnce();
+			expect(fetch.mock.calls[0][0]).toContain('/email/verify/confirm');
+			expect(fetch.mock.calls[0][1].method).toBe('POST');
+			expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ token: 'verify.jwt' });
+			expect(result.decoded_jwt).toEqual(session);
 			expect(client.session).toEqual(session);
 		});
 	});
@@ -442,7 +490,7 @@ describe('AuthClient', () => {
 		it('posts the code and stores the refreshed session', async () => {
 			const session = makeSession({ verified: true });
 			const fetch = vi.fn().mockResolvedValue(
-				new Response(JSON.stringify({ jwt: 'verified-jwt', decoded_jwt: session }), {
+				new Response(JSON.stringify({ decoded_jwt: session }), {
 					status: 200,
 					headers: { 'Content-Type': 'application/json' },
 				}),
@@ -453,9 +501,194 @@ describe('AuthClient', () => {
 			expect(fetch).toHaveBeenCalledOnce();
 			expect(fetch.mock.calls[0][0]).toContain('/email/verify/code');
 			expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ code: 'a3k9qx' });
-			expect(result.jwt).toBe('verified-jwt');
-			expect(client.jwt).toBe('verified-jwt');
+			expect(result.decoded_jwt).toEqual(session);
+			expect(client.verified).toBe(true);
 			expect(client.session).toEqual(session);
+		});
+	});
+
+	describe('user.addEmailSignInMethod', () => {
+		it('sends current_password along when given', async () => {
+			const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+			const client = new AuthClient(makeData(), { fetch });
+			await client.user.addEmailSignInMethod('new@example.com', undefined, 'my password');
+			expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+				email: 'new@example.com',
+				current_password: 'my password',
+			});
+		});
+	});
+
+	describe('linking a provider account', () => {
+		function stubWindow() {
+			const location = { href: '' };
+			vi.stubGlobal('window', { location });
+			return location;
+		}
+		afterEach(() => vi.unstubAllGlobals());
+
+		it('signIn.oauthConnect posts the proof, then goes to the URL it answers', async () => {
+			const location = stubWindow();
+			const fetch = vi
+				.fn()
+				.mockResolvedValue(
+					Response.json({ url: 'https://accounts.example.com/auth?x=1' }),
+				);
+			const client = new AuthClient(makeData(), { fetch });
+			await client.signIn.oauthConnect('google', {
+				current_password: 'my password',
+				redirect_to: '/account',
+				prompt: 'select_account',
+			});
+			expect(fetch.mock.calls[0][0]).toBe('/api/auth/signin/google/connect');
+			expect(fetch.mock.calls[0][1].method).toBe('POST');
+			expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+				current_password: 'my password',
+				redirect: '/account',
+				prompt: 'select_account',
+			});
+			expect(location.href).toBe('https://accounts.example.com/auth?x=1');
+		});
+
+		it('stays on the page when the proof is refused', async () => {
+			const location = stubWindow();
+			const fetch = vi
+				.fn()
+				.mockResolvedValue(
+					Response.json(
+						{ code: 'current_password_required', message: 'Enter your current password' },
+						{ status: 400 },
+					),
+				);
+			const client = new AuthClient(makeData(), { fetch });
+			await expect(client.signIn.oauthConnect('google')).rejects.toMatchObject({
+				code: 'current_password_required',
+			});
+			expect(location.href).toBe('');
+		});
+
+		it('oauth.connect posts to the connect route the same way', async () => {
+			const location = stubWindow();
+			const fetch = vi
+				.fn()
+				.mockResolvedValue(Response.json({ url: 'https://crm.example.com/authorize' }));
+			const client = new AuthClient(makeData(), { fetch });
+			await client.oauth.connect('crm', {
+				capabilities: ['contacts'],
+				current_password: 'my password',
+			});
+			expect(fetch.mock.calls[0][0]).toBe('/api/auth/oauth/crm/connect');
+			expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+				current_password: 'my password',
+				capabilities: ['contacts'],
+			});
+			expect(location.href).toBe('https://crm.example.com/authorize');
+		});
+	});
+
+	describe('auto-refresh', () => {
+		afterEach(() => vi.useRealTimers());
+
+		/** A session that expires in an hour, so with the default 10 min threshold the timer fires at 50 min */
+		const FIRST_REFRESH_MS = 50 * 60 * 1000;
+
+		function refreshed() {
+			const now = Math.floor(Date.now() / 1000);
+			return Response.json({ decoded_jwt: makeSession({ iat: now, exp: now + 3600 }) });
+		}
+		function serverError(status: number) {
+			return new Response(JSON.stringify({ message: 'nope', status }), {
+				status,
+				headers: { 'content-type': 'application/json' },
+			});
+		}
+
+		function setup(answers: (() => Response | Promise<Response>)[]) {
+			vi.useFakeTimers();
+			// On a whole second, so the token's exp (in seconds) lands exactly at +1 h
+			vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+			const fetchMock = vi.fn(async () => {
+				const next = answers.shift();
+				if (!next) throw new Error('unexpected fetch');
+				return next();
+			});
+			const onRefreshFailed = vi.fn();
+			const client = new AuthClient(makeData(), {
+				fetch: fetchMock as unknown as typeof fetch,
+				onRefreshFailed,
+			});
+			return { client, fetchMock, onRefreshFailed };
+		}
+
+		it('retries a refresh that got no answer, then goes back to the normal timer', async () => {
+			const { fetchMock, onRefreshFailed } = setup([
+				() => Promise.reject(new TypeError('Failed to fetch')),
+				refreshed,
+				refreshed,
+			]);
+			await vi.advanceTimersByTimeAsync(FIRST_REFRESH_MS);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(4_999);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			// The new session's own timer, not another retry
+			await vi.advanceTimersByTimeAsync(FIRST_REFRESH_MS - 1);
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(fetchMock).toHaveBeenCalledTimes(3);
+			expect(onRefreshFailed).not.toHaveBeenCalled();
+		});
+
+		it('retries a 5xx with a doubling wait, up to 5 minutes', async () => {
+			const answers = Array.from({ length: 9 }, () => () => serverError(503));
+			const { fetchMock, onRefreshFailed } = setup(answers);
+			await vi.advanceTimersByTimeAsync(FIRST_REFRESH_MS);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			// 5 s, 10 s, 20 s, 40 s, 80 s, 160 s, then 300 s from there on
+			const waits = [5, 10, 20, 40, 80, 160, 300, 300];
+			for (const [index, seconds] of waits.entries()) {
+				await vi.advanceTimersByTimeAsync(seconds * 1000 - 1);
+				expect(fetchMock).toHaveBeenCalledTimes(index + 1);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(fetchMock).toHaveBeenCalledTimes(index + 2);
+			}
+			expect(onRefreshFailed).not.toHaveBeenCalled();
+		});
+
+		it.each([401, 404])('does not retry a %i: the session is over', async (status) => {
+			const { fetchMock, onRefreshFailed } = setup([() => serverError(status)]);
+			await vi.advanceTimersByTimeAsync(FIRST_REFRESH_MS);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(onRefreshFailed).toHaveBeenCalledWith(expect.objectContaining({ status }));
+			await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		});
+
+		it('destroy() cancels a pending retry', async () => {
+			const { client, fetchMock } = setup([
+				() => Promise.reject(new TypeError('Failed to fetch')),
+			]);
+			await vi.advanceTimersByTimeAsync(FIRST_REFRESH_MS);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			client.destroy();
+			await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		});
+
+		it('destroy() while the attempt is out schedules no retry', async () => {
+			let fail: (error: unknown) => void = () => {};
+			const { client, fetchMock } = setup([
+				() =>
+					new Promise<Response>((_resolve, reject) => {
+						fail = reject;
+					}),
+			]);
+			await vi.advanceTimersByTimeAsync(FIRST_REFRESH_MS);
+			client.destroy();
+			fail(new TypeError('Failed to fetch'));
+			await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
 		});
 	});
 

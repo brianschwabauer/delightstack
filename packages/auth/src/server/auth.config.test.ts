@@ -38,6 +38,7 @@ describe('defineAuthConfig', () => {
 		expect(config.session).toEqual({
 			refresh_threshold: 600,
 			max_age: 60 * 60 * 24 * 400,
+			return_token: false,
 		});
 	});
 
@@ -128,6 +129,44 @@ describe('defineAuthConfig', () => {
 		expect(() => defineAuthConfig({ ...minimal, entitlements })).toThrow(
 			'entitlements array exceeds 32',
 		);
+	});
+
+	describe('verification emails must carry a code or a link', () => {
+		const sendEmail = async () => {};
+
+		it('throws when sendEmail is set with no code and no verification page', () => {
+			expect(() => defineAuthConfig({ ...minimal, email: { sendEmail } })).toThrow(
+				'email.link_paths.verification',
+			);
+		});
+
+		it('throws when the verification page is set but email.link is off', () => {
+			expect(() =>
+				defineAuthConfig({
+					...minimal,
+					email: {
+						sendEmail,
+						link: false,
+						link_paths: { verification: '/verify-email' },
+					},
+				}),
+			).toThrow('neither a code nor a link');
+		});
+
+		it('accepts code: true alone', () => {
+			expect(() =>
+				defineAuthConfig({ ...minimal, email: { sendEmail, code: true } }),
+			).not.toThrow();
+		});
+
+		it('accepts a verification page with email.link on', () => {
+			expect(() =>
+				defineAuthConfig({
+					...minimal,
+					email: { sendEmail, link_paths: { verification: '/verify-email' } },
+				}),
+			).not.toThrow();
+		});
 	});
 
 	it('allows exactly 32 entitlements', () => {

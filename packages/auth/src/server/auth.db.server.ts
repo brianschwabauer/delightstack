@@ -1,30 +1,41 @@
 import { DurableObject } from 'cloudflare:workers';
 import { SqlServer, type SqlEntityQuery } from './sql.server.js';
 import { AUTH_DATABASE_UPGRADES, AuthDatabaseSchema } from './auth.sql.schema.js';
-import { DelightError, generateID, parseSchema } from '@delightstack/utilities';
+import { DelightError, generateID } from '@delightstack/utilities';
 import { generateJwt, decodeJwt } from './jwt.server.js';
 import {
 	decodeOauthScopes,
 	decodePermissions,
 	encodePermissions,
-	OauthApplication,
-	OauthToken,
-	SessionToken,
-	UserSession,
-	UserSessionMeta,
 	encodeOauthScopes,
-	OauthAccount,
-	UserSignInMethod,
-	UpdateUser,
-	EmailPasswordSignIn,
-	EmailSignUp,
-	EmailLinkSignIn,
-	EmailCodeSignIn,
-	Passkey,
-	PasskeyRelyingParty,
-	PasskeyRegistrationResponse,
-	PasskeyAuthenticationResponse,
+	type OauthApplication,
+	type OauthToken,
+	type SessionToken,
+	type UserSession,
+	type UserSessionMeta,
+	type OauthAccount,
+	type UserSignInMethod,
+	type UpdateUser,
+	type EmailPasswordSignIn,
+	type EmailSignUp,
+	type EmailLinkSignIn,
+	type EmailCodeSignIn,
+	type Passkey,
+	type PasskeyRelyingParty,
+	type PasskeyRegistrationResponse,
+	type PasskeyAuthenticationResponse,
 } from './../types/index.js';
+import {
+	parseUpdateUser,
+	parseEmailPasswordSignIn,
+	parseEmailSignUp,
+	parseEmailLinkSignIn,
+	parseEmailCodeSignIn,
+} from './../types/auth.type.js';
+import {
+	parsePasskeyRegistrationResponse,
+	parsePasskeyAuthenticationResponse,
+} from './../types/passkey.type.js';
 import {
 	generateRegistrationOptions,
 	verifyRegistrationResponse,
@@ -81,6 +92,60 @@ const EMAIL_CODE_LENGTH = 6;
 /** How many guesses are allowed against a single emailed code before it is invalidated */
 const EMAIL_CODE_MAX_ATTEMPTS = 5;
 
+/**
+ * How long after a refresh the token it replaced still gets the new one back, for
+ * requests that were already in flight with the old cookie
+ */
+const SESSION_ROTATION_GRACE_MS = 60 * 1000;
+/**
+ * The most replaced-token hashes a session row keeps (the newest). Without a cap a client
+ * looping the refresh route grows the row for the whole grace window
+ */
+const MAX_ROTATED_TOKEN_HASHES = 20;
+
+/** Consecutive wrong passwords for one address before it is locked out */
+const SIGNIN_LOCKOUT_AFTER = 5;
+/** The first lockout; it doubles with each further wrong password */
+const SIGNIN_LOCKOUT_BASE_MS = 30 * 1000;
+const SIGNIN_LOCKOUT_MAX_MS = 15 * 60 * 1000;
+/** A wrong password older than this no longer counts: the next one starts the count again */
+const SIGNIN_FAILURE_FORGET_MS = 60 * 60 * 1000;
+/**
+ * Emails one address can be sent per hour, counted separately for the emails anyone can
+ * trigger and the ones a signed-in user triggers for their own account
+ */
+const EMAIL_SENDS_PER_HOUR = 5;
+const EMAIL_SEND_WINDOW_MS = 60 * 60 * 1000;
+
+/** The `auth_throttle` key that counts wrong passwords for an address */
+function signInThrottleKey(email: string) {
+	return `signin:${email.trim().toLowerCase()}`;
+}
+
+/**
+ * The `auth_throttle` key that counts wrong `current_password`s given by sessions of one
+ * sign-in method. Its own key, so strangers failing the sign-in form can't stop the
+ * signed-in owner from proving it's them
+ */
+function proofThrottleKey(user_auth_id: string) {
+	return `proof:${user_auth_id}`;
+}
+
+/** What an `oauth_application` row's `json` column holds */
+interface OauthApplicationJson {
+	/** Hashed with the password hasher; only the hash is stored */
+	client_secrets?: { hash: string; id: string; created_at: number }[];
+	redirect_urls?: string[];
+	default_redirect_url?: string;
+}
+
+/** What a signed-in request that would send one email too many answers */
+function emailCapError() {
+	return DelightError.rateLimit(
+		'Too many emails have been sent to this address. Please try again later',
+	);
+}
+
 /** Generates a random one-time code for email sign-in / verification (e.g. 'k3v9qx') */
 function generateEmailCode(): string {
 	// Rejection sampling: bytes >= the largest multiple of the alphabet size would bias
@@ -100,14 +165,59 @@ function generateEmailCode(): string {
 }
 
 /** Hashes an emailed one-time code (case-insensitive), salted with the session id so identical codes don't share a hash */
-async function hashEmailCode(user_session_id: string, code: string): Promise<string> {
+function hashEmailCode(user_session_id: string, code: string): Promise<string> {
+	return hashSessionToken(user_session_id, code.trim().toLowerCase());
+}
+
+/** SHA-256 of a value exactly as given, salted with the session id it belongs to */
+async function hashSessionToken(user_session_id: string, token: string): Promise<string> {
 	const digest = await crypto.subtle.digest(
 		'SHA-256',
-		new TextEncoder().encode(`${user_session_id}:${code.trim().toLowerCase()}`),
+		new TextEncoder().encode(`${user_session_id}:${token}`),
 	);
 	return Array.from(new Uint8Array(digest))
 		.map((b) => b.toString(16).padStart(2, '0'))
 		.join('');
+}
+
+/**
+ * Refuses a missing presented token before it is compared with anything: hashed as given,
+ * `undefined` would become the string "undefined"
+ */
+function requirePresentedToken(presented_jwt: unknown): asserts presented_jwt is string {
+	if (typeof presented_jwt !== 'string' || !presented_jwt) {
+		throw new DelightError({
+			message: 'The session token the request carried is required',
+			status: 400,
+		});
+	}
+}
+
+/** One entry of a session row's `previous_jwt_hashes` list */
+interface RotatedTokenHash {
+	hash: string;
+	/** When the rotation replaced it (ms) */
+	at: number;
+}
+
+/** The replaced-token hashes a session row still honors: those replaced within the grace window */
+function recentRotatedHashes(
+	session: Pick<AuthDatabaseSchema['user_session'], 'previous_jwt_hashes'>,
+	now: number,
+): RotatedTokenHash[] {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(session.previous_jwt_hashes || '[]');
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(parsed)) return [];
+	return parsed.filter(
+		(entry): entry is RotatedTokenHash =>
+			typeof entry?.hash === 'string' &&
+			typeof entry?.at === 'number' &&
+			now - entry.at < SESSION_ROTATION_GRACE_MS,
+	);
 }
 
 /**
@@ -312,7 +422,6 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			};
 			if (body?.method && body?.args && body.method in this) {
 				try {
-					// eslint-disable-next-line @typescript-eslint/no-explicit-any
 					const result = (
 						this as unknown as Record<string, (...args: unknown[]) => unknown>
 					)[body.method](...body.args);
@@ -371,10 +480,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 
 	/** Signs in the user and returns their created session token */
 	async signInWithEmail(unsafe_data: EmailPasswordSignIn, meta: UserSessionMeta) {
-		const { email, password, invitation_id } = parseSchema(
-			EmailPasswordSignIn,
-			unsafe_data,
-		);
+		const { email, password, invitation_id } = parseEmailPasswordSignIn(unsafe_data);
 		if (!email) throw new DelightError({ message: 'Email is required', status: 400 });
 		if (!password)
 			throw new DelightError({ message: 'Password is required', status: 400 });
@@ -392,14 +498,26 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			});
 		}
 
+		// Per address, whatever network the guesses come from. Locked before the password is
+		// even checked, so the right one during a lockout gets the same 429
+		const throttle_key = signInThrottleKey(email);
+		this.requireNotLockedOut(throttle_key);
+
 		// Get the user's auth details
 		const user_auth = this.findEmailSignIn(email);
 		if (!user_auth?.password_hash) {
 			// Always run Argon2 against a dummy hash to prevent timing-based email enumeration
 			await argon2Verify({ hash: await getDummyHash(), password }).catch(() => {});
+			// Counted like a wrong password, so the lockout can't tell who has an account
+			this.recordFailedPassword(throttle_key);
 			throw new DelightError({ message: 'Incorrect email or password', status: 401 });
 		}
-		await this.verifyPasswordHash(password, user_auth.password_hash);
+		try {
+			await this.verifyPasswordHash(password, user_auth.password_hash);
+		} catch (error) {
+			this.recordFailedPassword(throttle_key);
+			throw error;
+		}
 		const user = this.sql
 			.setError(`Couldn't find user with given id`)
 			.get('user', user_auth.user_id);
@@ -433,6 +551,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			expires_at: decoded_jwt.exp * 1000,
 			json: JSON.stringify(meta),
 		});
+		this.clearThrottle(throttle_key);
 		return {
 			jwt,
 			decoded_jwt,
@@ -451,10 +570,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	 * This verifies the email and creates a new session for the user.
 	 */
 	async signInWithEmailToken(unsafe_data: EmailLinkSignIn, meta: UserSessionMeta) {
-		const { email_signin_token, invitation_id } = parseSchema(
-			EmailLinkSignIn,
-			unsafe_data,
-		);
+		const { email_signin_token, invitation_id } = parseEmailLinkSignIn(unsafe_data);
 		let token: Awaited<ReturnType<typeof decodeJwt>>;
 		try {
 			token = await decodeJwt(this.options.secret, email_signin_token);
@@ -487,7 +603,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	 * valid, and a code is invalidated after too many wrong guesses.
 	 */
 	async signInWithEmailCode(unsafe_data: EmailCodeSignIn, meta: UserSessionMeta) {
-		const { email, code, invitation_id } = parseSchema(EmailCodeSignIn, unsafe_data);
+		const { email, code, invitation_id } = parseEmailCodeSignIn(unsafe_data);
 
 		// Limit the number of guesses that can be made from one address
 		const is_allowed = this.rateLimit(meta.ip_address, 'email_code_signin', {
@@ -637,6 +753,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				expires_at: new_session.decoded_jwt.exp * 1000,
 				json: JSON.stringify(meta || {}),
 			});
+			// Redeeming what was emailed proves control of the mailbox, so wrong passwords
+			// typed by someone else no longer keep its owner locked out
+			this.clearThrottle(signInThrottleKey(user_auth.email));
 		});
 
 		return {
@@ -655,7 +774,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		unsafe_data: Omit<EmailSignUp, 'org_name' | 'org_plan_id'>,
 		meta: UserSessionMeta,
 	) {
-		const user = parseSchema(EmailSignUp, unsafe_data);
+		const user = parseEmailSignUp(unsafe_data);
 		const ip_address = meta.ip_address;
 		const email = user.email.trim().toLowerCase();
 		const user_id = generateID();
@@ -828,11 +947,22 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	}
 
 	/**
-	 * Refreshes an expired token by checking if it is still a valid session.
+	 * Refreshes a session by rotating its token. Only the session's current token rotates
+	 * it. A token a rotation replaced in the last `SESSION_ROTATION_GRACE_MS` gets the
+	 * current one back without rotating (requests that were already in flight with it); any
+	 * other token means a copy of a token is being replayed, so the session ends. A session
+	 * that has never rotated is the exception: it may come from before rotation existed,
+	 * when parallel refreshes could each mint a token, so a different token rotates it once.
 	 * IMPORTANT - The provided token should already have it's signature verified before passing it here.
+	 * @param presented_jwt The session token the request carried
 	 * @returns the new session token
 	 */
-	async refreshSession(user_session_id: string, meta: UserSessionMeta) {
+	async refreshSession(
+		user_session_id: string,
+		meta: UserSessionMeta,
+		presented_jwt: string,
+	) {
+		requirePresentedToken(presented_jwt);
 		this.cleanupExpiredSessions();
 		const session = this.sql
 			.setError(`Can't refresh a revoked session`)
@@ -842,23 +972,146 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		if (session.type !== 'auth') {
 			throw new DelightError({ message: `Can't refresh a revoked session`, status: 404 });
 		}
+		// Compared by hash, so the time taken says nothing about the stored token
+		const presented_hash = await hashSessionToken(session.id, presented_jwt);
+		const current_hash = await hashSessionToken(session.id, session.jwt);
+		if (presented_hash !== current_hash) {
+			const in_grace = recentRotatedHashes(session, Date.now()).some(
+				(entry) => entry.hash === presented_hash,
+			);
+			if (in_grace) return this.currentSessionToken(session);
+			if (session.rotated_at) {
+				this.sql.delete('user_session', session.id);
+				console.warn(
+					`Ended session ${session.id}: a token it had already replaced was presented again`,
+				);
+				throw new DelightError({
+					message: `Can't refresh a revoked session`,
+					status: 404,
+				});
+			}
+		}
+
+		// Only a session from before rotation gets here with a token that isn't its current
+		// one. That token joins the replaced list too, so the other requests the browser
+		// sent with it in the same moment get the new token instead of ending the session
+		const orphan_hash = presented_hash !== current_hash ? presented_hash : undefined;
 		const new_session = await this.createSessionToken({
 			user_auth_id: session.user_auth_id,
 			user_id: session.user_id,
 			user_session_id,
 		});
 		const old_meta = JSON.parse(session.json || '{}') as UserSessionMeta;
-		this.sql.update('user_session', session.id, {
-			jwt: new_session.jwt,
-			expires_at: new_session.decoded_jwt.exp * 1000,
-			json: JSON.stringify({ ...old_meta, ...meta }),
+		const outcome: { rotated_meanwhile?: AuthDatabaseSchema['user_session'] } = {};
+		this.sql.transaction(() => {
+			// Re-read after the awaits above, which yield the Durable Object's input gate: a
+			// concurrent refresh with the same token may have rotated it already, in which
+			// case this request is one of the in-flight ones and gets that token
+			const latest = this.sql
+				.setError(`Can't refresh a revoked session`)
+				.get('user_session', user_session_id);
+			if (latest.jwt !== session.jwt) {
+				outcome.rotated_meanwhile = latest;
+				return;
+			}
+			this.sql.update('user_session', session.id, {
+				...this.rotatedTokenColumns(latest, current_hash, new_session, orphan_hash),
+				json: JSON.stringify({ ...old_meta, ...meta }),
+			});
 		});
+		if (outcome.rotated_meanwhile)
+			return this.currentSessionToken(outcome.rotated_meanwhile);
 		return {
 			user_id: session.user_id,
 			user_auth_id: session.user_auth_id,
 			user_session_id: session.id,
 			decoded_jwt: new_session.decoded_jwt,
 			jwt: new_session.jwt,
+			type: 'refresh-session',
+		} satisfies AuthOperationResult;
+	}
+
+	/**
+	 * The claims `refreshSession` would put in a new token right now (permissions read now),
+	 * without rotating or writing anything. For requests whose response can't be relied on
+	 * to bring a new cookie to the browser (a WebSocket upgrade), or that rotate on their own
+	 * (the auth routes). It accepts the tokens `refreshSession` accepts: the current one, one
+	 * replaced in the last `SESSION_ROTATION_GRACE_MS`, and any token of a session that has
+	 * never rotated. Any other token gets the same 404, but the session is left alone.
+	 * IMPORTANT - The provided token should already have it's signature verified before passing it here.
+	 * @param presented_jwt The session token the request carried
+	 */
+	async readSessionClaims(user_session_id: string, presented_jwt: string) {
+		requirePresentedToken(presented_jwt);
+		const session = this.sql
+			.setError(`Can't refresh a revoked session`)
+			.get('user_session', user_session_id);
+		if (session.type !== 'auth') {
+			throw new DelightError({ message: `Can't refresh a revoked session`, status: 404 });
+		}
+		// Past the age the hourly sweep deletes at: nothing is written here, so refuse it
+		const max_age_seconds = this.options.session_max_age ?? 60 * 60 * 24 * 400;
+		if (session.expires_at < Date.now() - max_age_seconds * 1000) {
+			throw new DelightError({ message: `Can't refresh a revoked session`, status: 404 });
+		}
+		const presented_hash = await hashSessionToken(session.id, presented_jwt);
+		const current_hash = await hashSessionToken(session.id, session.jwt);
+		if (
+			presented_hash !== current_hash &&
+			session.rotated_at &&
+			!recentRotatedHashes(session, Date.now()).some(
+				(entry) => entry.hash === presented_hash,
+			)
+		) {
+			throw new DelightError({ message: `Can't refresh a revoked session`, status: 404 });
+		}
+		// Signed and thrown away: only its claims are wanted
+		const { decoded_jwt } = await this.createSessionToken({
+			user_auth_id: session.user_auth_id,
+			user_id: session.user_id,
+			user_session_id,
+		});
+		return decoded_jwt;
+	}
+
+	/**
+	 * The columns that move a session row to `new_session`'s token. The token it replaces
+	 * joins the row's list of replaced-token hashes, which `refreshSession` honors for
+	 * `SESSION_ROTATION_GRACE_MS`, so requests already in flight with it don't end the
+	 * session as a replay would; entries older than that, and all but the newest
+	 * `MAX_ROTATED_TOKEN_HASHES`, are dropped. Build it from the row
+	 * as read inside the transaction that writes it, so a rotation in between isn't lost.
+	 * @param current_hash `hashSessionToken()` of `latest.jwt`
+	 * @param orphan_hash The hash of a second token to honor for the same time
+	 */
+	private rotatedTokenColumns(
+		latest: Pick<AuthDatabaseSchema['user_session'], 'jwt' | 'previous_jwt_hashes'>,
+		current_hash: string,
+		new_session: { jwt: string; decoded_jwt: { exp: number } },
+		orphan_hash?: string,
+	) {
+		const now = Date.now();
+		const replaced = recentRotatedHashes(latest, now);
+		// Signed in the same second with the same claims, the new token is the old one
+		if (new_session.jwt !== latest.jwt) replaced.push({ hash: current_hash, at: now });
+		if (orphan_hash) replaced.push({ hash: orphan_hash, at: now });
+		return {
+			jwt: new_session.jwt,
+			// Appended in order, so the newest are at the end
+			previous_jwt_hashes: JSON.stringify(replaced.slice(-MAX_ROTATED_TOKEN_HASHES)),
+			rotated_at: now,
+			expires_at: new_session.decoded_jwt.exp * 1000,
+		};
+	}
+
+	/** A session row's current token, in the shape `refreshSession` answers with */
+	private async currentSessionToken(session: AuthDatabaseSchema['user_session']) {
+		return {
+			user_id: session.user_id,
+			user_auth_id: session.user_auth_id,
+			user_session_id: session.id,
+			decoded_jwt: await decodeJwt<'auth'>(this.options.secret, session.jwt),
+			jwt: session.jwt,
 			type: 'refresh-session',
 		} satisfies AuthOperationResult;
 	}
@@ -1412,10 +1665,104 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	}
 
 	/**
+	 * The proof a signed-in session gives before it changes how the account signs in (its
+	 * password, a new passkey, a new email address), so an unlocked device or a stolen
+	 * session can't lock its owner out or turn itself into access that outlives it. A
+	 * sign-in that has a password needs `current_password`; one without (it signs in by
+	 * code, link, passkey or OAuth) needs a session created in the last 24 hours instead.
+	 * Wrong passwords lock this check with the same doubling delay as a failed sign-in, on
+	 * a count of their own per sign-in method, so failures on the sign-in form don't lock
+	 * the signed-in owner out of it.
+	 * @param action What the proof is for, finishing "you must sign in again to ..."
+	 */
+	private async requireSignInProof(
+		user_session: AuthDatabaseSchema['user_session'],
+		user_auth: AuthDatabaseSchema['user_auth'],
+		current_password: string | undefined,
+		action: string,
+	) {
+		if (user_auth.password_hash) {
+			if (!current_password) {
+				throw new DelightError({
+					message: 'Enter your current password',
+					status: 400,
+					code: 'current_password_required',
+				});
+			}
+			const throttle_key = proofThrottleKey(user_auth.id);
+			this.requireNotLockedOut(throttle_key);
+			// Per sign-in, not per address: whoever holds the session can change networks
+			const is_allowed = this.rateLimit(user_auth.id, 'change_password', {
+				max_tokens: 5,
+				refill_every_seconds: 10,
+			});
+			if (!is_allowed) {
+				throw new DelightError({
+					message: 'Too many password checks. Please try again later',
+					status: 429,
+				});
+			}
+			// 400 rather than 401: the session is fine, only the typed password is wrong
+			const matches = await argon2Verify({
+				hash: user_auth.password_hash,
+				password: current_password,
+			});
+			if (!matches) {
+				this.recordFailedPassword(throttle_key);
+				throw new DelightError({
+					message: 'Your current password is incorrect',
+					status: 400,
+					code: 'current_password_wrong',
+				});
+			}
+			this.clearThrottle(throttle_key);
+		} else if (user_session.created_at <= Date.now() - 1000 * 60 * 60 * 24) {
+			throw new DelightError({
+				message: `For security reasons, you must sign in again to ${action}`,
+				status: 400,
+			});
+		}
+	}
+
+	/**
+	 * The session and sign-in method behind a signed-in request, for `requireSignInProof`.
+	 * A revoked session (its token can outlive it by up to an hour) has no row and fails.
+	 */
+	private signedInSession(user_session_id: string) {
+		const user_session = this.sql
+			.setError(`User session not found`)
+			.get('user_session', user_session_id);
+		if (user_session.type !== 'auth') {
+			throw new DelightError({ message: `User session not found`, status: 404 });
+		}
+		const user_auth = this.sql
+			.setError(`User sign in method not found`)
+			.get('user_auth', user_session.user_auth_id);
+		return { user_session, user_auth, user_id: user_session.user_id };
+	}
+
+	/**
+	 * Asks a signed-in session for the proof `requireSignInProof` describes before it links
+	 * a provider account (`current_password`, or a session from the last 24 hours): a linked
+	 * account signs in on its own and survives a password change, like a passkey.
+	 * @throws 400 with `current_password_required` / `current_password_wrong`, or 429 while locked
+	 */
+	async checkSignInProof(
+		user_session_id: string,
+		options: { current_password?: string },
+	) {
+		const { user_session, user_auth } = this.signedInSession(user_session_id);
+		await this.requireSignInProof(
+			user_session,
+			user_auth,
+			options.current_password,
+			'link an account',
+		);
+	}
+
+	/**
 	 * Changes the password for the user auth of the given user session. Returns new session information.
-	 * A sign-in that already has a password needs `current_password`, so an unlocked device or a
-	 * stolen session can't lock its owner out. One without (it signs in by code or link) needs a
-	 * session created in the last 24 hours instead.
+	 * Needs the proof `requireSignInProof` asks for.
 	 */
 	async updateSignInMethodPassword(
 		user_session_id: string,
@@ -1448,43 +1795,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				status: 400,
 			});
 		}
-		if (user_auth.password_hash) {
-			if (!options.current_password) {
-				throw new DelightError({
-					message: 'Enter your current password',
-					status: 400,
-					code: 'current_password_required',
-				});
-			}
-			// Per sign-in, not per address: whoever holds the session can change networks
-			const is_allowed = this.rateLimit(user_auth.id, 'change_password', {
-				max_tokens: 5,
-				refill_every_seconds: 10,
-			});
-			if (!is_allowed) {
-				throw new DelightError({
-					message: 'Too many password checks. Please try again later',
-					status: 429,
-				});
-			}
-			// 400 rather than 401: the session is fine, only the typed password is wrong
-			const matches = await argon2Verify({
-				hash: user_auth.password_hash,
-				password: options.current_password,
-			});
-			if (!matches) {
-				throw new DelightError({
-					message: 'Your current password is incorrect',
-					status: 400,
-					code: 'current_password_wrong',
-				});
-			}
-		} else if (user_session.created_at <= Date.now() - 1000 * 60 * 60 * 24) {
-			throw new DelightError({
-				message: 'For security reasons, you must sign in again to change your password',
-				status: 400,
-			});
-		}
+		await this.requireSignInProof(
+			user_session,
+			user_auth,
+			options.current_password,
+			'change your password',
+		);
 
 		await this.checkPasswordStrength(password);
 		const password_hash = await this.hashPassword(password);
@@ -1499,38 +1815,54 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			user_session_id,
 		});
 
-		this.sql.transaction(() => {
-			if (changed_password) {
-				// Sign out every other device, whichever method it signed in with: a
-				// password change is how someone locks out whoever learned the old one.
-				// Pending links and codes for this method go too
-				const revoke_sessions = this.sql
-					.list('user_session', {
-						select: ['id', 'type', 'user_auth_id'],
-						where: {
-							and: [
-								{ key: 'id', is: '!=', value: user_session.id },
-								{ key: 'user_id', is: '=', value: user_id },
-							],
-						},
-					})
-					.filter(
-						(session) => session.type === 'auth' || session.user_auth_id === user_auth.id,
-					);
-				revoke_sessions.forEach((session) => {
-					this.sql.delete('user_session', session.id);
+		// The rotation is built from the row as read inside the transaction that writes it:
+		// a refresh can land during the awaits above (the breached-password check fetches),
+		// and the token it handed out has to be the one this replaces. If the token moved
+		// after it was hashed, it is hashed again and the write retried
+		const read = { jwt: user_session.jwt, written: false };
+		while (!read.written) {
+			const current_hash = await hashSessionToken(user_session_id, read.jwt);
+			this.sql.transaction(() => {
+				const latest = this.sql
+					.setError(`User session not found`)
+					.get('user_session', user_session_id);
+				if (latest.jwt !== read.jwt) {
+					read.jwt = latest.jwt;
+					return;
+				}
+				if (changed_password) {
+					// Sign out every other device, whichever method it signed in with: a
+					// password change is how someone locks out whoever learned the old one.
+					// Pending links and codes for this method go too
+					const revoke_sessions = this.sql
+						.list('user_session', {
+							select: ['id', 'type', 'user_auth_id'],
+							where: {
+								and: [
+									{ key: 'id', is: '!=', value: user_session.id },
+									{ key: 'user_id', is: '=', value: user_id },
+								],
+							},
+						})
+						.filter(
+							(session) =>
+								session.type === 'auth' || session.user_auth_id === user_auth.id,
+						);
+					revoke_sessions.forEach((session) => {
+						this.sql.delete('user_session', session.id);
+					});
+					// Update the user's password hash
+					this.sql.update('user_auth', user_auth.id, {
+						password_hash,
+					});
+				}
+				this.sql.update('user_session', user_session_id, {
+					type: 'auth',
+					...this.rotatedTokenColumns(latest, current_hash, new_session),
 				});
-				// Update the user's password hash
-				this.sql.update('user_auth', user_auth.id, {
-					password_hash,
-				});
-			}
-			this.sql.update('user_session', user_session_id, {
-				type: 'auth',
-				jwt: new_session.jwt,
-				expires_at: new_session.decoded_jwt.exp * 1000,
+				read.written = true;
 			});
-		});
+		}
 
 		return {
 			user_id,
@@ -1547,11 +1879,14 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	 * The returned options should be passed to `navigator.credentials.create()` in the browser
 	 * (e.g. via `@simplewebauthn/browser`'s `startRegistration()`), and the browser's response
 	 * passed to `verifyPasskeyRegistration()`. The challenge is stored server-side (single-use).
+	 * A passkey signs in on its own and survives a password change, so adding one needs the
+	 * proof `requireSignInProof` asks for (`current_password`, or a recent session).
 	 */
 	async createPasskeyRegistrationOptions(
-		user_id: string,
+		user_session_id: string,
 		rp: PasskeyRelyingParty,
 		meta: UserSessionMeta,
+		proof: { current_password?: string } = {},
 	) {
 		const is_allowed = this.rateLimit(meta.ip_address, 'passkey_options', {
 			max_tokens: 10,
@@ -1563,6 +1898,13 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				status: 429,
 			});
 		}
+		const { user_session, user_auth, user_id } = this.signedInSession(user_session_id);
+		await this.requireSignInProof(
+			user_session,
+			user_auth,
+			proof.current_password,
+			'add a passkey',
+		);
 		const user = this.sql.setError(`Could not find user`).get('user', user_id);
 		if (user.deleted_at) {
 			throw new DelightError({
@@ -1599,15 +1941,17 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	 * Verifies a WebAuthn registration response and adds the passkey as a new sign-in
 	 * method for the user. Must be called with the response from the browser's
 	 * `navigator.credentials.create()` (started with `createPasskeyRegistrationOptions()`).
+	 * Needs the same proof as the options (`data.current_password`, or a recent session).
 	 */
 	async verifyPasskeyRegistration(
-		user_id: string,
+		user_session_id: string,
 		unsafe_response: PasskeyRegistrationResponse,
 		rp: PasskeyRelyingParty,
-		data: { name?: string },
+		data: { name?: string; current_password?: string },
 		_meta: UserSessionMeta,
 	) {
-		const response = parseSchema(PasskeyRegistrationResponse, unsafe_response);
+		const response = parsePasskeyRegistrationResponse(unsafe_response);
+		const { user_session, user_auth, user_id } = this.signedInSession(user_session_id);
 		const user = this.sql.setError(`Could not find user`).get('user', user_id);
 		if (user.deleted_at) {
 			throw new DelightError({
@@ -1615,6 +1959,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				status: 401,
 			});
 		}
+		await this.requireSignInProof(
+			user_session,
+			user_auth,
+			data.current_password,
+			'add a passkey',
+		);
 
 		// Consume the single-use challenge BEFORE the async verification so a concurrent
 		// request can't replay it while the input gate is open during the await
@@ -1733,7 +2083,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		rp: PasskeyRelyingParty,
 		meta: UserSessionMeta,
 	) {
-		const response = parseSchema(PasskeyAuthenticationResponse, unsafe_response);
+		const response = parsePasskeyAuthenticationResponse(unsafe_response);
 		const is_allowed = this.rateLimit(meta.ip_address, 'passkey_signin', {
 			max_tokens: 5,
 			refill_every_seconds: 10,
@@ -1970,16 +2320,19 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	 * Pass `password` to give the new address a password from the start; it's hashed
 	 * now and lands on the method when it's confirmed. Without one, the address signs
 	 * in with a one-time code until a password is set.
+	 * A new address signs in on its own and survives a password change, so this needs the
+	 * proof `requireSignInProof` asks for (`current_password`, or a recent session).
 	 * Returns the code to email to the new address.
 	 */
 	async addEmailSignInMethod(
-		user_id: string,
+		user_session_id: string,
 		raw_email: string,
 		meta: UserSessionMeta,
 		password?: string,
+		current_password?: string,
 	) {
 		const email = raw_email.trim().toLowerCase();
-		if (password) await this.checkPasswordStrength(password);
+		const { user_session, user_auth, user_id } = this.signedInSession(user_session_id);
 		const user = this.sql.setError(`Could not find user`).get('user', user_id);
 		if (user.deleted_at) {
 			throw new DelightError({
@@ -1987,6 +2340,13 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				status: 401,
 			});
 		}
+		await this.requireSignInProof(
+			user_session,
+			user_auth,
+			current_password,
+			'add an email address',
+		);
+		if (password) await this.checkPasswordStrength(password);
 		const is_allowed = this.rateLimit(meta.ip_address, 'add_email_signin', {
 			max_tokens: 5,
 			refill_every_seconds: 60,
@@ -2006,6 +2366,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			});
 		}
 		this.checkEmailAvailability({ email, ip_address: meta.ip_address, user_id });
+		if (!this.takeEmailSend(email, 'account')) throw emailCapError();
 
 		// Any earlier pending address is replaced: one confirmation in flight at a time
 		this.clearPendingEmailAdds(user_id);
@@ -2296,12 +2657,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		oauth_token: Omit<OauthToken, 'id' | 'created_at' | 'updated_at'>,
 		user_id: string,
 	) {
-		const update: AuthDatabaseSchema['oauth_token'] = this.convertOauthTokenToDB(
-			oauth_token as any,
-		);
-		delete (update as any)['id'];
-		delete (update as any)['created_at'];
-		delete (update as any)['updated_at'];
+		const update = this.convertOauthTokenToDB(oauth_token);
 
 		const [existing_token] = this.sql.list('oauth_token', {
 			where: {
@@ -2390,12 +2746,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		oauth_token_id: string,
 		oauth_token: Omit<OauthToken, 'id' | 'created_at' | 'updated_at'>,
 	) {
-		const update: Partial<AuthDatabaseSchema['oauth_token']> = this.convertOauthTokenToDB(
-			oauth_token as any,
-		);
-		delete update['id'];
-		delete update['created_at'];
-		delete update['updated_at'];
+		const update = this.convertOauthTokenToDB(oauth_token);
 		const updated = this.sql.update('oauth_token', oauth_token_id, update);
 		return this.convertOauthTokenFromDB(updated);
 	}
@@ -2510,7 +2861,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 
 	/** Updates the user with the given id with the given user data */
 	updateUser(user_id: string, unsafe_data: UpdateUser) {
-		const user = parseSchema(UpdateUser, unsafe_data);
+		const user = parseUpdateUser(unsafe_data);
 		const current_user = this.sql.get('user', user_id);
 		if (current_user.deleted_at) {
 			throw new DelightError({
@@ -2831,11 +3182,15 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		}
 	}
 
-	/** Creates an email verification JWT that can be sent to the user's email */
+	/**
+	 * Creates an email verification JWT that can be sent to the user's email.
+	 * `signup: true` for the email sign-up sends: anyone can trigger those, so they count
+	 * against the address's budget for such emails instead of the account's own.
+	 */
 	async createEmailVerificationToken(
 		user_session_id: string,
 		meta: UserSessionMeta,
-		options?: { code?: boolean },
+		options?: { code?: boolean; signup?: boolean },
 	) {
 		if (!user_session_id) {
 			throw new DelightError({ message: 'User session ID is required', status: 400 });
@@ -2849,6 +3204,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		const now = Date.now();
 		const user_auth_id = user_auth.id;
 		const user_id = user_auth.user_id;
+		// The requester is signed in and owns the address, so being over the cap can be said
+		const triggered_by = options?.signup ? 'anyone' : 'account';
+		if (!this.takeEmailSend(user_auth.email, triggered_by)) throw emailCapError();
 
 		let jwt: Awaited<ReturnType<typeof generateJwt<'email_verification'>>>;
 		try {
@@ -2941,6 +3299,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				status: 401,
 			});
 		}
+		// Over the cap the answer is the same as for an unknown address: nothing is sent,
+		// and the requester (who may be anyone) learns nothing
+		if (!this.takeEmailSend(email, 'anyone')) return null;
 
 		const now = Date.now();
 		let jwt: Awaited<ReturnType<typeof generateJwt<'email_signin'>>>;
@@ -3242,6 +3603,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		if (!password) {
 			throw new DelightError({ message: 'Password is required', status: 400 });
 		}
+		// The same per-address lockout as signInWithEmail: this answers the same question
+		const throttle_key = signInThrottleKey(formatted_email);
+		this.requireNotLockedOut(throttle_key);
 		const [user_auth] = this.sql.list('user_auth', {
 			limit: 1,
 			where: {
@@ -3253,9 +3617,16 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		});
 		if (!user_auth?.password_hash) {
 			await argon2Verify({ hash: await getDummyHash(), password }).catch(() => {});
+			this.recordFailedPassword(throttle_key);
 			throw new DelightError({ message: 'Incorrect email or password', status: 401 });
 		}
-		await this.verifyPasswordHash(password, user_auth.password_hash);
+		try {
+			await this.verifyPasswordHash(password, user_auth.password_hash);
+		} catch (error) {
+			this.recordFailedPassword(throttle_key);
+			throw error;
+		}
+		this.clearThrottle(throttle_key);
 	}
 
 	/**
@@ -3282,6 +3653,8 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		// that signs in by code (or was added later) gets its first password
 		const user_auth = this.findEmailSignIn(formatted_email);
 		if (!user_auth) return null;
+		// Over the cap: answered like an unknown address, nothing sent
+		if (!this.takeEmailSend(formatted_email, 'anyone')) return null;
 		const user_id = user_auth.user_id;
 		const user_auth_id = user_auth.id;
 		let jwt: Awaited<ReturnType<typeof generateJwt>>;
@@ -3446,6 +3819,11 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				expires_at: new_session.decoded_jwt.exp * 1000,
 				json: JSON.stringify(meta || {}),
 			});
+			// The reset link proves control of the mailbox: the new password works at once,
+			// whatever wrong ones others typed for this address, and the owner can prove
+			// it's them with it straight away
+			this.clearThrottle(signInThrottleKey(proving.email));
+			this.clearThrottle(proofThrottleKey(user_auth_id));
 		});
 
 		return {
@@ -4068,7 +4446,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				default_redirect_url: application.default_redirect_url || undefined,
 			}),
 		});
-		const json = JSON.parse(oauth_application.json || '{}') as Record<string, any>;
+		const json = JSON.parse(oauth_application.json || '{}') as OauthApplicationJson;
 		delete oauth_application.json;
 
 		// Add the user to the oauth application
@@ -4105,7 +4483,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		);
 		const hash = await this.hashPassword(secret);
 		const id = generateID();
-		const json = JSON.parse(existing_application.json || '{}') as Record<string, any>;
+		const json = JSON.parse(existing_application.json || '{}') as OauthApplicationJson;
 
 		// Ensure the application has a max of 5 client secrets
 		if (
@@ -4145,7 +4523,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			.setError(`OAuth application not found`)
 			.get('oauth_application', application_id);
 
-		const json = JSON.parse(existing_application.json || '{}') as Record<string, any>;
+		const json = JSON.parse(existing_application.json || '{}') as OauthApplicationJson;
 		if (!json.client_secrets || !Array.isArray(json.client_secrets)) {
 			throw new DelightError({
 				message: 'No client secrets found for this application',
@@ -4188,7 +4566,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			.setError(`OAuth application not found`)
 			.get('oauth_application', application_id);
 
-		const json = JSON.parse(existing_application.json || '{}') as Record<string, any>;
+		const json = JSON.parse(existing_application.json || '{}') as OauthApplicationJson;
 		if (!json.client_secrets || !Array.isArray(json.client_secrets)) {
 			throw new DelightError({
 				message: 'No client secrets found for this application',
@@ -4239,10 +4617,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		}
 
 		const existing_application = this.sql.get('oauth_application', id);
-		const existing_json = JSON.parse(existing_application.json || '{}') as Record<
-			string,
-			any
-		>;
+		const existing_json = JSON.parse(
+			existing_application.json || '{}',
+		) as OauthApplicationJson;
 
 		// Ensure the application name is unique
 		if (updates.name && updates.name !== existing_application.name) {
@@ -4316,7 +4693,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 					updates.default_redirect_url || existing_json.default_redirect_url || undefined,
 			}),
 		});
-		const json = JSON.parse(oauth_application.json || '{}') as Record<string, any>;
+		const json = JSON.parse(oauth_application.json || '{}') as OauthApplicationJson;
 		delete oauth_application.json;
 		return {
 			...json,
@@ -4340,7 +4717,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 	getOauthApplication(id: string, user_id?: string): OauthApplication {
 		if (user_id !== undefined) this.requireOauthApplicationUser(id, user_id);
 		const oauth_application = this.sql.get('oauth_application', id);
-		const json = JSON.parse(oauth_application.json || '{}') as Record<string, any>;
+		const json = JSON.parse(oauth_application.json || '{}') as OauthApplicationJson;
 		delete oauth_application.json;
 		return {
 			...json,
@@ -4417,7 +4794,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			),
 		).map((oauth_application_id) => {
 			const oauth_application = this.sql.get('oauth_application', oauth_application_id);
-			const json = JSON.parse(oauth_application.json || '{}') as Record<string, any>;
+			const json = JSON.parse(oauth_application.json || '{}') as OauthApplicationJson;
 			delete oauth_application.json;
 			return {
 				...json,
@@ -4515,13 +4892,14 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 
 	/**
 	 * Creates an oauth authorization code that can be exhanged for an access/refresh token.
+	 * The application gets the user's permission in the org as it is now (read from the
+	 * membership, not a session token's claim), and someone no longer in the org is refused.
 	 */
 	createOauthApplicationAuthorizationCode(
 		application_id: string,
 		authorization: {
 			user_id: string;
 			org_id: string;
-			permission: number;
 			redirect_uri: string;
 		},
 	) {
@@ -4530,6 +4908,25 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 
 		// Ensure the org exists
 		this.sql.setError(`Organization not found`).get('org', authorization.org_id); // throws if not found
+
+		// The token exchange and every refresh copy this permission on, so a token claim
+		// (up to an hour stale) would let a demoted or removed admin keep admin through it
+		const [org_user] = this.sql.list('org_user', {
+			limit: 1,
+			select: ['permission'],
+			where: {
+				and: [
+					{ key: 'org_id', is: '=', value: authorization.org_id },
+					{ key: 'user_id', is: '=', value: authorization.user_id },
+				],
+			},
+		});
+		if (!org_user) {
+			throw new DelightError({
+				message: 'You are not a member of this organization',
+				status: 403,
+			});
+		}
 
 		// Ensure the application exists
 		const existing_application = this.sql
@@ -4561,7 +4958,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			expires_at: Date.now() + 60 * 60 * 1000, // 1 hour from now
 			org_id: authorization.org_id,
 			user_id: authorization.user_id,
-			permission: authorization.permission,
+			permission: org_user.permission,
 			redirect_uri: authorization.redirect_uri,
 			json: '{}',
 		});
@@ -4730,7 +5127,7 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			new Set(oauth_application_tokens.map((token) => token.oauth_application_id)),
 		).map((oauth_application_id) => {
 			const oauth_application = this.sql.get('oauth_application', oauth_application_id);
-			const json = JSON.parse(oauth_application.json || '{}') as Record<string, any>;
+			const json = JSON.parse(oauth_application.json || '{}') as OauthApplicationJson;
 			delete oauth_application.json;
 			return {
 				...json,
@@ -4885,6 +5282,83 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		return allowed;
 	}
 
+	/** The `auth_throttle` row for a key, if there is one */
+	private throttleRow(key: string) {
+		const [row] = this.sql
+			.run<AuthDatabaseSchema['auth_throttle']>(
+				(sql) => sql`SELECT * FROM auth_throttle WHERE key = ${key} LIMIT 1`,
+			)
+			.toArray();
+		return row as AuthDatabaseSchema['auth_throttle'] | undefined;
+	}
+
+	/** Answers 429 while the address behind `key` is locked out for wrong passwords */
+	private requireNotLockedOut(key: string) {
+		const locked_until = this.throttleRow(key)?.locked_until;
+		if (locked_until && locked_until > Date.now()) {
+			throw DelightError.rateLimit(
+				'Too many incorrect passwords. Please try again in a few minutes',
+			);
+		}
+	}
+
+	/**
+	 * Counts a wrong password against an address (whether or not it has an account, so the
+	 * lockout says nothing about that). From the `SIGNIN_LOCKOUT_AFTER`th in a row it locks
+	 * the address for 30 seconds, doubling with each further one, up to 15 minutes. The
+	 * count starts again when the last wrong one is more than an hour old.
+	 */
+	private recordFailedPassword(key: string) {
+		const now = Date.now();
+		const row = this.throttleRow(key);
+		const recent = !!row && now - row.window_started_at < SIGNIN_FAILURE_FORGET_MS;
+		const count = (recent ? row.count : 0) + 1;
+		const locked_until =
+			count >= SIGNIN_LOCKOUT_AFTER
+				? now +
+					Math.min(
+						SIGNIN_LOCKOUT_BASE_MS * 2 ** (count - SIGNIN_LOCKOUT_AFTER),
+						SIGNIN_LOCKOUT_MAX_MS,
+					)
+				: null;
+		this.sql.run(
+			(sql) => sql`INSERT INTO auth_throttle (key, count, window_started_at, locked_until)
+				VALUES (${key}, ${count}, ${now}, ${locked_until})
+				ON CONFLICT (key) DO UPDATE SET count = excluded.count,
+					window_started_at = excluded.window_started_at,
+					locked_until = excluded.locked_until`,
+		);
+	}
+
+	/** Forgets an address's wrong passwords (after a successful sign-in) */
+	private clearThrottle(key: string) {
+		this.sql.run((sql) => sql`DELETE FROM auth_throttle WHERE key = ${key}`);
+	}
+
+	/**
+	 * Counts one email to `email` and says whether it may go out: at most
+	 * `EMAIL_SENDS_PER_HOUR` in an hour counted from the first. Emails anyone can trigger
+	 * (sign-in, password reset, sign-up verification) and emails a signed-in user triggers
+	 * for their own account (an email add, a verification resend) have separate budgets,
+	 * so neither can use up the other's. Over the cap nothing is counted.
+	 */
+	private takeEmailSend(email: string, triggered_by: 'anyone' | 'account') {
+		const key = `send:${triggered_by}:${email.trim().toLowerCase()}`;
+		const now = Date.now();
+		const row = this.throttleRow(key);
+		const fresh = !row || now - row.window_started_at >= EMAIL_SEND_WINDOW_MS;
+		if (!fresh && row.count >= EMAIL_SENDS_PER_HOUR) return false;
+		const count = fresh ? 1 : row.count + 1;
+		const window_started_at = fresh ? now : row.window_started_at;
+		this.sql.run(
+			(sql) => sql`INSERT INTO auth_throttle (key, count, window_started_at)
+				VALUES (${key}, ${count}, ${window_started_at})
+				ON CONFLICT (key) DO UPDATE SET count = excluded.count,
+					window_started_at = excluded.window_started_at`,
+		);
+		return true;
+	}
+
 	/** Timestamp of the last expired-session sweep (throttles cleanupExpiredSessions) */
 	private last_session_cleanup = 0;
 
@@ -4907,6 +5381,12 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				OR (type = 'auth' AND expires_at < ${stale_auth_cutoff})`,
 		);
 		this.sql.run((sql) => sql`DELETE FROM webauthn_challenge WHERE expires_at < ${now}`);
+		const day_ago = now - 1000 * 60 * 60 * 24;
+		this.sql.run(
+			(sql) => sql`DELETE FROM auth_throttle
+				WHERE window_started_at < ${day_ago}
+				AND (locked_until IS NULL OR locked_until < ${day_ago})`,
+		);
 	}
 
 	private initializeDB() {
@@ -4984,11 +5464,11 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 		} satisfies OauthToken;
 	}
 
-	private convertOauthTokenToDB(token: OauthToken) {
+	/** The columns an oauth token writes: never its id or timestamps, which the row keeps */
+	private convertOauthTokenToDB(
+		token: Omit<OauthToken, 'id' | 'created_at' | 'updated_at'>,
+	) {
 		return {
-			id: token.id,
-			created_at: token.created_at,
-			updated_at: token.updated_at,
 			access_token: token.access_token,
 			access_token_expires_at: token.access_token_expires_at,
 			refresh_token: token.refresh_token,
@@ -5000,6 +5480,9 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 			account_name: token.account_name,
 			account_image: token.account_image,
 			json: JSON.stringify({ payload: token.payload }),
-		} satisfies AuthDatabaseSchema['oauth_token'];
+		} satisfies Omit<
+			AuthDatabaseSchema['oauth_token'],
+			'id' | 'created_at' | 'updated_at'
+		>;
 	}
 }

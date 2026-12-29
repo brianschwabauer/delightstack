@@ -288,14 +288,36 @@ export function createAuthHandle<Config extends AuthConfig>(
 		// 4. Extract JWT from: cookie > Authorization header > ?auth= query param
 		// (query param is opt-in: URLs leak into Referer headers, browser
 		// history, and server logs, so it must never be a default token source)
+		const cookie_jwt = getSessionCookie(event.cookies, config);
 		let jwt: string | undefined =
-			getSessionCookie(event.cookies, config) ||
+			cookie_jwt ||
 			event.request.headers.get('Authorization')?.match(/Bearer\s+([^\s;]+)/)?.[1] ||
 			(config.allow_query_token ? event.url.searchParams.get('auth') : null) ||
 			undefined;
 
-		// 5. Decode JWT and refresh if expired
+		// 5. Decode JWT and refresh if expired. A rotation only happens where the new token
+		// is sure to reach the client, once per request:
+		// - A token from the header or query rotates only on the refresh route, whose body
+		//   hands the new one back. Anywhere else it would leave only as a Set-Cookie header
+		//   that such a client ignores, and the old token it keeps sending would soon count
+		//   as reuse and end the session. Elsewhere it is no session.
+		// - A cookie token rotates on any request but two: a WebSocket upgrade, whose
+		//   response can't be relied on to carry a cookie, and an auth route, since the
+		//   routes that rotate (refresh, org switch...) do it themselves with this token.
+		//   Those read the session's current claims instead and leave the cookie as it is.
+		const base_path = config.base_path;
+		const pathname = event.url.pathname;
+		const is_refresh_request =
+			event.request.method === 'POST' && pathname === `${base_path}/session/refresh`;
+		const is_auth_route = pathname.startsWith(base_path);
+		const is_upgrade =
+			event.request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
 		let session: SessionToken<'auth'> | null = null;
+		let session_rotated = false;
+		/** The session came from `readSessionClaims`: `jwt` is still the expired token */
+		let claims_only = false;
+		/** The refresh failed for a reason other than the token being refused */
+		let keep_cookie = false;
 		if (jwt) {
 			try {
 				const decoded = await decodeJwt<'auth'>(config.secret, jwt);
@@ -306,13 +328,35 @@ export function createAuthHandle<Config extends AuthConfig>(
 				const apiErr = DelightError.is(error) ? error : DelightError.from(error);
 				// Only a session token refreshes into a session. The other signed tokens
 				// (sign-in links, resets, verifications) expire for good
-				if (apiErr.detail === 'auth/expired' && jwt && readJwtType(jwt) === 'auth') {
+				const refreshable =
+					apiErr.detail === 'auth/expired' && readJwtType(jwt) === 'auth';
+				const rotate = refreshable && !!cookie_jwt && !is_upgrade && !is_auth_route;
+				const read_claims =
+					refreshable && (cookie_jwt ? is_upgrade || is_auth_route : is_refresh_request);
+				if (rotate || read_claims) {
 					try {
 						const jti = extractJwtRefreshToken(jwt);
-						const refreshed = await getAuth().refreshSession(jti, meta);
-						jwt = refreshed.jwt;
-						session = refreshed.decoded_jwt as SessionToken<'auth'>;
-					} catch {
+						// The expired token itself goes along: only the session's current token
+						// rotates it, and an older one presented again ends the session
+						if (rotate) {
+							const refreshed = await getAuth().refreshSession(jti, meta, jwt);
+							jwt = refreshed.jwt;
+							session = refreshed.decoded_jwt as SessionToken<'auth'>;
+							session_rotated = true;
+						} else {
+							session = (await getAuth().readSessionClaims(
+								jti,
+								jwt,
+							)) as SessionToken<'auth'>;
+							claims_only = true;
+						}
+					} catch (refresh_error: unknown) {
+						// Only a refusal means the token is done for: the Durable Object's 404
+						// for a session that is gone, or its 401 for a deleted account.
+						// Anything else, an unreachable Durable Object say, leaves the cookie
+						// for the next request to try again
+						const refusal_status = DelightError.from(refresh_error).status;
+						keep_cookie = refusal_status !== 404 && refusal_status !== 401;
 						jwt = undefined;
 						session = null;
 					}
@@ -326,10 +370,10 @@ export function createAuthHandle<Config extends AuthConfig>(
 		// 6. Update session cookie
 		if (session && jwt) {
 			const current_cookie = getSessionCookie(event.cookies, config);
-			if (current_cookie !== jwt) {
+			if (!claims_only && current_cookie !== jwt) {
 				setSessionCookie(event.cookies, config, jwt);
 			}
-		} else {
+		} else if (!keep_cookie) {
 			const has_cookie = !!getSessionCookie(event.cookies, config);
 			if (has_cookie) {
 				deleteSessionCookie(event.cookies, config);
@@ -376,9 +420,11 @@ export function createAuthHandle<Config extends AuthConfig>(
 						entitlements: org_token.e,
 					}
 				: null;
-		// Same rule as the org routes' admin check: the admin permission bit in the token.
-		// Left undefined when the app defines no such permission, so code that only
-		// restricts known non-admins (the billing routes) doesn't lock every member out.
+		// The admin permission bit in the token. The org routes' admin check reads the
+		// Durable Object instead, so a member demoted since the token was issued still
+		// reads true here until it refreshes. Left undefined when the app defines no such
+		// permission, so code that only restricts known non-admins (the billing routes)
+		// doesn't lock every member out.
 		const is_org_admin = !(config.permissions as readonly string[]).includes(
 			config.org_admin_permission,
 		)
@@ -426,8 +472,9 @@ export function createAuthHandle<Config extends AuthConfig>(
 			org_state,
 			setPreferences,
 			setOrgState,
+			// No raw token: this is serialized into the page, where any script could read
+			// what the HttpOnly cookie keeps from it
 			auth_client_data: {
-				jwt: jwt || null,
 				session,
 				org_id,
 				preferences,
@@ -445,11 +492,9 @@ export function createAuthHandle<Config extends AuthConfig>(
 		// stand-in env throws on any binding access, that turns every page into a 500
 		Object.defineProperties(event.locals, Object.getOwnPropertyDescriptors(locals));
 
-		// 14. Check if URL matches auth routes
-		const base_path = config.base_path;
-		const pathname = event.url.pathname;
-
-		if (pathname.startsWith(base_path)) {
+		// 14. Check if URL matches auth routes. Step 5 never rotates on these paths, so the
+		// cookie only changes when the route itself issues a token
+		if (is_auth_route) {
 			const route_path = pathname.slice(base_path.length) || '/';
 			const method = event.request.method;
 
@@ -497,7 +542,7 @@ export function createAuthHandle<Config extends AuthConfig>(
 					}
 				};
 
-				const response = await match.handler({
+				let response = await match.handler({
 					event,
 					config,
 					auth: getAuth(),
@@ -517,6 +562,18 @@ export function createAuthHandle<Config extends AuthConfig>(
 						const data = (await cloned.json()) as Record<string, unknown>;
 						if (data.jwt && typeof data.jwt === 'string') {
 							await applySession(data.jwt, data.decoded_jwt as { uid?: string });
+							// The cookie now carries the token. Left in the body, any script on the
+							// page could fetch it and read what HttpOnly keeps from it
+							if (!config.session.return_token) {
+								delete data.jwt;
+								const headers = new Headers(response.headers);
+								headers.delete('Content-Length');
+								response = new Response(JSON.stringify(data), {
+									status: response.status,
+									statusText: response.statusText,
+									headers,
+								});
+							}
 						}
 					} catch {
 						// ignore parse errors
@@ -582,13 +639,18 @@ export function createAuthHandle<Config extends AuthConfig>(
 					);
 				}
 
+				// Only a token that changed goes back. Setting the one the request arrived with
+				// could put back a token that a parallel refresh replaced meanwhile, and once
+				// that one is past its grace window the next refresh ends the session
 				const final_jwt = getSessionCookie(event.cookies, config);
 				if (final_jwt) {
-					response.headers.append(
-						'Set-Cookie',
-						serializeSessionCookie(config, final_jwt),
-					);
-				} else if (session && !getSessionCookie(event.cookies, config)) {
+					if (final_jwt !== cookie_jwt) {
+						response.headers.append(
+							'Set-Cookie',
+							serializeSessionCookie(config, final_jwt),
+						);
+					}
+				} else if (session) {
 					// Session was deleted during this request (e.g. signout)
 					response.headers.append('Set-Cookie', serializeDeleteSessionCookie(config));
 				}
@@ -597,11 +659,50 @@ export function createAuthHandle<Config extends AuthConfig>(
 		}
 
 		// 15. Not an auth route — resolve normally
-		const response = await resolve(event);
+		let response = await resolve(event);
 
-		// 16. Flush dirty cookies
+		// 16. Post-resolve: intercept 500 JSON responses and normalize
+		if (
+			response.status === 500 &&
+			response.headers.get('content-type')?.startsWith('application/json')
+		) {
+			// Read from a clone, so a body that isn't JSON leaves this response intact
+			try {
+				const body: unknown = await response.clone().json();
+				const normalized = DelightError.from(body).toResponse();
+				// The cookies SvelteKit wrote, a rotated session token among them, would
+				// otherwise be lost with the original
+				for (const cookie of response.headers.getSetCookie()) {
+					normalized.headers.append('Set-Cookie', cookie);
+				}
+				response = normalized;
+			} catch {
+				// not JSON: keep the original
+			}
+		}
+
+		// 17. Flush what loads, actions, endpoints and later handles wrote through
+		// `locals.setPreferences` / `locals.setOrgState`. SvelteKit adds `event.cookies`
+		// to the response inside `resolve` (and refuses `cookies.set` once it returns),
+		// so these go on the response as Set-Cookie headers.
+		const set_cookies: string[] = [];
+		// The token step 5 rotated, too: a later handle that answered by itself (a sync or
+		// CRUD route, say) skipped SvelteKit's cookie pipeline, and without it the browser
+		// keeps the replaced token, which ends the session once its grace window is over
+		const session_cookie_prefix = `${config.cookies.session_name}=`;
+		if (
+			session_rotated &&
+			jwt &&
+			!response.headers
+				.getSetCookie()
+				.some((cookie) => cookie.startsWith(session_cookie_prefix))
+		) {
+			set_cookies.push(serializeSessionCookie(config, jwt));
+		}
 		if (preferences_dirty) {
-			await setPreferencesCookie(event.cookies, config, config.secret, preferences);
+			set_cookies.push(
+				await serializePreferencesCookie(config, config.secret, preferences),
+			);
 			preferences_dirty = false;
 		}
 		if (preferences_persist && session) {
@@ -613,23 +714,39 @@ export function createAuthHandle<Config extends AuthConfig>(
 			preferences_persist = false;
 		}
 		if (org_state_dirty && org_id) {
-			await setOrgStateCookie(event.cookies, config, config.secret, org_id, org_state);
+			set_cookies.push(
+				await serializeOrgStateCookie(config, config.secret, org_id, org_state),
+			);
 		}
-
-		// 17. Post-resolve: intercept 500 JSON responses and normalize
-		if (
-			response.status === 500 &&
-			response.headers.get('content-type')?.startsWith('application/json')
-		) {
-			try {
-				const body = await response.json();
-				const error = DelightError.from(body);
-				return error.toResponse();
-			} catch {
-				// ignore
-			}
-		}
-
-		return response;
+		return appendSetCookies(response, set_cookies);
 	};
+}
+
+/**
+ * Appends Set-Cookie headers to a response. A response straight from `fetch` or
+ * `Response.redirect()` has immutable headers, so it's copied into one that takes them.
+ * A WebSocket upgrade goes back untouched: a copy would lose its `webSocket`, and the
+ * Response constructor refuses status 101.
+ */
+function appendSetCookies(response: Response, set_cookies: string[]): Response {
+	if (!set_cookies.length) return response;
+	if (
+		response.status === 101 ||
+		(response as Response & { webSocket?: unknown }).webSocket
+	) {
+		return response;
+	}
+	let target = response;
+	try {
+		target.headers.append('Set-Cookie', set_cookies[0]);
+	} catch {
+		target = new Response(response.body, {
+			status: response.status,
+			statusText: response.statusText,
+			headers: new Headers(response.headers),
+		});
+		target.headers.append('Set-Cookie', set_cookies[0]);
+	}
+	for (const cookie of set_cookies.slice(1)) target.headers.append('Set-Cookie', cookie);
+	return target;
 }

@@ -1,6 +1,7 @@
 import { DelightError } from '@delightstack/utilities';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { matchRoute, safeRedirect } from './auth.routes.js';
+import { signState, verifyState } from '../sveltekit/cookies.js';
 
 type RouteCtx = Parameters<NonNullable<ReturnType<typeof matchRoute>>['handler']>[0];
 
@@ -78,9 +79,17 @@ function makeCtx(options: FakeCtxOptions = {}): RouteCtx {
 			},
 			...options.config,
 		},
-		auth: options.auth ?? {},
+		auth: {
+			// The Durable Object agrees with the token unless a test says otherwise
+			getUserPermissions: async (_user_id: string, org_id: string) => {
+				const list = PERMISSIONS.filter((_, bit) => ((org[org_id]?.p ?? 0) >> bit) & 1);
+				return { list, count: list.length, hasMore: false };
+			},
+			...options.auth,
+		},
 		locals: {
 			session,
+			jwt: session ? 'current.jwt' : null,
 			user: session ? { id: uid, name: 'Test', email: 'test@example.com' } : null,
 			org_id: options.org_id ?? Object.keys(options.orgs ?? {})[0] ?? null,
 			org_state: {},
@@ -129,6 +138,29 @@ async function startOauth(path: string, options: OauthCtxOptions) {
 	return { response, state, nonce, set_cookie };
 }
 
+/**
+ * Starts a POST connect flow (`/signin/:vendor/connect` or `/oauth/:vendor/connect`). The
+ * proof check passes unless `options.auth` stubs `checkSignInProof` otherwise
+ */
+async function startConnect(path: string, options: OauthCtxOptions) {
+	const match = matchRoute('POST', path);
+	if (!match) throw new Error(`No route for POST ${path}`);
+	const checkSignInProof = vi.fn(async () => {});
+	const ctx = makeCtx({
+		...options,
+		params: match.params,
+		auth: { checkSignInProof, ...options.auth },
+	});
+	(ctx.config as unknown as { oauth: unknown }).oauth = options.oauth;
+	const response = await match.handler(ctx);
+	const body = (await response.json()) as { url?: string; code?: string };
+	const url = body.url ? new URL(body.url) : undefined;
+	const state = url?.searchParams.get('state') ?? '';
+	const set_cookie = response.headers.get('set-cookie') ?? '';
+	const nonce = set_cookie.match(/auth-oauth-state=([^;]*)/)?.[1] ?? '';
+	return { response, body, url, state, nonce, set_cookie, checkSignInProof };
+}
+
 /** Calls an OAuth callback route as the provider's redirect would */
 async function callOauthCallback(path: string, options: OauthCtxOptions) {
 	const { match, ctx } = oauthCtx(path, options);
@@ -157,8 +189,8 @@ describe('matchRoute', () => {
 			expect(result).not.toBeNull();
 		});
 
-		it('matches GET /signin/email/verify', () => {
-			const result = matchRoute('GET', '/signin/email/verify');
+		it('matches POST /signin/email/verify', () => {
+			const result = matchRoute('POST', '/signin/email/verify');
 			expect(result).not.toBeNull();
 		});
 
@@ -223,8 +255,8 @@ describe('matchRoute', () => {
 			expect(result).not.toBeNull();
 		});
 
-		it('matches GET /email/verify/confirm', () => {
-			const result = matchRoute('GET', '/email/verify/confirm');
+		it('matches POST /email/verify/confirm', () => {
+			const result = matchRoute('POST', '/email/verify/confirm');
 			expect(result).not.toBeNull();
 		});
 
@@ -385,8 +417,16 @@ describe('matchRoute', () => {
 			expect(result!.params.id).toBe('oa_123');
 		});
 
-		it('matches GET /oauth/:vendor and extracts vendor param', () => {
-			const result = matchRoute('GET', '/oauth/google');
+		it('matches POST /oauth/:vendor/connect and extracts vendor param', () => {
+			const result = matchRoute('POST', '/oauth/google/connect');
+			expect(result).not.toBeNull();
+			expect(result!.params.vendor).toBe('google');
+			// Started only by the POST, which asks for proof
+			expect(matchRoute('GET', '/oauth/google')).toBeNull();
+		});
+
+		it('matches POST /signin/:vendor/connect and extracts vendor param', () => {
+			const result = matchRoute('POST', '/signin/google/connect');
 			expect(result).not.toBeNull();
 			expect(result!.params.vendor).toBe('google');
 		});
@@ -813,8 +853,8 @@ describe('matchRoute', () => {
 	});
 
 	describe('route priority', () => {
-		it('prefers /signin/email/verify over /signin/:vendor with email', () => {
-			const result = matchRoute('GET', '/signin/email/verify');
+		it('matches POST /signin/email/verify as itself, not a vendor', () => {
+			const result = matchRoute('POST', '/signin/email/verify');
 			expect(result).not.toBeNull();
 			// If this matched /signin/:vendor, params would have vendor='email'
 			// It should match the literal route instead
@@ -973,10 +1013,11 @@ describe('sign-in methods: removing, and adding an email', () => {
 		});
 		expect(response.status).toBe(204);
 		expect(addEmailSignInMethod).toHaveBeenCalledWith(
-			'user_1',
+			'us_1',
 			'p@example.com',
 			{},
 			'a-long-password-42',
+			undefined,
 		);
 	});
 
@@ -1068,7 +1109,7 @@ describe('OAuth sign-in: the provider prompt', () => {
 		return new URL(response.headers.get('location')!);
 	}
 
-	it('passes prompt=select_account through, so linking shows the chooser', async () => {
+	it('passes prompt=select_account through, so the chooser shows', async () => {
 		expect((await start('?prompt=select_account')).searchParams.get('prompt')).toBe(
 			'select_account',
 		);
@@ -1131,14 +1172,20 @@ describe('OAuth providers with sign_in: false', () => {
 	});
 
 	it('still serves the connect route', async () => {
-		const response = await get('/oauth/crm');
-		expect(response.status).toBe(302);
-		const location = new URL(response.headers.get('location')!);
+		const started = await startConnect('/oauth/crm/connect', { oauth: { crm } });
+		expect(started.response.status).toBe(200);
+		const location = started.url!;
 		expect(location.origin + location.pathname).toBe('https://crm.example.com/authorize');
 		expect(location.searchParams.get('redirect_uri')).toBe(
 			'https://app.example.com/api/auth/oauth/crm/callback',
 		);
 		expect(location.searchParams.get('scope')).toBe('openid contacts');
+	});
+
+	it('answers 404 to linking it as a sign-in method', async () => {
+		const started = await startConnect('/signin/crm/connect', { oauth: { crm } });
+		expect(started.response.status).toBe(404);
+		expect(started.url).toBeUndefined();
 	});
 
 	it('still connects the account on the connect callback', async () => {
@@ -1147,7 +1194,7 @@ describe('OAuth providers with sign_in: false', () => {
 			vi.fn(async () => Response.json({ access_token: 'at', expires_in: 3600 })),
 		);
 		const connectOauthAccount = vi.fn(async () => ({}));
-		const started = await startOauth('/oauth/crm', { oauth: { crm } });
+		const started = await startConnect('/oauth/crm/connect', { oauth: { crm } });
 		const response = await callOauthCallback(
 			`/oauth/crm/callback?code=abc&state=${started.state}`,
 			{
@@ -1388,9 +1435,115 @@ describe('OAuth state is bound to the browser that started the flow', () => {
 		expect(data.connect_user_id).toBeUndefined();
 	});
 
-	it('links when the same signed-in user started the flow, and only them', async () => {
+	it('never links from GET /signin/:vendor, even signed in', async () => {
 		stubProvider();
 		const started = await startOauth('/signin/google', {
+			uid: 'user_1',
+			oauth: { google },
+		});
+		expect(decodeState(started.state)).toMatchObject({ intent: 'signin' });
+		expect(decodeState(started.state).uid).toBeUndefined();
+		const signInWithOauth = signInStub();
+		await callOauthCallback(`/signin/google/callback?code=abc&state=${started.state}`, {
+			uid: 'user_1',
+			oauth: { google },
+			cookies: { 'auth-oauth-state': started.nonce },
+			auth: { signInWithOauth },
+		});
+		const [, data] = signInWithOauth.mock.calls[0] as unknown as [
+			unknown,
+			{ connect_user_id?: string },
+		];
+		expect(data.connect_user_id).toBeUndefined();
+	});
+
+	it('POST /signin/:vendor/connect needs the proof, then answers a URL that links', async () => {
+		const required = await startConnect('/signin/google/connect', {
+			oauth: { google },
+			auth: {
+				checkSignInProof: vi.fn(async () => {
+					throw new DelightError({
+						message: 'Enter your current password',
+						status: 400,
+						code: 'current_password_required',
+					});
+				}),
+			},
+		});
+		expect(required.response.status).toBe(400);
+		expect(required.body.code).toBe('current_password_required');
+		expect(required.url).toBeUndefined();
+		expect(required.set_cookie).toBe('');
+
+		const started = await startConnect('/signin/google/connect', {
+			oauth: { google },
+			body: {
+				current_password: 'hunter2',
+				redirect: '/account',
+				prompt: 'select_account',
+			},
+		});
+		expect(started.response.status).toBe(200);
+		expect(started.checkSignInProof).toHaveBeenCalledWith('us_1', {
+			current_password: 'hunter2',
+		});
+		expect(started.url!.origin + started.url!.pathname).toBe(
+			'https://accounts.example.com/auth',
+		);
+		expect(started.url!.searchParams.get('redirect_uri')).toBe(
+			'https://app.example.com/api/auth/signin/google/callback',
+		);
+		expect(started.url!.searchParams.get('prompt')).toBe('select_account');
+		expect(decodeState(started.state)).toMatchObject({
+			nonce: started.nonce,
+			intent: 'connect',
+			uid: 'user_1',
+			redirect: '/account',
+		});
+		expect(started.set_cookie).toContain('HttpOnly');
+		expect(started.set_cookie).toContain('Max-Age=600');
+
+		const signed_out = await startConnect('/signin/google/connect', {
+			uid: null,
+			oauth: { google },
+		});
+		expect(signed_out.response.status).toBe(401);
+	});
+
+	it('POST /oauth/:vendor/connect needs the same proof', async () => {
+		const refused = await startConnect('/oauth/google/connect', {
+			oauth: { google },
+			auth: {
+				checkSignInProof: vi.fn(async () => {
+					throw new DelightError({
+						message: 'Your current password is incorrect',
+						status: 400,
+						code: 'current_password_wrong',
+					});
+				}),
+			},
+		});
+		expect(refused.response.status).toBe(400);
+		expect(refused.body.code).toBe('current_password_wrong');
+		expect(refused.url).toBeUndefined();
+
+		const started = await startConnect('/oauth/google/connect', {
+			oauth: { google },
+			body: { current_password: 'hunter2', capabilities: ['profile', 'drive'] },
+		});
+		expect(started.checkSignInProof).toHaveBeenCalledWith('us_1', {
+			current_password: 'hunter2',
+		});
+		expect(decodeState(started.state)).toMatchObject({
+			intent: 'connect',
+			uid: 'user_1',
+			capabilities: ['profile', 'drive'],
+		});
+	});
+
+	it('links when the same signed-in user started the flow, and only them', async () => {
+		stubProvider();
+		const started = await startConnect('/signin/google/connect', {
 			uid: 'user_1',
 			oauth: { google },
 		});
@@ -1411,25 +1564,40 @@ describe('OAuth state is bound to the browser that started the flow', () => {
 			{ connect_user_id?: string },
 		];
 		expect(same_data.connect_user_id).toBe('user_1');
+	});
 
-		const other = signInStub();
-		await callOauthCallback(`/signin/google/callback?code=abc&state=${started.state}`, {
-			uid: 'user_2',
+	it('refuses a linking flow that comes back to another user, or to nobody', async () => {
+		const fetchMock = stubProvider();
+		const started = await startConnect('/signin/google/connect', {
+			uid: 'user_1',
 			oauth: { google },
-			cookies: { 'auth-oauth-state': started.nonce },
-			auth: { signInWithOauth: other },
 		});
-		const [, other_data] = other.mock.calls[0] as unknown as [
-			unknown,
-			{ connect_user_id?: string },
-		];
-		expect(other_data.connect_user_id).toBeUndefined();
+		// Taken as a plain sign-in, it would sign the provider account in (or up) over
+		// whoever is signed in now
+		for (const uid of ['user_2', null]) {
+			const signInWithOauth = signInStub();
+			const response = await callOauthCallback(
+				`/signin/google/callback?code=abc&state=${started.state}`,
+				{
+					uid,
+					oauth: { google },
+					cookies: { 'auth-oauth-state': started.nonce },
+					auth: { signInWithOauth },
+				},
+			);
+			expect(response.status).toBe(400);
+			expect(((await response.json()) as { code: string }).code).toBe(
+				'oauth/invalid_state',
+			);
+			expect(signInWithOauth).not.toHaveBeenCalled();
+		}
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	it('refuses a connect callback for a different user than the one who started it', async () => {
 		const fetchMock = stubProvider();
 		const connectOauthAccount = vi.fn(async () => ({}));
-		const started = await startOauth('/oauth/google', {
+		const started = await startConnect('/oauth/google/connect', {
 			uid: 'attacker',
 			oauth: { google },
 		});
@@ -1560,7 +1728,7 @@ describe('oauth_error_redirect', () => {
 				}),
 			),
 		);
-		const started = await startOauth('/signin/google', {
+		const started = await startConnect('/signin/google/connect', {
 			uid: 'user_1',
 			oauth: { google },
 		});
@@ -1688,6 +1856,115 @@ describe('invitation list', () => {
 	});
 });
 
+describe('admin routes read current membership, not the token', () => {
+	const ADMIN = 0b0111; // org:read + org:write + org:admin
+
+	// Each admin-gated route, with what it would change if let through
+	const ADMIN_ROUTES: { method: string; path: string; body?: unknown; effect: string }[] =
+		[
+			{
+				method: 'POST',
+				path: '/invitation',
+				body: { permission: ADMIN },
+				effect: 'createInvitation',
+			},
+			{ method: 'GET', path: '/invitation', effect: 'listInvitations' },
+			{
+				method: 'PATCH',
+				path: '/invitation/inv_1',
+				body: { permission: ADMIN },
+				effect: 'updateInvitation',
+			},
+			{ method: 'DELETE', path: '/invitation/inv_1', effect: 'deleteInvitation' },
+			{
+				method: 'PATCH',
+				path: '/org/org_1',
+				body: { name: 'Mine now' },
+				effect: 'updateOrg',
+			},
+			{
+				method: 'PATCH',
+				path: '/org/org_1/user/user_2',
+				body: { permission: ADMIN },
+				effect: 'updateUserPermission',
+			},
+			{
+				method: 'DELETE',
+				path: '/org/org_1/user/user_2',
+				effect: 'updateUserPermission',
+			},
+		];
+
+	function staleAuth(current: string[]) {
+		return {
+			getUserPermissions: vi.fn(async () => ({
+				list: current,
+				count: current.length,
+				hasMore: false,
+			})),
+			getOrg: vi.fn(async () => ({ id: 'org_1', owner_id: 'owner_1' })),
+			getInvitation: vi.fn(async () => ({ id: 'inv_1', org_id: 'org_1' })),
+			createInvitation: vi.fn(async () => ({ id: 'inv_2' })),
+			listInvitations: vi.fn(async () => ({ list: [], count: 0, hasMore: false })),
+			updateInvitation: vi.fn(async () => ({ id: 'inv_1' })),
+			deleteInvitation: vi.fn(async () => {}),
+			updateOrg: vi.fn(async () => {}),
+			updateUserPermission: vi.fn(async () => {}),
+		};
+	}
+
+	it.each(ADMIN_ROUTES)(
+		'$method $path answers 403 to a removed admin whose token still claims admin',
+		async ({ method, path, body, effect }) => {
+			const auth = staleAuth([]);
+			const { response } = await callRoute(method, path, {
+				orgs: { org_1: ADMIN },
+				body,
+				auth,
+			});
+			expect(response.status).toBe(403);
+			expect(auth.getUserPermissions).toHaveBeenCalledWith('user_1', 'org_1');
+			expect(auth[effect as keyof typeof auth]).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(ADMIN_ROUTES)(
+		'$method $path answers 403 to a demoted admin whose token still claims admin',
+		async ({ method, path, body, effect }) => {
+			const auth = staleAuth(['org:read', 'org:write']);
+			const { response } = await callRoute(method, path, {
+				orgs: { org_1: ADMIN },
+				body,
+				auth,
+			});
+			expect(response.status).toBe(403);
+			expect(auth[effect as keyof typeof auth]).not.toHaveBeenCalled();
+		},
+	);
+
+	it('lets in an admin promoted since their token was issued', async () => {
+		const auth = staleAuth(['org:read', 'org:admin']);
+		const { response } = await callRoute('POST', '/invitation', {
+			orgs: { org_1: 0b0001 },
+			body: { permission: 0b0001 },
+			auth,
+		});
+		expect(response.status).toBe(201);
+		expect(auth.createInvitation).toHaveBeenCalled();
+	});
+
+	it('still lets the owner in without the admin permission', async () => {
+		const auth = staleAuth(['org:read']);
+		auth.getOrg = vi.fn(async () => ({ id: 'org_1', owner_id: 'user_1' }));
+		const { response } = await callRoute('POST', '/invitation', {
+			orgs: { org_1: 0b0001 },
+			body: { permission: 0b0001 },
+			auth,
+		});
+		expect(response.status).toBe(201);
+	});
+});
+
 describe('routes pass the caller for ownership checks', () => {
 	it('DELETE /session/:id', async () => {
 		const revokeSession = vi.fn(async () => {});
@@ -1728,13 +2005,41 @@ describe('password reset request', () => {
 			auth: { createPasswordResetToken: vi.fn(async () => null) },
 		});
 		const sendEmail = vi.fn(async () => {});
-		(ctx.config as unknown as { email: unknown }).email = { sendEmail };
+		(ctx.config as unknown as { email: unknown }).email = {
+			sendEmail,
+			link_paths: { 'password-reset': '/reset-password' },
+		};
 		const response = await match.handler(ctx);
 		expect(response.status).toBe(204);
 		expect(sendEmail).not.toHaveBeenCalled();
 	});
 
-	it('emails the link when the account exists', async () => {
+	it("emails a link to the app's reset page that carries the token", async () => {
+		const match = matchRoute('POST', '/password/reset')!;
+		const ctx = makeCtx({
+			uid: null,
+			body: { email: 'someone@example.com' },
+			auth: { createPasswordResetToken: vi.fn(async () => ({ jwt: 'reset.jwt' })) },
+		});
+		const sendEmail = vi.fn(async (_options: { link?: string; html: string }) => {});
+		(ctx.config as unknown as { email: unknown }).email = {
+			sendEmail,
+			link_paths: { 'password-reset': '/reset-password' },
+		};
+		const response = await match.handler(ctx);
+		expect(response.status).toBe(204);
+		const link = 'https://app.example.com/reset-password?token=reset.jwt';
+		expect(sendEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: 'someone@example.com',
+				type: 'password-reset',
+				link,
+			}),
+		);
+		expect(sendEmail.mock.calls[0][0].html).toContain(`href="${link}"`);
+	});
+
+	it('still links to the reset page with email.link off', async () => {
 		const match = matchRoute('POST', '/password/reset')!;
 		const ctx = makeCtx({
 			uid: null,
@@ -1742,12 +2047,230 @@ describe('password reset request', () => {
 			auth: { createPasswordResetToken: vi.fn(async () => ({ jwt: 'reset.jwt' })) },
 		});
 		const sendEmail = vi.fn(async () => {});
+		(ctx.config as unknown as { email: unknown }).email = {
+			sendEmail,
+			link: false,
+			base_url: 'https://mail.example.com',
+			link_paths: { 'password-reset': '/reset-password' },
+		};
+		await match.handler(ctx);
+		expect(sendEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				link: 'https://mail.example.com/reset-password?token=reset.jwt',
+			}),
+		);
+	});
+
+	it('fails with a config error naming link_paths when no reset page is set', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const createPasswordResetToken = vi.fn(async () => ({ jwt: 'reset.jwt' }));
+		const match = matchRoute('POST', '/password/reset')!;
+		const ctx = makeCtx({
+			uid: null,
+			body: { email: 'someone@example.com' },
+			auth: { createPasswordResetToken },
+		});
+		const sendEmail = vi.fn(async () => {});
 		(ctx.config as unknown as { email: unknown }).email = { sendEmail };
 		const response = await match.handler(ctx);
-		expect(response.status).toBe(204);
-		expect(sendEmail).toHaveBeenCalledWith(
-			expect.objectContaining({ to: 'someone@example.com', type: 'password-reset' }),
+		expect(response.status).toBe(500);
+		const logged = log.mock.calls[0]?.[1];
+		expect(DelightError.is(logged)).toBe(true);
+		expect((logged as DelightError).message).toContain(
+			"email.link_paths['password-reset']",
 		);
+		expect(createPasswordResetToken).not.toHaveBeenCalled();
+		expect(sendEmail).not.toHaveBeenCalled();
+		log.mockRestore();
+	});
+});
+
+describe('sign-in and verification email links', () => {
+	type SentEmail = { link?: string; code?: string; html: string; text: string };
+
+	function emailCtx(
+		path: string,
+		email: Record<string, unknown>,
+		auth: Record<string, unknown>,
+	) {
+		const match = matchRoute('POST', path)!;
+		const ctx = makeCtx({ body: { email: 'someone@example.com' }, auth });
+		const sendEmail = vi.fn(async (_options: SentEmail) => {});
+		(ctx.config as unknown as { email: unknown }).email = { sendEmail, ...email };
+		return { run: () => match.handler(ctx), sendEmail };
+	}
+
+	const signInToken = () => vi.fn(async () => ({ jwt: 'signin.jwt', code: 'a3k9qx' }));
+
+	it('sends the code and no link when no sign-in page is set', async () => {
+		const { run, sendEmail } = emailCtx(
+			'/signin/email/magic',
+			{ code: true },
+			{ createEmailSignInToken: signInToken() },
+		);
+		expect((await run()).status).toBe(204);
+		const sent = sendEmail.mock.calls[0][0];
+		expect(sent.code).toBe('a3k9qx');
+		expect(sent.link).toBeUndefined();
+		expect(sent.html).toContain('a3k9qx');
+		expect(sent.html).not.toContain('<a ');
+		expect(sent.text).not.toContain('http');
+	});
+
+	it("links a sign-in email to the app's page, not an API route", async () => {
+		const { run, sendEmail } = emailCtx(
+			'/signin/email/magic',
+			{ link_paths: { 'magic-link': '/signin/link' } },
+			{ createEmailSignInToken: signInToken() },
+		);
+		await run();
+		const sent = sendEmail.mock.calls[0][0];
+		expect(sent.link).toBe('https://app.example.com/signin/link?token=signin.jwt');
+		expect(sent.html).toContain(`href="${sent.link}"`);
+	});
+
+	it.each([
+		['no sign-in page and no code', {}],
+		[
+			'a sign-in page but email.link off',
+			{ link: false, link_paths: { 'magic-link': '/s' } },
+		],
+	])(
+		'fails with a config error before the lookup with %s',
+		async (_name, email: Record<string, unknown>) => {
+			const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const createEmailSignInToken = signInToken();
+			const { run, sendEmail } = emailCtx('/signin/email/magic', email, {
+				createEmailSignInToken,
+			});
+			expect((await run()).status).toBe(500);
+			const logged = log.mock.calls[0]?.[1];
+			expect(DelightError.is(logged)).toBe(true);
+			expect((logged as DelightError).message).toContain(
+				"email.link_paths['magic-link']",
+			);
+			expect(createEmailSignInToken).not.toHaveBeenCalled();
+			expect(sendEmail).not.toHaveBeenCalled();
+			log.mockRestore();
+		},
+	);
+
+	it('leaves the link out with email.link off, even with a page set', async () => {
+		const { run, sendEmail } = emailCtx(
+			'/signin/email/magic',
+			{ link: false, code: true, link_paths: { 'magic-link': '/signin/link' } },
+			{ createEmailSignInToken: signInToken() },
+		);
+		await run();
+		expect(sendEmail.mock.calls[0][0].link).toBeUndefined();
+	});
+
+	it("links a verification email to the app's page", async () => {
+		const { run, sendEmail } = emailCtx(
+			'/email/verify',
+			{ link_paths: { verification: '/verify-email' } },
+			{ createEmailVerificationToken: vi.fn(async () => ({ jwt: 'verify.jwt' })) },
+		);
+		await run();
+		const sent = sendEmail.mock.calls[0][0];
+		expect(sent.link).toBe('https://app.example.com/verify-email?token=verify.jwt');
+		expect(sent.text).toContain(sent.link);
+	});
+
+	it('sends a verification email without a link when no page is set', async () => {
+		const { run, sendEmail } = emailCtx(
+			'/email/verify',
+			{ code: true },
+			{
+				createEmailVerificationToken: vi.fn(async () => ({
+					jwt: 'verify.jwt',
+					code: 'b7m2pw',
+				})),
+			},
+		);
+		await run();
+		const sent = sendEmail.mock.calls[0][0];
+		expect(sent.link).toBeUndefined();
+		expect(sent.code).toBe('b7m2pw');
+	});
+});
+
+describe('email tokens are redeemed by POST only', () => {
+	/** A DO stub whose token works once, like the real one */
+	function singleUse(result: Record<string, unknown>) {
+		const used = new Set<string>();
+		return vi.fn(async (token: unknown) => {
+			const key = JSON.stringify(token);
+			if (used.has(key)) {
+				throw new DelightError({ message: 'Link has already been used', status: 400 });
+			}
+			used.add(key);
+			return result;
+		});
+	}
+	const session = { jwt: 'session.jwt', decoded_jwt: { email: 'someone@example.com' } };
+
+	// No auth route answers these GETs, so the request falls through to the app (a 404)
+	// and nothing reaches the token
+	it.each(['/signin/email/verify', '/email/verify/confirm'])(
+		'GET %s no longer matches a route',
+		(path) => {
+			expect(matchRoute('GET', path)).toBeNull();
+		},
+	);
+
+	it('POST /signin/email/verify redeems the token once', async () => {
+		const signInWithEmailToken = singleUse({ ...session, type: 'signin' });
+		const auth = { signInWithEmailToken };
+		const body = { token: 'signin.jwt', invitation_id: 'inv_1' };
+		const first = await callRoute('POST', '/signin/email/verify', {
+			uid: null,
+			body,
+			auth,
+		});
+		expect(first.response.status).toBe(200);
+		expect(first.body).toMatchObject({ jwt: 'session.jwt' });
+		expect(signInWithEmailToken).toHaveBeenCalledWith(
+			{ email_signin_token: 'signin.jwt', invitation_id: 'inv_1' },
+			{},
+		);
+		const second = await callRoute('POST', '/signin/email/verify', {
+			uid: null,
+			body,
+			auth,
+		});
+		expect(second.response.status).toBe(400);
+	});
+
+	it('POST /email/verify/confirm redeems the token once', async () => {
+		const verifyEmail = singleUse({ ...session, user_id: 'user_1' });
+		const auth = { verifyEmail };
+		const body = { token: 'verify.jwt' };
+		const first = await callRoute('POST', '/email/verify/confirm', {
+			uid: null,
+			body,
+			auth,
+		});
+		expect(first.response.status).toBe(200);
+		expect(first.body).toEqual({ jwt: 'session.jwt', decoded_jwt: session.decoded_jwt });
+		expect(verifyEmail).toHaveBeenCalledWith('verify.jwt', {});
+		const second = await callRoute('POST', '/email/verify/confirm', {
+			uid: null,
+			body,
+			auth,
+		});
+		expect(second.response.status).toBe(400);
+	});
+
+	it('POST routes need the token in the body', async () => {
+		const verifyEmail = vi.fn();
+		const { response } = await callRoute('POST', '/email/verify/confirm', {
+			uid: null,
+			body: {},
+			auth: { verifyEmail },
+		});
+		expect(response.status).toBe(400);
+		expect(verifyEmail).not.toHaveBeenCalled();
 	});
 });
 
@@ -1846,6 +2369,102 @@ describe('PATCH /org/:id/state protects server-owned keys', () => {
 			theme: 'dark',
 			billing: 'not-a-prefix-match',
 		});
+	});
+});
+
+describe('PATCH /org/:id/state for another org', () => {
+	it('puts the merged state cookie on its own response', async () => {
+		const secret = 'x'.repeat(64);
+		const name = 'auth-org-org_2';
+		const existing = await signState({ seats: 3 }, secret, name);
+		const { response, body } = await callRoute('PATCH', '/org/org_2/state', {
+			orgs: { org_1: 0b0011, org_2: 0b0011 },
+			org_id: 'org_1',
+			cookies: { [name]: existing },
+			body: { theme: 'dark' },
+		});
+		expect(response.status).toBe(200);
+		expect(body).toEqual({ seats: 3, theme: 'dark' });
+		const header = response.headers.getSetCookie().find((c) => c.startsWith(`${name}=`));
+		expect(header).toBeDefined();
+		const value = decodeURIComponent(header!.slice(name.length + 1).split(';')[0]);
+		expect(await verifyState(value, secret, name)).toEqual({ seats: 3, theme: 'dark' });
+	});
+});
+
+describe('adding a sign-in method passes current_password through', () => {
+	it('POST /passkey/options', async () => {
+		const createPasskeyRegistrationOptions = vi.fn(async () => ({ challenge: 'c' }));
+		const { response } = await callRoute('POST', '/passkey/options', {
+			body: { current_password: 'my password' },
+			auth: { createPasskeyRegistrationOptions },
+		});
+		expect(response.status).toBe(200);
+		expect(createPasskeyRegistrationOptions).toHaveBeenCalledWith(
+			'us_1',
+			expect.anything(),
+			{},
+			{ current_password: 'my password' },
+		);
+	});
+
+	it('POST /passkey', async () => {
+		const verifyPasskeyRegistration = vi.fn(async () => ({ id: 'cred_1' }));
+		const response_json = {
+			id: 'cred_1',
+			rawId: 'cred_1',
+			type: 'public-key',
+			response: { clientDataJSON: 'a', attestationObject: 'b' },
+			clientExtensionResults: {},
+		};
+		const { response } = await callRoute('POST', '/passkey', {
+			body: { response: response_json, name: 'Phone', current_password: 'my password' },
+			auth: { verifyPasskeyRegistration },
+		});
+		expect(response.status).toBe(201);
+		expect(verifyPasskeyRegistration).toHaveBeenCalledWith(
+			'us_1',
+			expect.objectContaining({ id: 'cred_1' }),
+			expect.anything(),
+			{ name: 'Phone', current_password: 'my password' },
+			{},
+		);
+	});
+
+	it('POST /user/signin-method/email', async () => {
+		const addEmailSignInMethod = vi.fn(async () => ({
+			email: 'new@example.com',
+			code: 'c',
+		}));
+		const { response } = await callRoute('POST', '/user/signin-method/email', {
+			body: { email: 'new@example.com', current_password: 'my password' },
+			auth: { addEmailSignInMethod },
+		});
+		expect(response.status).toBe(204);
+		expect(addEmailSignInMethod).toHaveBeenCalledWith(
+			'us_1',
+			'new@example.com',
+			{},
+			undefined,
+			'my password',
+		);
+	});
+});
+
+describe('routes that reissue the session token', () => {
+	it.each([
+		['POST', '/session/refresh', {}],
+		['POST', '/org', { name: 'New org' }],
+		['POST', '/org/switch', { org_id: 'org_1' }],
+	])('%s %s hands the current token to refreshSession', async (method, path, body) => {
+		const refreshSession = vi.fn(async () => ({ jwt: 'j', decoded_jwt: {} }));
+		const { response } = await callRoute(method, path, {
+			orgs: { org_1: 1 },
+			body,
+			auth: { refreshSession, createOrg: vi.fn(async () => ({})) },
+		});
+		expect(response.ok).toBe(true);
+		expect(refreshSession).toHaveBeenCalledWith('us_1', {}, 'current.jwt');
 	});
 });
 
@@ -1980,5 +2599,140 @@ describe('sign-in and sign-up report whether an invitation was redeemed', () => 
 			auth: { signInWithEmail: result(undefined) },
 		});
 		expect(body).not.toHaveProperty('invitation_redeemed');
+	});
+});
+
+describe('sign-up over the hourly email cap', () => {
+	const signed_up = vi.fn(async () => ({
+		type: 'signup',
+		jwt: 'session.jwt.value',
+		decoded_jwt: { uid: 'user_1' },
+		user_id: 'user_1',
+		user_session_id: 'us_1',
+	}));
+
+	function signUpCtx(createEmailVerificationToken: () => Promise<unknown>) {
+		const match = matchRoute('POST', '/signup/email')!;
+		const ctx = makeCtx({
+			uid: null,
+			body: { name: 'New', email: 'new@example.com', password: 'correct horse 4' },
+			auth: { signUpWithEmail: signed_up, createEmailVerificationToken },
+		});
+		const sendEmail = vi.fn(async () => {});
+		(ctx.config as unknown as { email: unknown }).email = { sendEmail, code: true };
+		return { run: () => match.handler(ctx), sendEmail };
+	}
+
+	it('creates the account and answers as usual, without the verification email', async () => {
+		const { run, sendEmail } = signUpCtx(async () => {
+			throw DelightError.rateLimit('Too many emails have been sent to this address');
+		});
+		const response = await run();
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ jwt: 'session.jwt.value' });
+		expect(sendEmail).not.toHaveBeenCalled();
+	});
+
+	it('still fails on any other error from the verification token', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const { run } = signUpCtx(async () => {
+			throw new DelightError({ message: 'boom', status: 500 });
+		});
+		expect((await run()).status).toBe(500);
+		log.mockRestore();
+	});
+
+	it('the resend route keeps its 429', async () => {
+		const { response } = await callRoute('POST', '/email/verify', {
+			auth: {
+				createEmailVerificationToken: vi.fn(async () => {
+					throw DelightError.rateLimit('Too many emails have been sent to this address');
+				}),
+			},
+			config: { email: { sendEmail: vi.fn(), code: true } },
+		});
+		expect(response.status).toBe(429);
+	});
+
+	it("counts the sign-up's email against what anyone can trigger, the resend against the account's", async () => {
+		const at_signup = vi.fn(async () => ({ jwt: 'verify.jwt', code: 'abc123' }));
+		await signUpCtx(at_signup).run();
+		expect(at_signup).toHaveBeenCalledWith('us_1', expect.anything(), {
+			code: true,
+			signup: true,
+		});
+
+		const resend = vi.fn(async () => ({ jwt: 'verify.jwt', code: 'abc123' }));
+		await callRoute('POST', '/email/verify', {
+			auth: { createEmailVerificationToken: resend },
+			config: { email: { sendEmail: vi.fn(), code: true } },
+		});
+		expect(resend).toHaveBeenCalledWith('us_1', expect.anything(), { code: true });
+	});
+});
+
+describe('request bodies are validated', () => {
+	it('names a missing field', async () => {
+		const { response, body } = await callRoute('POST', '/signin/email', {
+			uid: null,
+			body: { email: 'me@example.com' },
+		});
+		expect(response.status).toBe(400);
+		expect(body).toMatchObject({
+			status: 400,
+			message:
+				"Invalid value for 'password'. Invalid input: expected string, received undefined.",
+			errors: [
+				{
+					status: 400,
+					detail: 'invalid_type',
+					message:
+						"Invalid value for 'password'. Invalid input: expected string, received undefined.",
+				},
+			],
+		});
+	});
+
+	it('names a field over its length limit', async () => {
+		const { response, body } = await callRoute('POST', '/org', {
+			body: { name: 'x'.repeat(101) },
+		});
+		expect(response.status).toBe(400);
+		expect(body).toMatchObject({
+			status: 400,
+			message:
+				"Invalid value for 'name'. Too big: expected string to have <=100 characters.",
+			errors: [{ status: 400, detail: 'too_big' }],
+		});
+	});
+
+	it('names a field of the wrong type, and lists every bad field', async () => {
+		const { response, body } = await callRoute('POST', '/signup/email', {
+			uid: null,
+			body: { name: 42, email: 'not an email' },
+		});
+		expect(response.status).toBe(400);
+		expect(body).toMatchObject({
+			status: 400,
+			message:
+				"Invalid value for 'name'. Invalid input: expected string, received number.",
+			errors: [
+				{ status: 400, detail: 'invalid_type' },
+				{
+					status: 400,
+					detail: 'invalid_format',
+					message: "Invalid value for 'email'. Invalid email address.",
+				},
+			],
+		});
+	});
+
+	it('drops keys a route does not take', async () => {
+		const updateUser = vi.fn(async () => ({}));
+		await callRoute('PATCH', '/user', {
+			body: { name: 'Ada', admin: true },
+			auth: { updateUser },
+		});
+		expect(updateUser).toHaveBeenCalledWith('user_1', { name: 'Ada' });
 	});
 });

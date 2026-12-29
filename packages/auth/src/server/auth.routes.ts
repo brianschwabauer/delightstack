@@ -1,32 +1,26 @@
-import { z } from 'zod/v4';
-import {
-	DelightError,
-	generateID,
-	parseSchema,
-	publicError,
-	readJson,
-} from '@delightstack/utilities';
-import type { ResolvedAuthConfig } from './auth.config.js';
+import { DelightError, generateID, publicError, readJson } from '@delightstack/utilities';
+import type { AuthEmailType, ResolvedAuthConfig } from './auth.config.js';
 import type { AuthLocals, AuthServer } from './auth.handler.js';
 import type { RequestEvent } from '@sveltejs/kit';
 import type { UserSessionMeta } from '../types/index.js';
 import { resolveErrorCode } from '../types/error.type.js';
+import { encodePermissions, type PasskeyRelyingParty } from '../types/index.js';
 import {
-	decodePermissions,
-	encodePermissions,
-	EncodedPermission,
-	EmailPasswordSignIn,
-	EmailCodeSignIn,
-	EmailSignUp,
-	UpdateUser,
-	PasskeyRegistrationResponse,
-	PasskeyAuthenticationResponse,
-	type PasskeyRelyingParty,
-} from '../types/index.js';
+	parseEncodedPermission,
+	parseEmailPasswordSignIn,
+	parseEmailCodeSignIn,
+	parseEmailSignUp,
+	parseUpdateUser,
+} from '../types/auth.type.js';
+import {
+	parsePasskeyRegistrationResponse,
+	parsePasskeyAuthenticationResponse,
+} from '../types/passkey.type.js';
+import * as v from '../types/validate.js';
 import { getOauthToken } from './oauth.helper.js';
 import type { AuthOperationResult } from './auth.db.server.js';
 import type { OauthToken } from '../types/index.js';
-import { getOrgStateCookie, setOrgStateCookie } from '../sveltekit/cookies.js';
+import { getOrgStateCookie, serializeOrgStateCookie } from '../sveltekit/cookies.js';
 import { getSecretKey } from './jwt.server.js';
 
 /** Sign an OAuth state payload with HMAC-SHA256 to prevent CSRF/tampering */
@@ -128,6 +122,23 @@ function oauthStartRedirect(
 	config: ResolvedAuthConfig,
 ): Response {
 	const response = redirect(url);
+	response.headers.append(
+		'Set-Cookie',
+		`${OAUTH_STATE_COOKIE}=${nonce}; ${oauthStateCookieAttributes(config, OAUTH_STATE_MAX_AGE)}`,
+	);
+	return response;
+}
+
+/**
+ * Answers the provider URL as `{ url }` for the browser to navigate to, with the same
+ * cookie `oauthStartRedirect` sets. For flows started with a POST (they need proof first)
+ */
+function oauthStartJson(
+	url: string,
+	nonce: string,
+	config: ResolvedAuthConfig,
+): Response {
+	const response = json({ url });
 	response.headers.append(
 		'Set-Cookie',
 		`${OAUTH_STATE_COOKIE}=${nonce}; ${oauthStateCookieAttributes(config, OAUTH_STATE_MAX_AGE)}`,
@@ -343,11 +354,14 @@ function requireOrgMember(ctx: AuthRouteContext, org_id: string) {
 	}
 }
 
-/** Whether the caller's session grants the org admin permission for the given org */
-function isOrgAdmin(ctx: AuthRouteContext, org_id: string): boolean {
-	const encoded = ctx.locals.session?.org[org_id]?.p ?? 0;
-	const names = decodePermissions(ctx.config.permissions, encoded);
-	return names.includes(ctx.config.org_admin_permission);
+/**
+ * Whether the caller holds the org admin permission in the given org right now. Read from
+ * the Durable Object, not the session token: removing or demoting a member doesn't touch
+ * their token, so its org claim keeps granting admin until it expires.
+ */
+async function isOrgAdmin(ctx: AuthRouteContext, org_id: string): Promise<boolean> {
+	const { list } = await ctx.auth.getUserPermissions(ctx.locals.session!.uid, org_id);
+	return list.includes(ctx.config.org_admin_permission);
 }
 
 /** Requires that the caller is the owner of the given org. Throws 403 if not. Returns the org. */
@@ -365,12 +379,11 @@ async function requireOrgOwner(ctx: AuthRouteContext, org_id: string) {
 
 /**
  * Requires that the caller is an admin of the given org (has `org_admin_permission`)
- * or its owner. Throws 403 if neither.
+ * or its owner, as the Durable Object has it now. Throws 403 if neither.
  */
 async function requireOrgAdmin(ctx: AuthRouteContext, org_id: string) {
 	requireAuth(ctx.locals);
-	// Membership + admin permission from the session token is the fast path.
-	if (ctx.locals.session!.org[org_id] && isOrgAdmin(ctx, org_id)) return;
+	if (await isOrgAdmin(ctx, org_id)) return;
 	// The owner may not carry the admin permission bit (or, right after
 	// createOrg with a misconfigured org_admin_permission, any bits at all) —
 	// ownership always grants admin.
@@ -381,6 +394,24 @@ async function requireOrgAdmin(ctx: AuthRouteContext, org_id: string) {
 			status: 403,
 		});
 	}
+}
+
+/**
+ * The link an email of `type` carries: the app's page for that type (`email.link_paths`)
+ * with the token as `?token=`. Undefined when no page is set, or when `email.link` is off
+ * (which only governs sign-in and verification emails: a reset email is nothing but its link).
+ */
+function emailLink(
+	ctx: AuthRouteContext,
+	type: AuthEmailType,
+	token: string,
+): string | undefined {
+	const email = ctx.config.email;
+	const path = email?.link_paths?.[type];
+	if (!email || !path || (email.link === false && type !== 'password-reset')) {
+		return undefined;
+	}
+	return `${email.base_url || ctx.event.url.origin}${path}?token=${token}`;
 }
 
 /**
@@ -414,7 +445,7 @@ function emailBodies(
 
 const signInEmail: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(EmailPasswordSignIn, await readJson(ctx.event.request));
+		const body = parseEmailPasswordSignIn(await readJson(ctx.event.request));
 		const result = (await ctx.auth.signInWithEmail(
 			body,
 			ctx.meta,
@@ -449,22 +480,35 @@ const signInEmail: AuthRouteHandler = (ctx) =>
 
 const signInEmailMagic: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(
-			z.object({ email: z.email() }),
+		const body = v.parse(
+			v.object({ email: v.email() }),
 			await readJson(ctx.event.request),
 		);
-		const send_link = ctx.config.email?.link !== false;
-		const send_code = ctx.config.email?.code === true;
+		const email = ctx.config.email;
+		const send_code = email?.code === true;
+		// Checked before looking the address up, so a sign-in email with nothing to act on
+		// fails the same way whether or not the account exists
+		if (
+			email?.sendEmail &&
+			!send_code &&
+			(email.link === false || !email.link_paths?.['magic-link'])
+		) {
+			throw new DelightError({
+				message:
+					'Auth config: sign-in emails would carry neither a code nor a link. Set ' +
+					"email.code to true, or set email.link_paths['magic-link'] to the page of the " +
+					"app that signs in from the link (for example '/signin/link') and leave " +
+					'email.link on.',
+				status: 500,
+			});
+		}
 		const result = await ctx.auth.createEmailSignInToken(body.email, ctx.meta, {
 			code: send_code,
 		});
 
 		// No account for that address: answer exactly as if the email went out
 		if (result && ctx.config.email?.sendEmail) {
-			const base_url = ctx.config.email.base_url || ctx.event.url.origin;
-			const link = send_link
-				? `${base_url}${ctx.config.base_path}/signin/email/verify?token=${result.jwt}`
-				: undefined;
+			const link = emailLink(ctx, 'magic-link', result.jwt);
 			await ctx.config.email.sendEmail({
 				to: body.email,
 				link,
@@ -480,7 +524,7 @@ const signInEmailMagic: AuthRouteHandler = (ctx) =>
 
 const signInEmailCode: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(EmailCodeSignIn, await readJson(ctx.event.request));
+		const body = parseEmailCodeSignIn(await readJson(ctx.event.request));
 		const result = (await ctx.auth.signInWithEmailCode(
 			body,
 			ctx.meta,
@@ -504,14 +548,18 @@ const signInEmailCode: AuthRouteHandler = (ctx) =>
 		});
 	});
 
+/**
+ * Redeems the token from a sign-in email's link. POST only: the link opens a page of
+ * the app, which posts the token, so a mail scanner's GET prefetch can't use it up.
+ */
 const signInEmailVerify: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const token = ctx.event.url.searchParams.get('token');
-		if (!token) throw new DelightError({ message: 'Token is required', status: 400 });
-
-		const invitation_id = ctx.event.url.searchParams.get('invitation_id') || undefined;
+		const body = v.parse(
+			v.object({ token: v.string({ min: 1 }), invitation_id: v.optional(v.string()) }),
+			await readJson(ctx.event.request),
+		);
 		const result = (await ctx.auth.signInWithEmailToken(
-			{ email_signin_token: token, invitation_id },
+			{ email_signin_token: body.token, invitation_id: body.invitation_id },
 			ctx.meta,
 		)) as AuthOperationResult;
 
@@ -534,19 +582,17 @@ const signInEmailVerify: AuthRouteHandler = (ctx) =>
 			});
 		}
 
-		const redirect_to = safeRedirect(ctx.event.url.searchParams.get('redirect'));
 		// The handler will set the cookie from the result
 		return json({
 			jwt: result.jwt,
 			decoded_jwt: result.decoded_jwt,
-			redirect: redirect_to,
 			invitation_redeemed: result.invitation_redeemed,
 		});
 	});
 
 const signUpEmail: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(EmailSignUp, await readJson(ctx.event.request));
+		const body = parseEmailSignUp(await readJson(ctx.event.request));
 		const result = (await ctx.auth.signUpWithEmail(
 			body,
 			ctx.meta,
@@ -571,25 +617,30 @@ const signUpEmail: AuthRouteHandler = (ctx) =>
 		}
 
 		if (ctx.config.email?.sendEmail) {
-			const send_link = ctx.config.email.link !== false;
 			const send_code = ctx.config.email.code === true;
-			const verificationResult = await ctx.auth.createEmailVerificationToken(
-				result.user_session_id,
-				ctx.meta,
-				{ code: send_code },
-			);
-			const base_url = ctx.config.email.base_url || ctx.event.url.origin;
-			const link = send_link
-				? `${base_url}${ctx.config.base_path}/email/verify/confirm?token=${verificationResult.jwt}`
-				: undefined;
-			await ctx.config.email.sendEmail({
-				to: body.email,
-				link,
-				code: verificationResult.code,
-				subject: 'Verify your email',
-				...emailBodies('verify your email', link, verificationResult.code),
-				type: 'verification',
-			});
+			let verificationResult;
+			try {
+				verificationResult = await ctx.auth.createEmailVerificationToken(
+					result.user_session_id,
+					ctx.meta,
+					{ code: send_code, signup: true },
+				);
+			} catch (error) {
+				// Over the hourly email cap (the only 429 here) the account exists all the
+				// same: skip the email and answer as a sign-up that sent one
+				if (DelightError.from(error).status !== 429) throw error;
+			}
+			if (verificationResult) {
+				const link = emailLink(ctx, 'verification', verificationResult.jwt);
+				await ctx.config.email.sendEmail({
+					to: body.email,
+					link,
+					code: verificationResult.code,
+					subject: 'Verify your email',
+					...emailBodies('verify your email', link, verificationResult.code),
+					type: 'verification',
+				});
+			}
 		}
 
 		return json({
@@ -630,16 +681,13 @@ const signInOauth: AuthRouteHandler = (ctx) =>
 		const signup_name = ctx.event.url.searchParams.get('name') || undefined;
 		const signup_org_name = ctx.event.url.searchParams.get('org_name') || undefined;
 
-		// Signing in while already signed in links the provider account to this user
-		// (the "add another Google account" flow). That's decided here, where the user is
-		// known to have started it, and never from whoever opens the callback
+		// Never links, signed in or not: a link is a way in that survives a password change,
+		// so it goes through POST /signin/:vendor/connect, which asks for proof first
 		const nonce = generateOauthNonce();
-		const uid = ctx.locals.user?.id;
 		const state = await signOauthState(
 			{
 				nonce,
-				intent: uid ? 'connect' : 'signin',
-				uid,
+				intent: 'signin',
 				redirect: redirect_to,
 				invitation_id,
 				signup:
@@ -661,13 +709,68 @@ const signInOauth: AuthRouteHandler = (ctx) =>
 			scope: scopes.join(' '),
 			state,
 		});
-		// `?prompt=select_account` (or consent/login) is handed to the provider: linking
-		// "another" Google account needs the account chooser, or Google quietly picks the
-		// account the browser is already signed into, which is usually the linked one
+		// `?prompt=select_account` (or consent/login) is handed to the provider, so someone
+		// can pick which of their accounts to sign in with
 		const prompt = ctx.event.url.searchParams.get('prompt');
 		if (prompt && OAUTH_PROMPTS.has(prompt)) params.set('prompt', prompt);
 
 		return oauthStartRedirect(
+			`${oauth_config.authorization_url}?${params}`,
+			nonce,
+			ctx.config,
+		);
+	});
+
+/**
+ * Starts linking a provider account to the signed-in user (the "add another Google
+ * account" flow). A linked account signs in on its own and survives a password change, so
+ * it needs the same proof as adding a passkey. Answers the provider's URL to navigate to,
+ * with the cookie that binds the flow to this browser; the callback links only for the
+ * user who started it.
+ */
+const signInOauthConnect: AuthRouteHandler = (ctx) =>
+	handleRoute(ctx, async () => {
+		requireAuth(ctx.locals);
+		const vendor = ctx.event.params.vendor;
+		if (!vendor)
+			throw new DelightError({ message: 'OAuth vendor is required', status: 400 });
+		const oauth_config = signInOauthConfig(ctx, vendor);
+		const body = v.parse(
+			v.object({
+				current_password: v.optional(v.string()),
+				redirect: v.optional(v.string()),
+				prompt: v.optional(v.string()),
+			}),
+			await readJson(ctx.event.request),
+		);
+		await ctx.auth.checkSignInProof(ctx.locals.session!.jti, {
+			current_password: body.current_password,
+		});
+
+		const nonce = generateOauthNonce();
+		const state = await signOauthState(
+			{
+				nonce,
+				intent: 'connect',
+				uid: ctx.locals.session!.uid,
+				redirect: safeRedirect(body.redirect),
+			} satisfies OauthState,
+			ctx.config.secret,
+		);
+		const callback_url = `${ctx.event.url.origin}${ctx.config.base_path}/signin/${vendor}/callback`;
+		const params = new URLSearchParams({
+			client_id: oauth_config.client_id,
+			redirect_uri: callback_url,
+			response_type: 'code',
+			scope: (oauth_config.scopes || []).join(' '),
+			state,
+		});
+		// Linking "another" Google account needs the account chooser
+		// (`prompt: 'select_account'`), or Google quietly picks the account the browser is
+		// already signed into, which is usually the linked one
+		if (body.prompt && OAUTH_PROMPTS.has(body.prompt)) params.set('prompt', body.prompt);
+
+		return oauthStartJson(
 			`${oauth_config.authorization_url}?${params}`,
 			nonce,
 			ctx.config,
@@ -689,11 +792,20 @@ const signInOauthCallbackRoute: AuthRouteHandler = (ctx) =>
 
 		// Checked before the code is exchanged: a callback this browser didn't start goes nowhere
 		const state = await readOauthCallbackState(ctx);
-		// Only link when this same user started a linking flow
-		const connect_user_id =
-			state.intent === 'connect' && state.uid && state.uid === ctx.locals.user?.id
-				? state.uid
-				: undefined;
+		// A linking flow links only for the user who started it. Coming back to someone else
+		// (or to nobody) it goes nowhere: taken as a sign-in instead, it would sign the
+		// provider account in, or up, over whoever is signed in now
+		let connect_user_id: string | undefined;
+		if (state.intent === 'connect') {
+			if (!state.uid || state.uid !== ctx.locals.user?.id) {
+				throw new DelightError({
+					message: 'Invalid OAuth state',
+					status: 400,
+					code: 'oauth/invalid_state',
+				});
+			}
+			connect_user_id = state.uid;
+		}
 
 		const callback_url = `${ctx.event.url.origin}${ctx.config.base_path}/signin/${vendor}/callback`;
 
@@ -782,10 +894,10 @@ const signInPasskeyOptions: AuthRouteHandler = (ctx) =>
 
 const signInPasskey: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(
-			z.object({
-				response: PasskeyAuthenticationResponse,
-				invitation_id: z.string().optional(),
+		const body = v.parse(
+			v.object({
+				response: parsePasskeyAuthenticationResponse.check,
+				invitation_id: v.optional(v.string()),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -817,10 +929,16 @@ const signInPasskey: AuthRouteHandler = (ctx) =>
 const passkeyRegisterOptions: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
+		// A sign-in with a password proves it again before it can add a passkey
+		const body = v.parse(
+			v.object({ current_password: v.optional(v.string({ max: 256 })) }),
+			await readJson(ctx.event.request),
+		);
 		const options = await ctx.auth.createPasskeyRegistrationOptions(
-			ctx.locals.session!.uid,
+			ctx.locals.session!.jti,
 			resolvePasskeyRp(ctx),
 			ctx.meta,
+			{ current_password: body.current_password },
 		);
 		return json(options);
 	});
@@ -828,18 +946,19 @@ const passkeyRegisterOptions: AuthRouteHandler = (ctx) =>
 const passkeyRegisterVerify: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(
-			z.object({
-				response: PasskeyRegistrationResponse,
-				name: z.string().trim().max(100).optional(),
+		const body = v.parse(
+			v.object({
+				response: parsePasskeyRegistrationResponse.check,
+				name: v.optional(v.string({ trim: true, max: 100 })),
+				current_password: v.optional(v.string({ max: 256 })),
 			}),
 			await readJson(ctx.event.request),
 		);
 		const passkey = await ctx.auth.verifyPasskeyRegistration(
-			ctx.locals.session!.uid,
+			ctx.locals.session!.jti,
 			body.response,
 			resolvePasskeyRp(ctx),
-			{ name: body.name },
+			{ name: body.name, current_password: body.current_password },
 			ctx.meta,
 		);
 		return json(passkey, 201);
@@ -857,8 +976,8 @@ const passkeyUpdate: AuthRouteHandler = (ctx) =>
 		requireAuth(ctx.locals);
 		const id = ctx.event.params.id;
 		if (!id) throw new DelightError({ message: 'Passkey ID is required', status: 400 });
-		const body = parseSchema(
-			z.object({ name: z.string().trim().max(100).optional() }),
+		const body = v.parse(
+			v.object({ name: v.optional(v.string({ trim: true, max: 100 })) }),
 			await readJson(ctx.event.request),
 		);
 		const passkey = await ctx.auth.updatePasskey(ctx.locals.session!.uid, id, body);
@@ -923,7 +1042,13 @@ const sessionGet: AuthRouteHandler = (ctx) =>
 const sessionRefresh: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const result = await ctx.auth.refreshSession(ctx.locals.session!.jti, ctx.meta);
+		// The handler never rotates before an auth route, so this is the request's one
+		// rotation, from the token it carried (expired or not)
+		const result = await ctx.auth.refreshSession(
+			ctx.locals.session!.jti,
+			ctx.meta,
+			ctx.locals.jwt!,
+		);
 		return json({
 			jwt: result.jwt,
 			decoded_jwt: result.decoded_jwt,
@@ -967,16 +1092,26 @@ const sessionRevoke: AuthRouteHandler = (ctx) =>
 
 const passwordReset: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(
-			z.object({ email: z.email() }),
+		const body = v.parse(
+			v.object({ email: v.email() }),
 			await readJson(ctx.event.request),
 		);
+		// Checked before looking the address up, so a missing page fails the same way
+		// whether or not the account exists
+		if (ctx.config.email && !ctx.config.email.link_paths?.['password-reset']) {
+			throw new DelightError({
+				message:
+					"Auth config: email.link_paths['password-reset'] is not set, so a password " +
+					'reset email would have no link. Set it to the page of the app that resets ' +
+					"the password (for example '/reset-password').",
+				status: 500,
+			});
+		}
 		const result = await ctx.auth.createPasswordResetToken(body.email, ctx.meta);
 
 		// No account for that address: answer exactly as if the email went out
 		if (result && ctx.config.email?.sendEmail) {
-			const base_url = ctx.config.email.base_url || ctx.event.url.origin;
-			const link = `${base_url}${ctx.config.base_path}/password/reset/confirm?token=${result.jwt}`;
+			const link = emailLink(ctx, 'password-reset', result.jwt)!;
 			await ctx.config.email.sendEmail({
 				to: body.email,
 				link,
@@ -992,8 +1127,8 @@ const passwordReset: AuthRouteHandler = (ctx) =>
 
 const passwordResetConfirm: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(
-			z.object({ token: z.string(), password: z.string() }),
+		const body = v.parse(
+			v.object({ token: v.string(), password: v.string() }),
 			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.resetPassword(body.token, body.password, ctx.meta);
@@ -1012,10 +1147,10 @@ const passwordResetConfirm: AuthRouteHandler = (ctx) =>
 const passwordChange: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(
-			z.object({
-				password: z.string(),
-				current_password: z.string().max(256).optional(),
+		const body = v.parse(
+			v.object({
+				password: v.string(),
+				current_password: v.optional(v.string({ max: 256 })),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -1029,8 +1164,8 @@ const passwordChange: AuthRouteHandler = (ctx) =>
 
 const passwordCheck: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(
-			z.object({ password: z.string() }),
+		const body = v.parse(
+			v.object({ password: v.string() }),
 			await readJson(ctx.event.request),
 		);
 		await ctx.auth.checkPasswordStrength(body.password);
@@ -1044,7 +1179,6 @@ const passwordCheck: AuthRouteHandler = (ctx) =>
 const emailVerify: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const send_link = ctx.config.email?.link !== false;
 		const send_code = ctx.config.email?.code === true;
 		const result = await ctx.auth.createEmailVerificationToken(
 			ctx.locals.session!.jti,
@@ -1053,10 +1187,7 @@ const emailVerify: AuthRouteHandler = (ctx) =>
 		);
 
 		if (ctx.config.email?.sendEmail) {
-			const base_url = ctx.config.email.base_url || ctx.event.url.origin;
-			const link = send_link
-				? `${base_url}${ctx.config.base_path}/email/verify/confirm?token=${result.jwt}`
-				: undefined;
+			const link = emailLink(ctx, 'verification', result.jwt);
 			await ctx.config.email.sendEmail({
 				to: ctx.locals.user!.email,
 				link,
@@ -1073,8 +1204,8 @@ const emailVerify: AuthRouteHandler = (ctx) =>
 const emailVerifyCode: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(
-			z.object({ code: z.string().trim().min(1).max(32) }),
+		const body = v.parse(
+			v.object({ code: v.string({ trim: true, min: 1, max: 32 }) }),
 			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.verifyEmailWithCode(
@@ -1094,12 +1225,17 @@ const emailVerifyCode: AuthRouteHandler = (ctx) =>
 		return json({ jwt: result.jwt, decoded_jwt: result.decoded_jwt });
 	});
 
+/**
+ * Redeems the token from a verification email's link. POST only: the link opens a page
+ * of the app, which posts the token, so a mail scanner's GET prefetch can't use it up.
+ */
 const emailVerifyConfirm: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const token = ctx.event.url.searchParams.get('token');
-		if (!token) throw new DelightError({ message: 'Token is required', status: 400 });
-
-		const result = await ctx.auth.verifyEmail(token, ctx.meta);
+		const body = v.parse(
+			v.object({ token: v.string({ min: 1 }) }),
+			await readJson(ctx.event.request),
+		);
+		const result = await ctx.auth.verifyEmail(body.token, ctx.meta);
 
 		if (ctx.config.hooks?.onEmailVerified) {
 			await ctx.config.hooks.onEmailVerified({
@@ -1109,12 +1245,7 @@ const emailVerifyConfirm: AuthRouteHandler = (ctx) =>
 			});
 		}
 
-		const redirect_to = safeRedirect(ctx.event.url.searchParams.get('redirect'));
-		return json({
-			jwt: result.jwt,
-			decoded_jwt: result.decoded_jwt,
-			redirect: redirect_to,
-		});
+		return json({ jwt: result.jwt, decoded_jwt: result.decoded_jwt });
 	});
 
 const emailCheck: AuthRouteHandler = (ctx) =>
@@ -1151,7 +1282,7 @@ const userGet: AuthRouteHandler = (ctx) =>
 const userUpdate: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(UpdateUser, await readJson(ctx.event.request));
+		const body = parseUpdateUser(await readJson(ctx.event.request));
 		const user = await ctx.auth.updateUser(ctx.locals.session!.uid, body);
 		return json(user);
 	});
@@ -1192,15 +1323,20 @@ const userSignInMethodRevoke: AuthRouteHandler = (ctx) =>
 const userSignInMethodAddEmail: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(
-			z.object({ email: z.email(), password: z.string().min(1).max(256).optional() }),
+		const body = v.parse(
+			v.object({
+				email: v.email(),
+				password: v.optional(v.string({ min: 1, max: 256 })),
+				current_password: v.optional(v.string({ max: 256 })),
+			}),
 			await readJson(ctx.event.request),
 		);
 		const result = await ctx.auth.addEmailSignInMethod(
-			ctx.locals.session!.uid,
+			ctx.locals.session!.jti,
 			body.email,
 			ctx.meta,
 			body.password,
+			body.current_password,
 		);
 		if (ctx.config.email?.sendEmail) {
 			await ctx.config.email.sendEmail({
@@ -1217,8 +1353,8 @@ const userSignInMethodAddEmail: AuthRouteHandler = (ctx) =>
 const userSignInMethodConfirmEmail: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(
-			z.object({ code: z.string().min(1).max(32) }),
+		const body = v.parse(
+			v.object({ code: v.string({ min: 1, max: 32 }) }),
 			await readJson(ctx.event.request),
 		);
 		const method = await ctx.auth.confirmEmailSignInMethod(
@@ -1310,14 +1446,14 @@ const orgStateUpdate: AuthRouteHandler = (ctx) =>
 				current[key] = value;
 			}
 		}
-		await setOrgStateCookie(
-			ctx.event.cookies,
-			ctx.config,
-			ctx.config.secret,
-			id,
-			current,
+		// This route answers with its own Response, which SvelteKit never adds
+		// `event.cookies` writes to, so the cookie goes on the response by hand
+		const response = json(current);
+		response.headers.append(
+			'Set-Cookie',
+			await serializeOrgStateCookie(ctx.config, ctx.config.secret, id, current),
 		);
-		return json(current);
+		return response;
 	});
 
 // ============================================
@@ -1327,8 +1463,8 @@ const orgStateUpdate: AuthRouteHandler = (ctx) =>
 const orgCreate: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(
-			z.object({ name: z.string().max(100) }),
+		const body = v.parse(
+			v.object({ name: v.string({ max: 100 }) }),
 			await readJson(ctx.event.request),
 		);
 		const org_id = generateID();
@@ -1342,7 +1478,11 @@ const orgCreate: AuthRouteHandler = (ctx) =>
 		} as Parameters<AuthServer['createOrg']>[0]);
 
 		// Refresh session to include new org
-		const result = await ctx.auth.refreshSession(ctx.locals.session!.jti, ctx.meta);
+		const result = await ctx.auth.refreshSession(
+			ctx.locals.session!.jti,
+			ctx.meta,
+			ctx.locals.jwt!,
+		);
 
 		if (ctx.config.hooks?.onOrgJoined) {
 			await ctx.config.hooks.onOrgJoined({
@@ -1365,8 +1505,8 @@ const orgCreate: AuthRouteHandler = (ctx) =>
 const orgSwitch: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(
-			z.object({ org_id: z.string() }),
+		const body = v.parse(
+			v.object({ org_id: v.string() }),
 			await readJson(ctx.event.request),
 		);
 
@@ -1379,7 +1519,11 @@ const orgSwitch: AuthRouteHandler = (ctx) =>
 		}
 
 		// Refresh session to get latest data
-		const result = await ctx.auth.refreshSession(ctx.locals.session!.jti, ctx.meta);
+		const result = await ctx.auth.refreshSession(
+			ctx.locals.session!.jti,
+			ctx.meta,
+			ctx.locals.jwt!,
+		);
 
 		return json({
 			jwt: result.jwt,
@@ -1394,10 +1538,10 @@ const orgUpdate: AuthRouteHandler = (ctx) =>
 		const id = ctx.event.params.id;
 		if (!id)
 			throw new DelightError({ message: 'Organization ID is required', status: 400 });
-		const body = parseSchema(
-			z.object({
-				name: z.string().max(100).optional(),
-				owner_id: z.string().optional(),
+		const body = v.parse(
+			v.object({
+				name: v.optional(v.string({ max: 100 })),
+				owner_id: v.optional(v.string()),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -1411,7 +1555,7 @@ const orgUpdate: AuthRouteHandler = (ctx) =>
 					status: 403,
 				});
 			}
-		} else if (org.owner_id !== ctx.locals.session!.uid && !isOrgAdmin(ctx, id)) {
+		} else if (org.owner_id !== ctx.locals.session!.uid && !(await isOrgAdmin(ctx, id))) {
 			throw new DelightError({
 				message: 'You must be an organization admin to do this',
 				status: 403,
@@ -1449,8 +1593,10 @@ const orgUpdateUserPermission: AuthRouteHandler = (ctx) =>
 			throw new DelightError({ message: 'Organization ID is required', status: 400 });
 		if (!user_id) throw new DelightError({ message: 'User ID is required', status: 400 });
 		await requireOrgAdmin(ctx, org_id);
-		const body = parseSchema(
-			z.object({ permission: z.union([EncodedPermission, z.array(z.string())]) }),
+		const body = v.parse(
+			v.object({
+				permission: v.union(parseEncodedPermission.check, v.array(v.string())),
+			}),
 			await readJson(ctx.event.request),
 		);
 		await ctx.auth.updateUserPermission(user_id, org_id, body.permission);
@@ -1521,12 +1667,12 @@ const invitationCreate: AuthRouteHandler = (ctx) =>
 		// Only admins may invite — otherwise any member could mint an
 		// admin-level invitation and escalate through a second account.
 		await requireOrgAdmin(ctx, ctx.locals.org_id!);
-		const body = parseSchema(
-			z.object({
-				email: z.email().optional(),
-				permission: EncodedPermission,
-				max_redemptions: z.number().optional(),
-				expires_at: z.number().optional(),
+		const body = v.parse(
+			v.object({
+				email: v.optional(v.email()),
+				permission: parseEncodedPermission.check,
+				max_redemptions: v.optional(v.number()),
+				expires_at: v.optional(v.number()),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -1564,10 +1710,10 @@ const invitationUpdate: AuthRouteHandler = (ctx) =>
 		if (!id)
 			throw new DelightError({ message: 'Invitation ID is required', status: 400 });
 		await requireInvitationInOrg(ctx, id);
-		const body = parseSchema(
-			z.object({
-				permission: EncodedPermission.optional(),
-				max_redemptions: z.number().optional(),
+		const body = v.parse(
+			v.object({
+				permission: v.optional(parseEncodedPermission.check),
+				max_redemptions: v.optional(v.number()),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -1597,7 +1743,11 @@ const invitationAccept: AuthRouteHandler = (ctx) =>
 		await ctx.auth.acceptInvitation(id, ctx.locals.session!.uid);
 
 		// Refresh session to include new org
-		const result = await ctx.auth.refreshSession(ctx.locals.session!.jti, ctx.meta);
+		const result = await ctx.auth.refreshSession(
+			ctx.locals.session!.jti,
+			ctx.meta,
+			ctx.locals.jwt!,
+		);
 		const invitation = await ctx.auth.getInvitation(id);
 
 		if (ctx.config.hooks?.onOrgJoined) {
@@ -1619,6 +1769,12 @@ const invitationAccept: AuthRouteHandler = (ctx) =>
 // OAuth Account Linking Routes
 // ============================================
 
+/**
+ * Starts connecting a provider account for its API (`capabilities`). A stored account with
+ * the profile scope also signs its owner in (see `signInWithOauth`), so it needs the same
+ * proof as linking one: answers the provider's URL to navigate to, like
+ * `POST /signin/:vendor/connect`.
+ */
 const oauthConnect: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
@@ -1633,8 +1789,19 @@ const oauthConnect: AuthRouteHandler = (ctx) =>
 				status: 400,
 			});
 
-		const redirect_to = safeRedirect(ctx.event.url.searchParams.get('redirect'));
-		const capabilities = ctx.event.url.searchParams.get('capabilities')?.split(',') || [];
+		const body = v.parse(
+			v.object({
+				current_password: v.optional(v.string()),
+				redirect: v.optional(v.string()),
+				capabilities: v.optional(v.array(v.string())),
+			}),
+			await readJson(ctx.event.request),
+		);
+		await ctx.auth.checkSignInProof(ctx.locals.session!.jti, {
+			current_password: body.current_password,
+		});
+		const redirect_to = safeRedirect(body.redirect);
+		const capabilities = body.capabilities || [];
 
 		const nonce = generateOauthNonce();
 		const state = await signOauthState(
@@ -1659,7 +1826,7 @@ const oauthConnect: AuthRouteHandler = (ctx) =>
 			state,
 		});
 
-		return oauthStartRedirect(
+		return oauthStartJson(
 			`${oauth_config.authorization_url}?${params}`,
 			nonce,
 			ctx.config,
@@ -1759,16 +1926,16 @@ const oauthAppList: AuthRouteHandler = (ctx) =>
 const oauthAppCreate: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
-		const body = parseSchema(
-			z.object({
-				name: z.string(),
-				logo: z.string().optional(),
-				url: z.string().optional(),
-				description: z.string().optional(),
-				privacy_policy_url: z.string().optional(),
-				terms_of_service_url: z.string().optional(),
-				redirect_urls: z.array(z.string()).optional(),
-				default_redirect_url: z.string().optional(),
+		const body = v.parse(
+			v.object({
+				name: v.string(),
+				logo: v.optional(v.string()),
+				url: v.optional(v.string()),
+				description: v.optional(v.string()),
+				privacy_policy_url: v.optional(v.string()),
+				terms_of_service_url: v.optional(v.string()),
+				redirect_urls: v.optional(v.array(v.string())),
+				default_redirect_url: v.optional(v.string()),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -1796,16 +1963,16 @@ const oauthAppUpdate: AuthRouteHandler = (ctx) =>
 		const id = ctx.event.params.id;
 		if (!id)
 			throw new DelightError({ message: 'Application ID is required', status: 400 });
-		const body = parseSchema(
-			z.object({
-				name: z.string().optional(),
-				logo: z.string().optional(),
-				url: z.string().optional(),
-				description: z.string().optional(),
-				privacy_policy_url: z.string().optional(),
-				terms_of_service_url: z.string().optional(),
-				redirect_urls: z.array(z.string()).optional(),
-				default_redirect_url: z.string().optional(),
+		const body = v.parse(
+			v.object({
+				name: v.optional(v.string()),
+				logo: v.optional(v.string()),
+				url: v.optional(v.string()),
+				description: v.optional(v.string()),
+				privacy_policy_url: v.optional(v.string()),
+				terms_of_service_url: v.optional(v.string()),
+				redirect_urls: v.optional(v.array(v.string())),
+				default_redirect_url: v.optional(v.string()),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -1883,12 +2050,12 @@ const oauthAuthorizePost: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
 		requireAuth(ctx.locals);
 		requireOrg(ctx.locals);
-		const body = parseSchema(
-			z.object({
-				client_id: z.string(),
-				redirect_uri: z.string().optional(),
-				scope: z.string().optional(),
-				state: z.string().optional(),
+		const body = v.parse(
+			v.object({
+				client_id: v.string(),
+				redirect_uri: v.optional(v.string()),
+				scope: v.optional(v.string()),
+				state: v.optional(v.string()),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -1897,7 +2064,6 @@ const oauthAuthorizePost: AuthRouteHandler = (ctx) =>
 			{
 				user_id: ctx.locals.session!.uid,
 				org_id: ctx.locals.org_id!,
-				permission: ctx.locals.org!.permissions,
 				redirect_uri: body.redirect_uri || '',
 			},
 		);
@@ -1906,14 +2072,14 @@ const oauthAuthorizePost: AuthRouteHandler = (ctx) =>
 
 const oauthTokenExchange: AuthRouteHandler = (ctx) =>
 	handleRoute(ctx, async () => {
-		const body = parseSchema(
-			z.object({
-				grant_type: z.string(),
-				code: z.string().optional(),
-				client_id: z.string(),
-				client_secret: z.string(),
-				redirect_uri: z.string().optional(),
-				refresh_token: z.string().optional(),
+		const body = v.parse(
+			v.object({
+				grant_type: v.string(),
+				code: v.optional(v.string()),
+				client_id: v.string(),
+				client_secret: v.string(),
+				redirect_uri: v.optional(v.string()),
+				refresh_token: v.optional(v.string()),
 			}),
 			await readJson(ctx.event.request),
 		);
@@ -1967,12 +2133,13 @@ const ROUTES: RouteDefinition[] = [
 	defineRoute('POST', '/signin/email', signInEmail),
 	defineRoute('POST', '/signin/email/magic', signInEmailMagic),
 	defineRoute('POST', '/signin/email/code', signInEmailCode),
-	defineRoute('GET', '/signin/email/verify', signInEmailVerify),
+	defineRoute('POST', '/signin/email/verify', signInEmailVerify),
 	defineRoute('POST', '/signin/passkey/options', signInPasskeyOptions),
 	defineRoute('POST', '/signin/passkey', signInPasskey),
 	defineRoute('POST', '/signup/email', signUpEmail),
 	defineRoute('GET', '/signin/:vendor/callback', signInOauthCallback),
 	defineRoute('GET', '/signin/:vendor', signInOauth),
+	defineRoute('POST', '/signin/:vendor/connect', signInOauthConnect),
 	defineRoute('POST', '/signout', signOut),
 	defineRoute('GET', '/signout', signOutRedirect),
 
@@ -1998,7 +2165,7 @@ const ROUTES: RouteDefinition[] = [
 	// Email
 	defineRoute('POST', '/email/verify', emailVerify),
 	defineRoute('POST', '/email/verify/code', emailVerifyCode),
-	defineRoute('GET', '/email/verify/confirm', emailVerifyConfirm),
+	defineRoute('POST', '/email/verify/confirm', emailVerifyConfirm),
 	defineRoute('GET', '/email/check', emailCheck),
 
 	// User
@@ -2050,7 +2217,7 @@ const ROUTES: RouteDefinition[] = [
 
 	// OAuth :vendor catch-all (MUST be after all static /oauth/* routes)
 	defineRoute('GET', '/oauth/:vendor/callback', oauthConnectCallback),
-	defineRoute('GET', '/oauth/:vendor', oauthConnect),
+	defineRoute('POST', '/oauth/:vendor/connect', oauthConnect),
 ];
 
 /** Matches an incoming request to a route handler */

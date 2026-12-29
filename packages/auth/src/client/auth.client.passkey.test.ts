@@ -33,7 +33,6 @@ function makeSession(): SessionToken<'auth'> {
 
 function makeData(overrides: Partial<AuthClientData> = {}): AuthClientData {
 	return {
-		jwt: 'test-jwt',
 		session: makeSession(),
 		org_id: null,
 		preferences: {},
@@ -78,9 +77,9 @@ describe('AuthClient passkey sign-in', () => {
 		startAuthentication.mockResolvedValue(auth_response);
 		const fetchFn = mockFetch({
 			'POST /signin/passkey/options': { challenge: 'Y2hhbGxlbmdl', rpId: 'localhost' },
-			'POST /signin/passkey': { jwt: 'new-jwt', decoded_jwt: session },
+			'POST /signin/passkey': { decoded_jwt: session },
 		});
-		const client = new AuthClient(makeData({ jwt: null, session: null }), {
+		const client = new AuthClient(makeData({ session: null }), {
 			fetch: fetchFn as unknown as typeof fetch,
 		});
 
@@ -97,8 +96,7 @@ describe('AuthClient passkey sign-in', () => {
 		expect(JSON.parse(String(verify_call![1]!.body))).toEqual({
 			response: auth_response,
 		});
-		expect(result.jwt).toBe('new-jwt');
-		expect(client.jwt).toBe('new-jwt');
+		expect(result.decoded_jwt).toEqual(session);
 		expect(client.signed_in).toBe(true);
 		client.destroy();
 	});
@@ -108,9 +106,9 @@ describe('AuthClient passkey sign-in', () => {
 		startAuthentication.mockResolvedValue({ id: 'cred_1' });
 		const fetchFn = mockFetch({
 			'POST /signin/passkey/options': { challenge: 'abc' },
-			'POST /signin/passkey': { jwt: 'j', decoded_jwt: session },
+			'POST /signin/passkey': { decoded_jwt: session },
 		});
-		const client = new AuthClient(makeData({ jwt: null, session: null }), {
+		const client = new AuthClient(makeData({ session: null }), {
 			fetch: fetchFn as unknown as typeof fetch,
 		});
 
@@ -143,7 +141,7 @@ describe('AuthClient passkey sign-in', () => {
 					},
 				),
 		);
-		const client = new AuthClient(makeData({ jwt: null, session: null }), {
+		const client = new AuthClient(makeData({ session: null }), {
 			fetch: fetchFn as unknown as typeof fetch,
 		});
 
@@ -182,6 +180,24 @@ describe('AuthClient passkey management', () => {
 			name: 'MacBook Touch ID',
 		});
 		expect(result).toEqual(passkey);
+		client.destroy();
+	});
+
+	it('sends current_password with both the options and the verification', async () => {
+		startRegistration.mockResolvedValue({ id: 'cred_3' });
+		const fetchFn = mockFetch({
+			'POST /passkey/options': { challenge: 'reg-challenge' },
+			'POST /passkey': { id: 'cred_3' },
+		});
+		const client = new AuthClient(makeData(), {
+			fetch: fetchFn as unknown as typeof fetch,
+		});
+
+		await client.passkey.register('Phone', 'my password');
+
+		const bodies = fetchFn.mock.calls.map(([, init]) => JSON.parse(String(init!.body)));
+		expect(bodies[0]).toEqual({ current_password: 'my password' });
+		expect(bodies[1]).toMatchObject({ name: 'Phone', current_password: 'my password' });
 		client.destroy();
 	});
 

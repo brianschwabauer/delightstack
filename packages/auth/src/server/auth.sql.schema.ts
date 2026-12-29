@@ -68,6 +68,13 @@ export type AuthDatabaseSchema = {
 		code_hash?: string;
 		/** How many guesses have been made against code_hash — the code stops working after too many */
 		code_attempts?: number;
+		/**
+		 * JSON list of `{ hash, at }`: salted SHA-256 hashes of the tokens rotations replaced
+		 * within the grace window, and when each was replaced ('auth' sessions only)
+		 */
+		previous_jwt_hashes?: string;
+		/** The epoch timestamp (in ms) of the last rotation; empty for a session never rotated */
+		rotated_at?: number;
 	};
 	/**
 	 * A passkey (WebAuthn credential) registered to a user account.
@@ -370,6 +377,21 @@ export type AuthDatabaseSchema = {
 		created_at: number;
 		updated_at: number;
 	};
+	/**
+	 * Per-address counters, read and written with plain SQL (the key column is `key`, not
+	 * `id`). `signin:<email>` counts consecutive failed passwords and holds the lockout;
+	 * `proof:<user_auth_id>` does the same for the `current_password` a signed-in session
+	 * gives; `send:anyone:<email>` and `send:account:<email>` count the emails sent to an
+	 * address in the current hour, anyone's requests and the signed-in account's apart.
+	 */
+	auth_throttle: {
+		key: string;
+		count: number;
+		/** When the counting window started (ms); for a password key, the last wrong one */
+		window_started_at: number;
+		/** Until when the key is locked out (ms) */
+		locked_until?: number;
+	};
 };
 
 /** SQL Statements that need to be run to get the database to the correct state */
@@ -640,5 +662,22 @@ export const AUTH_DATABASE_UPGRADES = [
 		CREATE INDEX IF NOT EXISTS user_passkey_by_user ON user_passkey (user_id);
 		CREATE INDEX IF NOT EXISTS user_passkey_by_user_auth ON user_passkey (user_auth_id);
 		CREATE INDEX IF NOT EXISTS webauthn_challenge_by_expiry ON webauthn_challenge (expires_at);
+	`,
+	(sql: SqlTaggedTemplate) => sql`
+		-- Session refresh rotates the token: the hashes of the tokens recent rotations
+		-- replaced and when (a JSON list), so requests already in flight with one get a short
+		-- grace window and an older token presented again ends the session
+		ALTER TABLE user_session ADD COLUMN previous_jwt_hashes TEXT;
+		ALTER TABLE user_session ADD COLUMN rotated_at INTEGER;
+
+		-- Per-address counters: failed password guesses (keys 'signin:<email>' and
+		-- 'proof:<user_auth_id>') and emails sent (keys 'send:anyone:<email>' and
+		-- 'send:account:<email>')
+		CREATE TABLE IF NOT EXISTS auth_throttle (
+			key TEXT PRIMARY KEY,
+			count INTEGER NOT NULL,
+			window_started_at INTEGER NOT NULL,
+			locked_until INTEGER
+		);
 	`,
 ];

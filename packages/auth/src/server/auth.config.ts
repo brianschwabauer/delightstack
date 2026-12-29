@@ -1,3 +1,4 @@
+import { DelightError } from '@delightstack/utilities';
 import type { UserSessionMeta } from '../types/index.js';
 import type { AuthOperationResult, AuthDatabaseServer } from './auth.db.server.js';
 
@@ -8,6 +9,13 @@ type AuthStub = DurableObjectStub<
 		'alarm' | 'webSocketMessage' | 'webSocketClose' | 'webSocketError' | 'fetch' | 'Rpc'
 	>
 >;
+
+/** The kinds of email the auth routes send through `email.sendEmail` */
+export type AuthEmailType =
+	| 'magic-link'
+	| 'verification'
+	| 'password-reset'
+	| 'new-signin-method';
 
 /** What `oauth_error_redirect` is told about a failed OAuth callback */
 export interface OauthCallbackFailure {
@@ -132,6 +140,14 @@ export interface AuthConfig<
 		max_age?: number;
 		/** Refresh threshold in seconds @default 600 (10 minutes) */
 		refresh_threshold?: number;
+		/**
+		 * Whether auth route responses (sign-in, refresh, org switch, password change) keep
+		 * the session token as `jwt` in their JSON body. Off, the token travels only in the
+		 * HttpOnly cookie, out of reach of page script; turn it on for clients that send it
+		 * as an `Authorization: Bearer` header, such as a native app.
+		 * @default false
+		 */
+		return_token?: boolean;
 	};
 
 	/** OAuth providers configuration (for signing in via third-party providers) */
@@ -153,7 +169,7 @@ export interface AuthConfig<
 			 * Whether people can sign in with this provider. Set `false` for a provider
 			 * that's only connected to an existing account (an API integration, a CRM):
 			 * its `/signin/:vendor` routes then answer 404 as if it weren't configured,
-			 * and only the `/oauth/:vendor` connect routes serve it.
+			 * and only `POST /oauth/:vendor/connect` and its callback serve it.
 			 * @default true
 			 */
 			sign_in?: boolean;
@@ -198,13 +214,19 @@ export interface AuthConfig<
 	 * action `link` and/or one-time `code`. Use the defaults as-is or build custom email
 	 * content using `link` / `code`.
 	 *
-	 * The `link` and `code` flags control what sign-in and verification emails contain —
-	 * enable either or both. Password reset emails always contain a link.
+	 * Links open a page of the app (`link_paths`), never an API route: that page reads
+	 * `?token=` and redeems it with a POST, so a mail scanner that prefetches the link
+	 * can't use the single-use token up. The `link` and `code` flags control what sign-in
+	 * and verification emails contain — enable either or both. Password reset emails
+	 * always contain a link, so they need `link_paths['password-reset']`.
 	 */
 	email?: {
 		sendEmail: (options: {
 			to: string;
-			/** The action URL the user should visit. Omitted when `link` is disabled (sign-in / verification emails only) */
+			/**
+			 * The app page the user should visit, carrying the token as `?token=`. Omitted when
+			 * `link` is disabled or `link_paths` has no page for this `type`
+			 */
 			link?: string;
 			/** The one-time code the user can type instead of clicking the link. Present when `code` is enabled */
 			code?: string;
@@ -214,11 +236,25 @@ export interface AuthConfig<
 			html: string;
 			/** Default plain text body — use as-is or replace with your own using `link` / `code` */
 			text: string;
-			type: 'magic-link' | 'verification' | 'password-reset' | 'new-signin-method';
+			type: AuthEmailType;
 		}) => Promise<void>;
 		/** Base URL for email links @default derived from request origin */
 		base_url?: string;
-		/** Include a clickable link in sign-in and verification emails @default true */
+		/**
+		 * The app page each kind of email links to. The link is
+		 * `${base_url}${link_paths[type]}?token=<jwt>`; the page redeems the token with a POST:
+		 * - `magic-link`: `POST /signin/email/verify` `{ token }` (client: `auth.signIn.emailToken()`)
+		 * - `verification`: `POST /email/verify/confirm` `{ token }` (client: `auth.emailVerification.confirmWithToken()`)
+		 * - `password-reset`: `POST /password/reset/confirm` `{ token, password }` (client: `auth.password.confirmReset()`)
+		 *
+		 * An email must carry a link or a code. `defineAuthConfig` throws unless verification
+		 * emails get one (`code: true`, or `link_paths.verification` with `link` on); a sign-in
+		 * email requested with neither, or a password reset requested without
+		 * `link_paths['password-reset']`, fails with a 500.
+		 * @example link_paths: { 'magic-link': '/signin/link', verification: '/verify-email', 'password-reset': '/reset-password' }
+		 */
+		link_paths?: Partial<Record<AuthEmailType, string>>;
+		/** Include a clickable link in sign-in and verification emails (needs `link_paths`) @default true */
 		link?: boolean;
 		/**
 		 * Include a one-time code in sign-in and verification emails — 6 lowercase
@@ -392,6 +428,22 @@ export function defineAuthConfig<
 			`Auth config: entitlements array exceeds 32 entries (got ${entitlements.length}). Bitwise encoding uses a 32-bit integer.`,
 		);
 	}
+	// Sign-up sends a verification email, so one that carries neither a code nor a link
+	// would leave every new user stuck: refuse the config up front
+	const email = config.email;
+	if (
+		email?.sendEmail &&
+		email.code !== true &&
+		(email.link === false || !email.link_paths?.verification)
+	) {
+		throw new DelightError({
+			message:
+				'Auth config: verification emails would carry neither a code nor a link. Set ' +
+				'email.code to true, or set email.link_paths.verification to the page of the app ' +
+				"that verifies the address (for example '/verify-email') and leave email.link on.",
+			status: 500,
+		});
+	}
 	const dev = config.dev ?? false;
 	return {
 		...config,
@@ -412,6 +464,7 @@ export function defineAuthConfig<
 		session: {
 			refresh_threshold: 600,
 			max_age: SESSION_MAX_AGE_SECONDS,
+			return_token: false,
 			...config.session,
 		},
 	};

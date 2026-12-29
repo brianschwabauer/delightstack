@@ -34,7 +34,6 @@ function makeLocals(overrides: Partial<AuthLocals> = {}): AuthLocals {
 		setPreferences: vi.fn(),
 		setOrgState: vi.fn(),
 		auth_client_data: {
-			jwt: null,
 			session: null,
 			org_id: null,
 			preferences: {},

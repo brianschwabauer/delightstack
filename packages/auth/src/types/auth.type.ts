@@ -1,9 +1,19 @@
-import { z } from 'zod/v4';
-import { Meta } from './meta.type.js';
+import type { Meta } from './meta.type.js';
+import {
+	email,
+	nullable,
+	number,
+	object,
+	optional,
+	string,
+	validator,
+} from './validate.js';
 
 /** A bitwise encoded permission that the user has */
-export const EncodedPermission = z.number().int().nonnegative();
-export type EncodedPermission = z.infer<typeof EncodedPermission>;
+export type EncodedPermission = number;
+export const parseEncodedPermission = validator<EncodedPermission>(
+	number({ int: true, min: 0 }),
+);
 
 /**
  * Encodes the given permission names into a bitwise integer for storing in the database.
@@ -43,250 +53,262 @@ export function decodePermissions<const T extends readonly string[]>(
 }
 
 /** Generic fields added to each JWT */
-const GenericSessionToken = z.object({
+interface GenericSessionToken {
 	/** The 'issuer' of the token */
-	iss: z.string(),
+	iss: string;
 	/** The ID of the user's auth method used to sign in */
-	sub: z.string(),
+	sub: string;
 	/** The user's ID */
-	uid: z.string(),
+	uid: string;
 	/** A unique identifier for the token (can be saved to user_session to revoke the token later) */
-	jti: z.string(),
+	jti: string;
 	/** The time the token was issued (in epoch seconds) */
-	iat: z.number(),
+	iat: number;
 	/** The time the token expires (in epoch seconds) */
-	exp: z.number(),
-});
+	exp: number;
+}
 
 /** A session token that can be used to reset a user's password */
-const PasswordResetToken = z.object({
-	...GenericSessionToken.shape,
+export interface PasswordResetToken extends GenericSessionToken {
 	/** The type of token */
-	typ: z.literal('password_reset'),
-});
+	typ: 'password_reset';
+}
 
 /** A session token that can be used to verify a user's email */
-const EmailVerificationToken = z.object({
-	...GenericSessionToken.shape,
+export interface EmailVerificationToken extends GenericSessionToken {
 	/** The type of token */
-	typ: z.literal('email_verification'),
-});
+	typ: 'email_verification';
+}
 
 /** A session token that can be used as a "magic link" so the user can sign in via a link sent to their email */
-const EmailSignInToken = z.object({
-	...GenericSessionToken.shape,
+export interface EmailSignInToken extends GenericSessionToken {
 	/** The type of token */
-	typ: z.literal('email_signin'),
-});
+	typ: 'email_signin';
+}
 
 /** A session token that can be used to verify a user's email */
-const OauthAuthorizationToken = z.object({
-	...GenericSessionToken.shape,
+export interface OauthAuthorizationToken extends GenericSessionToken {
 	/** The type of token */
-	typ: z.literal('oauth_authorize'),
+	typ: 'oauth_authorize';
 	/** The org_id that will be authorized to use this oauth account */
-	org_id: z.string().optional(),
+	org_id?: string;
 	/** The list of oauth scopes being requested  */
-	scopes: z.array(z.string()).optional(),
+	scopes?: string[];
 	/** The list of capabilities being requested  */
-	capabilities: z.array(z.string()).optional(),
+	capabilities?: string[];
 	/** The redirect URL (or path) that the user will be redirected to after signing in */
-	redirect: z.string().optional(),
+	redirect?: string;
 	/** The info that will be used to sign up the user with a new account */
-	signup: z
-		.object({
-			/** The name of the user */
-			name: z.string().optional(),
-			/** The name of the organization */
-			org_name: z.string().optional(),
-			/** The ID of the subscription plan that the user will be signed up to */
-			org_subscription_plan_id: z.string().optional(),
-			/** The ID of the invitation the user has accepted and thus will join the organization attached to the invitation */
-			invitation_id: z.string().optional(),
-		})
-		.optional(),
-});
+	signup?: {
+		/** The name of the user */
+		name?: string;
+		/** The name of the organization */
+		org_name?: string;
+		/** The ID of the subscription plan that the user will be signed up to */
+		org_subscription_plan_id?: string;
+		/** The ID of the invitation the user has accepted and thus will join the organization attached to the invitation */
+		invitation_id?: string;
+	};
+}
 
 /** The main session token for the user's session auth */
-export const AuthSessionToken = z.object({
-	...GenericSessionToken.shape,
+export interface AuthSessionToken extends GenericSessionToken {
 	/** The type of token. @default auth */
-	typ: z.literal('auth'),
+	typ: 'auth';
 	/** The name of the user signed in */
-	name: z.string(),
+	name: string;
 	/** The email of the user signed in */
-	email: z.string(),
+	email: string;
 	/**
 	 * The user's profile image (`user.image`), so apps can draw an avatar without
 	 * a lookup. Absent when the user has none. Changing the image only reaches
 	 * this claim when the session is next issued or refreshed.
 	 */
-	image: z.string().optional(),
+	image?: string;
 	/** Whether the user's email has been verified */
-	verified: z.boolean(),
+	verified: boolean;
 	/** The record of orgs the user is a part of and their role/permissions */
-	org: z.record(
-		z.string(),
-		z.object({
+	org: Record<
+		string,
+		{
 			/** Permissions — bitwise encoded permission the user has in the organization */
-			p: EncodedPermission,
+			p: EncodedPermission;
 			/** Database — the ID of the durable object. Encoded here for fast retrieval */
-			d: z.string().optional(),
+			d?: string;
 			/** Entitlements — bitwise encoded entitlements the organization has */
-			e: EncodedPermission.optional(),
+			e?: EncodedPermission;
 			/** Name — the name of the organization */
-			n: z.string(),
-		}),
-	),
-});
+			n: string;
+		}
+	>;
+}
 
 /**
  * The session token for 3rd party oauth apps (like Zapier).
  * The 'uid' is the user ID of the user that authorized the oauth app.
  * The 'sub' is the ID of the organization that this oauth application has access to.
  */
-export const OauthApplicationSessionToken = z.object({
-	...GenericSessionToken.shape,
+export interface OauthApplicationSessionToken extends GenericSessionToken {
 	/** The type of token. @default auth */
-	typ: z.literal('oauth_application'),
+	typ: 'oauth_application';
 	/** Permissions — bitwise encoded permissions this token has */
-	p: EncodedPermission,
-});
+	p: EncodedPermission;
+}
+
+/** Every kind of session token */
+type AnySessionToken =
+	| PasswordResetToken
+	| EmailVerificationToken
+	| EmailSignInToken
+	| AuthSessionToken
+	| OauthAuthorizationToken
+	| OauthApplicationSessionToken;
 
 /** A JWT session token used to authenticate a user */
-export const SessionToken = z.union([
-	PasswordResetToken,
-	EmailVerificationToken,
-	EmailSignInToken,
-	AuthSessionToken,
-	OauthAuthorizationToken,
-	OauthApplicationSessionToken,
-]);
-export type SessionToken<Type = z.infer<typeof SessionToken>['typ']> = z.infer<
-	typeof SessionToken
-> & { typ: Type };
+export type SessionToken<Type = AnySessionToken['typ']> = AnySessionToken & { typ: Type };
 
 /** The data needed on signin via email and password */
-export const EmailPasswordSignIn = z.object({
+export interface EmailPasswordSignIn {
 	/** The email of the account */
-	email: z.email().toLowerCase(),
+	email: string;
 	/** The password of the account */
-	password: z.string(),
+	password: string;
 	/** The ID of the invitation the user was sent (to join an organization) */
-	invitation_id: z.string().optional(),
-});
-export type EmailPasswordSignIn = z.infer<typeof EmailPasswordSignIn>;
+	invitation_id?: string;
+}
+export const parseEmailPasswordSignIn = validator<EmailPasswordSignIn>(
+	object({
+		email: email({ lowercase: true }),
+		password: string(),
+		invitation_id: optional(string()),
+	}),
+);
 
 /** The data needed on signin via email magic link */
-export const EmailLinkSignIn = z.object({
+export interface EmailLinkSignIn {
 	/** The JWT extracted from the query params of the link sent to the user's email */
-	email_signin_token: z.string(),
+	email_signin_token: string;
 	/** The ID of the invitation the user was sent (to join an organization) */
-	invitation_id: z.string().optional(),
-});
-export type EmailLinkSignIn = z.infer<typeof EmailLinkSignIn>;
+	invitation_id?: string;
+}
+export const parseEmailLinkSignIn = validator<EmailLinkSignIn>(
+	object({
+		email_signin_token: string(),
+		invitation_id: optional(string()),
+	}),
+);
 
 /** The data needed on signin via a one-time code sent to the user's email */
-export const EmailCodeSignIn = z.object({
+export interface EmailCodeSignIn {
 	/** The email of the account */
-	email: z.email().toLowerCase(),
+	email: string;
 	/** The one-time code from the sign-in email. Checked case-insensitively */
-	code: z.string().trim().toLowerCase().min(1).max(32),
+	code: string;
 	/** The ID of the invitation the user was sent (to join an organization) */
-	invitation_id: z.string().optional(),
-});
-export type EmailCodeSignIn = z.infer<typeof EmailCodeSignIn>;
+	invitation_id?: string;
+}
+export const parseEmailCodeSignIn = validator<EmailCodeSignIn>(
+	object({
+		email: email({ lowercase: true }),
+		code: string({ trim: true, lowercase: true, min: 1, max: 32 }),
+		invitation_id: optional(string()),
+	}),
+);
 
 /** The data needed on signup */
-export const EmailSignUp = z.object({
+export interface EmailSignUp {
 	/** The name of the person signing up */
-	name: z.string().max(100),
+	name: string;
 	/** The email of the account */
-	email: z.email().toLowerCase(),
+	email: string;
 	/** The url to the user's profile image */
-	image: z.string().optional(),
+	image?: string;
 	/** The password of the account. This isn't required if using "magic link" signins */
-	password: z.string().optional(),
+	password?: string;
 	/**
 	 * The name of the organization that will be created on signup.
 	 * This is required for creating a new organization, but not allowed if 'invitation_id' is provided.
 	 */
-	org_name: z.string().optional(),
+	org_name?: string;
 	/** The plan ID of the subscription the organization that will be subscribed to on signup */
-	org_subscription_plan_id: z.string().optional(),
+	org_subscription_plan_id?: string;
 	/** The ID of the invitation the user was sent (to join an organization) */
-	invitation_id: z.string().optional(),
-});
-export type EmailSignUp = z.infer<typeof EmailSignUp>;
+	invitation_id?: string;
+}
+export const parseEmailSignUp = validator<EmailSignUp>(
+	object({
+		name: string({ max: 100 }),
+		email: email({ lowercase: true }),
+		image: optional(string()),
+		password: optional(string()),
+		org_name: optional(string()),
+		org_subscription_plan_id: optional(string()),
+		invitation_id: optional(string()),
+	}),
+);
 
 /** A person with a login that can belong to one or many organizations */
-export const User = z.object({
-	...Meta.shape,
-	name: z.string(),
-	image: z.string().optional(),
+export interface User extends Meta {
+	name: string;
+	image?: string;
 	/** The timestamp when the organization started to be deleted */
-	deleted_at: z.number().optional(),
-});
-export type User = z.infer<typeof User>;
+	deleted_at?: number;
+}
 
 /** The fields in a user that can be updated. `image: null` (or '') removes the image */
-export const UpdateUser = User.pick({
-	name: true,
-})
-	.partial()
-	.extend({
-		name: z.string().max(100).optional(),
-		image: z.string().nullable().optional(),
-	});
-export type UpdateUser = z.infer<typeof UpdateUser>;
+export interface UpdateUser {
+	name?: string;
+	image?: string | null;
+}
+export const parseUpdateUser = validator<UpdateUser>(
+	object({
+		name: optional(string({ max: 100 })),
+		image: optional(nullable(string())),
+	}),
+);
 
 /** Additional metadata information attached to every request from a user */
-export const UserSessionMeta = z.object({
-	ip_address: z.string().optional(),
-	city: z.string().optional(),
-	country: z.string().optional(),
-	latitude: z.string().optional(),
-	longitude: z.string().optional(),
-	region: z.string().optional(),
-	timezone: z.string().optional(),
-	user_agent: z.string().optional(),
-	browser: z.string().optional(),
-	os: z.string().optional(),
-	device: z.string().optional(),
-});
-export type UserSessionMeta = z.infer<typeof UserSessionMeta>;
+export interface UserSessionMeta {
+	ip_address?: string;
+	city?: string;
+	country?: string;
+	latitude?: string;
+	longitude?: string;
+	region?: string;
+	timezone?: string;
+	user_agent?: string;
+	browser?: string;
+	os?: string;
+	device?: string;
+}
 
 /** A record of session data for a signed in user */
-export const UserSession = z.object({
-	...UserSessionMeta.shape,
-	id: z.string(),
+export interface UserSession extends UserSessionMeta {
+	id: string;
 	/** The oauth vendor used to sign in (like 'google') */
-	vendor: z.string().optional(),
+	vendor?: string;
 	/** The email address used to sign in to this session */
-	email: z.email().optional(),
+	email?: string;
 	/** The epoch timestamp when the session token expires */
-	expires_at: z.number().positive(),
+	expires_at: number;
 	/** The epoch timestamp (in ms) when the user's auth was checked (e.g. when the user signed in) */
-	created_at: z.number().positive(),
+	created_at: number;
 	/** The epoch timestamp (in ms) when the user's auth was last updated (e.g. when the user signed in or the token was refreshed) */
-	updated_at: z.number().positive(),
-});
-export type UserSession = z.infer<typeof UserSession>;
+	updated_at: number;
+}
 
 /** A method a user used to sign in */
-export const UserSignInMethod = z.object({
-	...Meta.shape,
+export interface UserSignInMethod extends Meta {
 	/** The email used to sign in (or the email from the oauth vendor) */
-	email: z.email().trim().toLowerCase().optional(),
+	email?: string;
 	/** The vendor of the oauth account this sign in method used to sign in */
-	vendor: z.string().optional(),
+	vendor?: string;
 	/** The ID of the oauth account this sign in method used to sign in */
-	vendor_id: z.string().optional(),
+	vendor_id?: string;
 	/** Whether the sign in method has a password associated with it */
-	has_password: z.boolean(),
+	has_password: boolean;
 	/** The epoch timestamp (in ms) when the sign in method's jwt was last refreshed */
-	refreshed_at: z.number().optional(),
+	refreshed_at?: number;
 	/** The epoch timestamp (in ms) when the email was verified. Oauth vendor accounts are always verified */
-	verified_at: z.number().optional(),
-});
-export type UserSignInMethod = z.infer<typeof UserSignInMethod>;
+	verified_at?: number;
+}

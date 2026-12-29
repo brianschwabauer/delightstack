@@ -85,8 +85,7 @@
 		"@delightstack/utilities": "workspace:^",
 		"@simplewebauthn/browser": "^13.3.0",
 		"@simplewebauthn/server": "^13.3.2",
-		"argon2-wasm-edge": "^1.0.23",
-		"zod": "^4.1.12"
+		"argon2-wasm-edge": "^1.0.23"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^4.20251120.0",

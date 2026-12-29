@@ -15,6 +15,11 @@ import {
 	type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
 
+/** The first wait before retrying an auto-refresh that failed for a passing reason */
+const AUTO_REFRESH_RETRY_MIN_MS = 5_000;
+/** The longest wait between auto-refresh retries */
+const AUTO_REFRESH_RETRY_MAX_MS = 5 * 60_000;
+
 /** Error shape thrown by AuthClient API methods */
 export interface AuthClientError {
 	code: AuthErrorCode;
@@ -25,7 +30,6 @@ export interface AuthClientError {
 
 /** Serialized form for SSR hydration */
 export interface AuthClientData {
-	jwt: string | null;
 	session: SessionToken<'auth'> | null;
 	org_id: string | null;
 	preferences: Record<string, unknown>;
@@ -57,18 +61,14 @@ export interface AuthClientData {
  * ```
  */
 export class AuthClient<P extends string = string, E extends string = string> {
-	#jwt = $state<string | null>(null);
+	// The raw session token is deliberately not kept here: the HttpOnly cookie carries it,
+	// so script on the page (an XSS included) can't read it
 	#session = $state<SessionToken<'auth'> | null>(null);
 	#org_id = $state<string | null>(null);
 	#preferences = $state<Record<string, unknown>>({});
 	#org_state = $state<Record<string, unknown>>({});
 
-	/** The raw JWT token (null if not signed in) */
-	get jwt() {
-		return this.#jwt;
-	}
-
-	/** The current user session - decoded from the jwt (null if not signed in) */
+	/** The current user session - decoded from the session token (null if not signed in) */
 	get session() {
 		return this.#session;
 	}
@@ -141,6 +141,8 @@ export class AuthClient<P extends string = string, E extends string = string> {
 	private entitlements: readonly E[];
 	private refresh_threshold_ms: number;
 	private refresh_timer: ReturnType<typeof setTimeout> | null = null;
+	/** Bumped whenever the timer is stopped, so a retry from an older attempt can tell */
+	private refresh_generation = 0;
 	private fetchFn: typeof fetch;
 	private onRefreshFailed?: (error: AuthClientError) => void;
 
@@ -160,11 +162,14 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			entitlements?: readonly E[];
 			refresh_threshold_ms?: number;
 			fetch?: typeof fetch;
-			/** Called when auto-refresh fails (e.g. session expired). Use to redirect to login. */
+			/**
+			 * Called when the server refuses an auto-refresh (the session ended). Use to redirect
+			 * to login. A refresh that got no answer or a 5xx is retried instead, from 5 seconds
+			 * doubling to 5 minutes, until it succeeds or is refused.
+			 */
 			onRefreshFailed?: (error: AuthClientError) => void;
 		},
 	) {
-		this.#jwt = data?.jwt ?? null;
 		this.#session = data?.session ?? null;
 		this.#org_id = data?.org_id ?? null;
 		this.#preferences = data?.preferences ?? {};
@@ -183,7 +188,6 @@ export class AuthClient<P extends string = string, E extends string = string> {
 	/** Serializes state for SSR hydration (used by svelte's +layout files) */
 	toJSON(): AuthClientData {
 		return {
-			jwt: this.#jwt,
 			session: this.#session,
 			org_id: this.#org_id,
 			preferences: this.#preferences,
@@ -296,16 +300,13 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			email: string;
 			password: string;
 		}): Promise<{
-			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			org_id?: string;
 		}> => {
 			const result = await this.post<{
-				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 				org_id?: string;
 			}>('/signin/email', data);
-			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
 			if (result.org_id) this.#org_id = result.org_id;
 			this.startAutoRefresh();
@@ -313,6 +314,26 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		},
 		emailMagicLink: async (data: { email: string }): Promise<void> => {
 			await this.post<void>('/signin/email/magic', data);
+		},
+		/**
+		 * Sign in with the token from a sign-in email's link. The link opens the app's
+		 * `email.link_paths['magic-link']` page; that page passes its `?token=` here.
+		 */
+		emailToken: async (data: {
+			token: string;
+			invitation_id?: string;
+		}): Promise<{
+			decoded_jwt: SessionToken<'auth'>;
+			/** Sent only with an `invitation_id`; see `signUp.email` */
+			invitation_redeemed?: boolean;
+		}> => {
+			const result = await this.post<{
+				decoded_jwt: SessionToken<'auth'>;
+				invitation_redeemed?: boolean;
+			}>('/signin/email/verify', data);
+			this.#session = result.decoded_jwt;
+			this.startAutoRefresh();
+			return result;
 		},
 		/**
 		 * Sign in with the one-time code from a sign-in email (checked case-insensitively).
@@ -324,19 +345,16 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			code: string;
 			invitation_id?: string;
 		}): Promise<{
-			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			org_id?: string;
 			/** Sent only with an `invitation_id`; see `signUp.email` */
 			invitation_redeemed?: boolean;
 		}> => {
 			const result = await this.post<{
-				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 				org_id?: string;
 				invitation_redeemed?: boolean;
 			}>('/signin/email/code', data);
-			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
 			if (result.org_id) this.#org_id = result.org_id;
 			this.startAutoRefresh();
@@ -346,6 +364,29 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			const params = new URLSearchParams();
 			if (options?.redirect_to) params.set('redirect', options.redirect_to);
 			window.location.href = `${this.base_path}/signin/${vendor}?${params}`;
+		},
+		/**
+		 * Links a provider account to the signed-in user, so it can sign in to this account
+		 * too. Needs the same proof as adding a passkey: `current_password` when the session's
+		 * sign-in has a password, otherwise a session from the last 24 hours. Pass
+		 * `prompt: 'select_account'` to show the provider's account chooser. Navigates to the
+		 * provider once the proof is accepted; rejects (`current_password_required`,
+		 * `current_password_wrong`) without leaving the page.
+		 */
+		oauthConnect: async (
+			vendor: string,
+			options?: {
+				current_password?: string;
+				redirect_to?: string;
+				prompt?: 'select_account' | 'consent' | 'login';
+			},
+		): Promise<void> => {
+			const { url } = await this.post<{ url: string }>(`/signin/${vendor}/connect`, {
+				current_password: options?.current_password,
+				redirect: options?.redirect_to,
+				prompt: options?.prompt,
+			});
+			window.location.href = url;
 		},
 		/**
 		 * Sign in with a passkey. Fetches a challenge from the server, prompts the browser's
@@ -359,7 +400,6 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			invitation_id?: string;
 			autofill?: boolean;
 		}): Promise<{
-			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			org_id?: string;
 			/** Sent only with an `invitation_id`; see `signUp.email` */
@@ -374,12 +414,10 @@ export class AuthClient<P extends string = string, E extends string = string> {
 				useBrowserAutofill: options?.autofill,
 			});
 			const result = await this.post<{
-				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 				org_id?: string;
 				invitation_redeemed?: boolean;
 			}>('/signin/passkey', { response, invitation_id: options?.invitation_id });
-			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
 			if (result.org_id) this.#org_id = result.org_id;
 			this.startAutoRefresh();
@@ -397,14 +435,20 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		 * Register a new passkey for the signed-in user. Fetches a challenge from the
 		 * server, prompts the browser's passkey creation UI, and verifies the result.
 		 * @param name - Optional label for the passkey (e.g. "MacBook Touch ID")
+		 * @param current_password - Needed when the user signed in with a password (the error
+		 * code says so: `current_password_required` / `current_password_wrong`). A sign-in
+		 * without one needs a session from the last 24 hours instead.
 		 */
-		register: async (name?: string): Promise<Passkey> => {
+		register: async (name?: string, current_password?: string): Promise<Passkey> => {
 			const optionsJSON = await this.post<PublicKeyCredentialCreationOptionsJSON>(
 				'/passkey/options',
-				undefined,
+				current_password ? { current_password } : {},
 			);
 			const response = await startRegistration({ optionsJSON });
-			return this.post<Passkey>('/passkey', { response, name });
+			return this.post<Passkey>(
+				'/passkey',
+				current_password ? { response, name, current_password } : { response, name },
+			);
 		},
 		/** List the passkeys registered to the signed-in user */
 		list: async (): Promise<{ list: Passkey[]; count: number; hasMore: boolean }> => {
@@ -428,7 +472,6 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			org_name?: string;
 			invitation_id?: string;
 		}): Promise<{
-			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			/**
 			 * Sent only with an `invitation_id`. `false` means the invitation was skipped
@@ -438,11 +481,9 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			invitation_redeemed?: boolean;
 		}> => {
 			const result = await this.post<{
-				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 				invitation_redeemed?: boolean;
 			}>('/signup/email', data);
-			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
 			this.startAutoRefresh();
 			return result;
@@ -451,7 +492,6 @@ export class AuthClient<P extends string = string, E extends string = string> {
 
 	readonly signOut = async (): Promise<void> => {
 		await this.post<void>('/signout', undefined);
-		this.#jwt = null;
 		this.#session = null;
 		this.#org_id = null;
 		// Preferences intentionally kept — they persist across signouts (e.g. dark mode)
@@ -475,16 +515,13 @@ export class AuthClient<P extends string = string, E extends string = string> {
 
 	/** Refresh the JWT before expiry. Called automatically by the auto-refresh timer. */
 	refreshSession = async (): Promise<{
-		jwt: string;
 		decoded_jwt: SessionToken<'auth'>;
 		org_id?: string;
 	}> => {
 		const result = await this.post<{
-			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			org_id?: string;
 		}>('/session/refresh', undefined);
-		this.#jwt = result.jwt;
 		this.#session = result.decoded_jwt;
 		if (result.org_id) this.#org_id = result.org_id;
 		this.startAutoRefresh();
@@ -519,12 +556,10 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		confirmReset: async (
 			token: string,
 			password: string,
-		): Promise<{ jwt: string; decoded_jwt: SessionToken<'auth'> }> => {
+		): Promise<{ decoded_jwt: SessionToken<'auth'> }> => {
 			const result = await this.post<{
-				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 			}>('/password/reset/confirm', { token, password });
-			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
 			this.startAutoRefresh();
 			return result;
@@ -533,12 +568,10 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		change: async (
 			password: string,
 			current_password?: string,
-		): Promise<{ jwt: string; decoded_jwt: SessionToken<'auth'> }> => {
+		): Promise<{ decoded_jwt: SessionToken<'auth'> }> => {
 			const result = await this.patch<{
-				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 			}>('/password', { password, current_password });
-			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
 			this.startAutoRefresh();
 			return result;
@@ -559,12 +592,25 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		 */
 		confirmWithCode: async (
 			code: string,
-		): Promise<{ jwt: string; decoded_jwt: SessionToken<'auth'> }> => {
+		): Promise<{ decoded_jwt: SessionToken<'auth'> }> => {
 			const result = await this.post<{
-				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 			}>('/email/verify/code', { code });
-			this.#jwt = result.jwt;
+			this.#session = result.decoded_jwt;
+			this.startAutoRefresh();
+			return result;
+		},
+		/**
+		 * Verify an email with the token from a verification email's link. The link opens
+		 * the app's `email.link_paths.verification` page; that page passes its `?token=` here.
+		 * Returns a fresh session with `verified: true`.
+		 */
+		confirmWithToken: async (
+			token: string,
+		): Promise<{ decoded_jwt: SessionToken<'auth'> }> => {
+			const result = await this.post<{
+				decoded_jwt: SessionToken<'auth'>;
+			}>('/email/verify/confirm', { token });
 			this.#session = result.decoded_jwt;
 			this.startAutoRefresh();
 			return result;
@@ -614,12 +660,20 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		 * emailed to the new address; nothing changes until it comes back through
 		 * `confirmEmailSignInMethod`. Calling again replaces the pending address.
 		 * With `password`, the address signs in with that password once confirmed.
+		 * `current_password` is needed when the user signed in with a password (error codes
+		 * `current_password_required` / `current_password_wrong`); a sign-in without one needs
+		 * a session from the last 24 hours instead.
 		 */
-		addEmailSignInMethod: async (email: string, password?: string): Promise<void> => {
-			return this.post(
-				'/user/signin-method/email',
-				password ? { email, password } : { email },
-			);
+		addEmailSignInMethod: async (
+			email: string,
+			password?: string,
+			current_password?: string,
+		): Promise<void> => {
+			return this.post('/user/signin-method/email', {
+				email,
+				...(password ? { password } : {}),
+				...(current_password ? { current_password } : {}),
+			});
 		},
 		/** Finish adding an email: the code sent to it. Returns the new sign-in method. */
 		confirmEmailSignInMethod: async (code: string): Promise<UserSignInMethod> => {
@@ -632,15 +686,12 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		name: string;
 	}): Promise<{
 		org_id: string;
-		jwt: string;
 		decoded_jwt: SessionToken<'auth'>;
 	}> => {
 		const result = await this.post<{
 			org_id: string;
-			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 		}>('/org', data);
-		this.#jwt = result.jwt;
 		this.#session = result.decoded_jwt;
 		this.#org_id = result.org_id;
 		this.startAutoRefresh();
@@ -651,16 +702,13 @@ export class AuthClient<P extends string = string, E extends string = string> {
 	switchOrg = async (
 		org_id: string,
 	): Promise<{
-		jwt: string;
 		decoded_jwt: SessionToken<'auth'>;
 		org_id: string;
 	}> => {
 		const result = await this.post<{
-			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			org_id: string;
 		}>('/org/switch', { org_id });
-		this.#jwt = result.jwt;
 		this.#session = result.decoded_jwt;
 		this.#org_id = result.org_id;
 		return result;
@@ -754,16 +802,13 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		accept: async (
 			id: string,
 		): Promise<{
-			jwt: string;
 			decoded_jwt: SessionToken<'auth'>;
 			org_id: string;
 		}> => {
 			const result = await this.post<{
-				jwt: string;
 				decoded_jwt: SessionToken<'auth'>;
 				org_id: string;
 			}>(`/invitation/${id}/accept`, undefined);
-			this.#jwt = result.jwt;
 			this.#session = result.decoded_jwt;
 			this.#org_id = result.org_id;
 			return result;
@@ -771,15 +816,25 @@ export class AuthClient<P extends string = string, E extends string = string> {
 	} as const;
 
 	readonly oauth = {
-		connect: (
+		/**
+		 * Connects a provider account for its API (`capabilities`). One with the profile
+		 * scope also signs in to this account, so this needs the same proof as
+		 * `signIn.oauthConnect()`. Navigates to the provider once the proof is accepted.
+		 */
+		connect: async (
 			vendor: string,
-			options?: { redirect_to?: string; capabilities?: string[] },
-		) => {
-			const params = new URLSearchParams();
-			if (options?.redirect_to) params.set('redirect', options.redirect_to);
-			if (options?.capabilities)
-				params.set('capabilities', options.capabilities.join(','));
-			window.location.href = `${this.base_path}/oauth/${vendor}?${params}`;
+			options?: {
+				redirect_to?: string;
+				capabilities?: string[];
+				current_password?: string;
+			},
+		): Promise<void> => {
+			const { url } = await this.post<{ url: string }>(`/oauth/${vendor}/connect`, {
+				current_password: options?.current_password,
+				redirect: options?.redirect_to,
+				capabilities: options?.capabilities,
+			});
+			window.location.href = url;
 		},
 		listAccounts: async (): Promise<{
 			list: OauthAccount[];
@@ -801,16 +856,44 @@ export class AuthClient<P extends string = string, E extends string = string> {
 		const expires_at_ms = this.#session.exp * 1000;
 		const refresh_at_ms = expires_at_ms - this.refresh_threshold_ms;
 		const delay = Math.max(refresh_at_ms - Date.now(), 0);
-		this.refresh_timer = setTimeout(async () => {
-			try {
-				await this.refreshSession();
-			} catch (error) {
+		this.refresh_timer = setTimeout(
+			() => this.runAutoRefresh(AUTO_REFRESH_RETRY_MIN_MS),
+			delay,
+		);
+	}
+
+	/**
+	 * One auto-refresh attempt. A refresh that failed for a passing reason (no answer, as
+	 * when the laptop is offline, or a 5xx) tries again after `retry_delay_ms`, doubling up
+	 * to `AUTO_REFRESH_RETRY_MAX_MS`, so the cookie doesn't run out unrefreshed. Any other
+	 * failure is the server refusing the session, and goes to `onRefreshFailed`.
+	 */
+	private async runAutoRefresh(retry_delay_ms: number) {
+		this.refresh_timer = null;
+		const generation = this.refresh_generation;
+		try {
+			// Reschedules the normal timer when it succeeds
+			await this.refreshSession();
+		} catch (error) {
+			const status = (error as Partial<AuthClientError> | undefined)?.status;
+			const passing = typeof status !== 'number' || status >= 500;
+			if (!passing) {
 				this.onRefreshFailed?.(error as AuthClientError);
+				return;
 			}
-		}, delay);
+			// Stopped or restarted while the request was out (destroy, sign-out, another
+			// refresh): that call owns the timer now
+			if (generation !== this.refresh_generation || !this.#session) return;
+			this.refresh_timer = setTimeout(
+				() =>
+					this.runAutoRefresh(Math.min(retry_delay_ms * 2, AUTO_REFRESH_RETRY_MAX_MS)),
+				retry_delay_ms,
+			);
+		}
 	}
 
 	private stopAutoRefresh() {
+		this.refresh_generation++;
 		if (this.refresh_timer) {
 			clearTimeout(this.refresh_timer);
 			this.refresh_timer = null;

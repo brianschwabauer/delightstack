@@ -161,8 +161,8 @@ export async function decodeJwt<Type = SessionToken['typ']>(
 		});
 	}
 
-	// Return the decoded JWT payload
-	return payload as SessionToken<Type>;
+	// The signature checked out, so the payload is the claims generateJwt() signed
+	return payload as unknown as SessionToken<Type>;
 }
 
 /** Extracts the refresh token id from the raw jwt without validating the jwt's signature & expiry */

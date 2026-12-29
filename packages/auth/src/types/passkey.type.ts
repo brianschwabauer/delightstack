@@ -1,66 +1,109 @@
-import { z } from 'zod/v4';
+import { array, object, oneOf, optional, string, validator } from './validate.js';
 
 /** A passkey (WebAuthn credential) registered to a user account */
-export const Passkey = z.object({
+export interface Passkey {
 	/** The credential ID (base64url) — unique identifier of the passkey */
-	id: z.string(),
+	id: string;
 	/** The ID of the user_auth sign-in method backing this passkey */
-	user_auth_id: z.string(),
+	user_auth_id: string;
 	/** A user-provided label for the passkey (e.g. "MacBook Touch ID") */
-	name: z.string().optional(),
+	name?: string;
 	/** Whether the credential is synced across devices ('multiDevice') or bound to one ('singleDevice') */
-	device_type: z.enum(['singleDevice', 'multiDevice']).optional(),
+	device_type?: 'singleDevice' | 'multiDevice';
 	/** Whether the credential is backed up (e.g. synced to iCloud Keychain / Google Password Manager) */
-	backed_up: z.boolean(),
+	backed_up: boolean;
 	/** The transports the authenticator supports (e.g. 'internal', 'hybrid', 'usb') */
-	transports: z.array(z.string()).optional(),
+	transports?: string[];
 	/** The epoch timestamp (in ms) when the passkey was last used to sign in */
-	last_used_at: z.number().optional(),
+	last_used_at?: number;
 	/** The epoch timestamp (in ms) when the passkey was created */
-	created_at: z.number(),
+	created_at: number;
 	/** The epoch timestamp (in ms) when the passkey was last updated */
-	updated_at: z.number(),
-});
-export type Passkey = z.infer<typeof Passkey>;
+	updated_at: number;
+}
 
 /**
  * The JSON-serialized WebAuthn registration response produced by the browser
  * (`navigator.credentials.create()` via `@simplewebauthn/browser`'s `startRegistration()`).
- * Validated loosely here — full cryptographic verification happens on the server.
+ * Validated loosely here (unknown keys are kept) — full cryptographic verification happens on the server.
  */
-export const PasskeyRegistrationResponse = z.looseObject({
-	id: z.string(),
-	rawId: z.string(),
-	type: z.literal('public-key'),
-	response: z.looseObject({
-		clientDataJSON: z.string(),
-		attestationObject: z.string(),
-		transports: z.array(z.string()).optional(),
-	}),
-	clientExtensionResults: z.looseObject({}),
-	authenticatorAttachment: z.string().optional(),
-});
-export type PasskeyRegistrationResponse = z.infer<typeof PasskeyRegistrationResponse>;
+export interface PasskeyRegistrationResponse {
+	id: string;
+	rawId: string;
+	type: 'public-key';
+	response: {
+		clientDataJSON: string;
+		attestationObject: string;
+		transports?: string[];
+		[key: string]: unknown;
+	};
+	clientExtensionResults: { [key: string]: unknown };
+	authenticatorAttachment?: string;
+	[key: string]: unknown;
+}
+export const parsePasskeyRegistrationResponse = validator<PasskeyRegistrationResponse>(
+	object(
+		{
+			id: string(),
+			rawId: string(),
+			type: oneOf(['public-key']),
+			response: object(
+				{
+					clientDataJSON: string(),
+					attestationObject: string(),
+					transports: optional(array(string())),
+				},
+				{ unknown_keys: 'keep' },
+			),
+			clientExtensionResults: object({}, { unknown_keys: 'keep' }),
+			authenticatorAttachment: optional(string()),
+		},
+		{ unknown_keys: 'keep' },
+	),
+);
 
 /**
  * The JSON-serialized WebAuthn authentication response produced by the browser
  * (`navigator.credentials.get()` via `@simplewebauthn/browser`'s `startAuthentication()`).
- * Validated loosely here — full cryptographic verification happens on the server.
+ * Validated loosely here (unknown keys are kept) — full cryptographic verification happens on the server.
  */
-export const PasskeyAuthenticationResponse = z.looseObject({
-	id: z.string(),
-	rawId: z.string(),
-	type: z.literal('public-key'),
-	response: z.looseObject({
-		clientDataJSON: z.string(),
-		authenticatorData: z.string(),
-		signature: z.string(),
-		userHandle: z.string().optional(),
-	}),
-	clientExtensionResults: z.looseObject({}),
-	authenticatorAttachment: z.string().optional(),
-});
-export type PasskeyAuthenticationResponse = z.infer<typeof PasskeyAuthenticationResponse>;
+export interface PasskeyAuthenticationResponse {
+	id: string;
+	rawId: string;
+	type: 'public-key';
+	response: {
+		clientDataJSON: string;
+		authenticatorData: string;
+		signature: string;
+		userHandle?: string;
+		[key: string]: unknown;
+	};
+	clientExtensionResults: { [key: string]: unknown };
+	authenticatorAttachment?: string;
+	[key: string]: unknown;
+}
+export const parsePasskeyAuthenticationResponse =
+	validator<PasskeyAuthenticationResponse>(
+		object(
+			{
+				id: string(),
+				rawId: string(),
+				type: oneOf(['public-key']),
+				response: object(
+					{
+						clientDataJSON: string(),
+						authenticatorData: string(),
+						signature: string(),
+						userHandle: optional(string()),
+					},
+					{ unknown_keys: 'keep' },
+				),
+				clientExtensionResults: object({}, { unknown_keys: 'keep' }),
+				authenticatorAttachment: optional(string()),
+			},
+			{ unknown_keys: 'keep' },
+		),
+	);
 
 /** The relying party info the server needs to generate & verify WebAuthn ceremonies */
 export interface PasskeyRelyingParty {

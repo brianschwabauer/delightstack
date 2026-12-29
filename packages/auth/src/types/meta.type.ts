@@ -1,24 +1,19 @@
-import { z } from 'zod/v4';
-import { generateID } from '@delightstack/utilities';
-
 /** A timestamp based on the epoch ms */
-export const MetaDate = z.number().int().positive();
-export type MetaDate = z.infer<typeof MetaDate>;
+export type MetaDate = number;
 
 /** A globally unique ID in the database that encodes a timestamp in it for chronological ordering */
-export const MetaId = z.string().regex(/^[A-Za-z0-9]{20}$/);
-export type MetaId = z.infer<typeof MetaId>;
+export type MetaId = string;
 
 /** Metadata added to most entities */
-export const Meta = z.object({
+export interface Meta {
 	/** The globally unique ID of the entity */
-	id: MetaId.default(() => generateID()),
+	id: MetaId;
 	/** The ID of the user that created the entity */
-	creator_id: z.string().optional(),
+	creator_id?: string;
 	/** The timestamp when the entity was created */
-	created_at: MetaDate.default(0),
+	created_at: MetaDate;
 	/** The ID of the user that laste updated the entity */
-	updator_id: z.string().optional(),
+	updator_id?: string;
 	/** The timestamp when the entity was last updated */
-	updated_at: MetaDate.default(0),
-});
+	updated_at: MetaDate;
+}

@@ -2,8 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
 	encodePermissions,
 	decodePermissions,
-	EmailCodeSignIn,
-	UpdateUser,
+	parseEmailCodeSignIn,
+	parseUpdateUser,
 } from './auth.type.js';
 
 const permissions = ['read', 'write', 'admin', 'owner'] as const;
@@ -72,9 +72,9 @@ describe('decodePermissions', () => {
 	});
 });
 
-describe('EmailCodeSignIn', () => {
+describe('parseEmailCodeSignIn', () => {
 	it('lowercases the email and code (case-insensitive checking)', () => {
-		const parsed = EmailCodeSignIn.parse({
+		const parsed = parseEmailCodeSignIn({
 			email: 'User@Example.COM',
 			code: ' A3K9QX ',
 		});
@@ -83,7 +83,7 @@ describe('EmailCodeSignIn', () => {
 	});
 
 	it('keeps the optional invitation_id', () => {
-		const parsed = EmailCodeSignIn.parse({
+		const parsed = parseEmailCodeSignIn({
 			email: 'user@example.com',
 			code: 'a3k9qx',
 			invitation_id: 'inv_1',
@@ -92,23 +92,21 @@ describe('EmailCodeSignIn', () => {
 	});
 
 	it('rejects an empty code', () => {
-		expect(() =>
-			EmailCodeSignIn.parse({ email: 'user@example.com', code: '' }),
-		).toThrow();
+		expect(() => parseEmailCodeSignIn({ email: 'user@example.com', code: '' })).toThrow();
 	});
 
 	it('rejects an invalid email', () => {
-		expect(() => EmailCodeSignIn.parse({ email: 'nope', code: 'a3k9qx' })).toThrow();
+		expect(() => parseEmailCodeSignIn({ email: 'nope', code: 'a3k9qx' })).toThrow();
 	});
 });
 
-describe('UpdateUser', () => {
+describe('parseUpdateUser', () => {
 	it('accepts null to remove the image', () => {
-		expect(UpdateUser.parse({ image: null })).toEqual({ image: null });
+		expect(parseUpdateUser({ image: null })).toEqual({ image: null });
 	});
 
 	it('accepts a new image and leaves an omitted one omitted', () => {
-		expect(UpdateUser.parse({ image: '/avatar/u/1' })).toEqual({ image: '/avatar/u/1' });
-		expect(UpdateUser.parse({ name: 'Ada' })).toEqual({ name: 'Ada' });
+		expect(parseUpdateUser({ image: '/avatar/u/1' })).toEqual({ image: '/avatar/u/1' });
+		expect(parseUpdateUser({ name: 'Ada' })).toEqual({ name: 'Ada' });
 	});
 });

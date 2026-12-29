@@ -50,6 +50,12 @@ export const authConfig = defineAuthConfig({
 		sendEmail: async ({ to, subject, html, link, type }) => {
 			// send via Resend / SES / etc.
 		},
+		// The app pages emailed links open, with `?token=` added
+		link_paths: {
+			'magic-link': '/signin/link',
+			verification: '/verify-email',
+			'password-reset': '/reset-password',
+		},
 	},
 	hooks: {
 		onSignUp: async ({ result, method }) => {
@@ -58,6 +64,29 @@ export const authConfig = defineAuthConfig({
 	},
 });
 ```
+
+### Email links
+
+Emailed links open a page of your app, never an API route. The page reads `token` from its URL
+and redeems it with a POST, so a mail scanner that opens the link first can't use up the
+single-use token:
+
+| `link_paths` key | The page calls |
+| --- | --- |
+| `magic-link` | `auth.signIn.emailToken({ token })` (`POST /signin/email/verify`) |
+| `verification` | `auth.emailVerification.confirmWithToken(token)` (`POST /email/verify/confirm`) |
+| `password-reset` | `auth.password.confirmReset(token, password)` (`POST /password/reset/confirm`) |
+
+Every email has to carry a link or a code. With `sendEmail` set, `defineAuthConfig()` throws at
+startup unless verification emails get one (`email.code: true`, or `link_paths.verification`
+with `email.link` on), since sign-up sends them. A magic-link request whose email would carry
+neither fails with a 500 that names the options, and so does a password reset without
+`link_paths['password-reset']`.
+
+Each address is sent at most 5 emails an hour that anyone can trigger (sign-in, password reset,
+sign-up verification) and, separately, 5 that a signed-in user triggers for their own account (a
+verification resend, an email add). Over that, magic-link and password-reset requests answer as
+if the email went out and send nothing; a verification resend or an email add answers 429.
 
 ## 2. Register the Durable Object
 
@@ -94,10 +123,24 @@ export const handle = createAuthHandle({
 });
 ```
 
-The handle extracts and auto-refreshes the JWT, resolves the active org, populates `event.locals`
+The handle extracts and auto-refreshes the JWT, rotating it on every refresh: any token a refresh
+replaced in the last 60 seconds still gets the current one, and any older token presented again
+ends the session. The handle rotates only where the new cookie is sure to reach the browser, at
+most once per request: an expired session cookie on a WebSocket upgrade or on an `/api/auth/*`
+route is not rotated there; the request gets the session's current claims and the cookie stays as
+it is, and the auth routes that issue a token (refresh, org switch) do the one rotation. A rotated
+cookie is added even to a response a later handle built itself, and a refresh that fails for any
+reason other than the token being refused leaves the cookie for the next request. It resolves the active org, populates `event.locals`
 (including `locals.is_org_admin`: whether the session token grants `org_admin_permission` in the
 active org; being the owner alone doesn't count), serves `/api/auth/*` routes, and enforces CSRF on
-mutations.
+mutations. `locals.setPreferences()` and `locals.setOrgState()` work from any load, action,
+endpoint or later handle: the handle adds their cookies to whatever response comes back.
+
+Auth routes set the session as an HttpOnly cookie and leave the token out of their JSON bodies,
+so page script can't read it. A client that sends the token as an `Authorization: Bearer` header
+instead (a native app) sets `session.return_token: true` to get `jwt` back in those bodies. Only
+a cookie token is refreshed without the client asking: an expired Bearer or `?auth=` token gets a
+401, and the client calls `POST /api/auth/session/refresh` with it to get a new one.
 
 ## 4. Guard routes
 
@@ -133,13 +176,44 @@ export const load = requirePermission('org:admin', ({ locals }) => {
 {/if}
 ```
 
+The client and `locals.auth_client_data` carry the decoded `session`, never the raw token: it
+stays in the HttpOnly cookie, out of reach of script on the page. The client refreshes the
+session before it expires. A refresh that gets no answer or a 5xx is tried again after 5 seconds,
+doubling up to 5 minutes; only the server refusing the session calls `onRefreshFailed`.
+
+## Sign-in security
+
+- **Password guesses** are counted per address, whether or not it has an account. From the 5th
+  wrong password in a row the address is locked for 30 seconds, doubling with each further one up
+  to 15 minutes, and sign-in answers 429 even with the right password. The count starts again
+  once the last wrong password is an hour old. A successful sign-in, a sign-in by emailed code or
+  link, or a completed password reset clears it.
+- **Adding a sign-in method** (a passkey, an email address) needs the same proof as changing the
+  password: `current_password` when the session's sign-in has one
+  (`auth.passkey.register(name, current_password)`,
+  `auth.user.addEmailSignInMethod(email, password, current_password)`), otherwise a session from
+  the last 24 hours. Wrong `current_password`s lock that check the same way, on their own count,
+  so failures on the sign-in form don't lock the owner out of it. A completed password reset
+  clears that count too.
+- **Linking a provider account** needs the same proof, because a linked account signs in on its
+  own and survives a password change. `GET /signin/:vendor` only ever signs in, even when someone
+  is signed in. To link, call
+  `auth.signIn.oauthConnect(vendor, { current_password, prompt: 'select_account' })`: it posts to
+  `POST /signin/:vendor/connect`, then sends the browser to the provider. The callback links
+  only for the user who started the flow; if someone else is signed in by then, or nobody is, it
+  answers 400 `oauth/invalid_state` and signs no one in. Connecting an account
+  for its API works the same way: `auth.oauth.connect(vendor, { capabilities, current_password })`
+  posts to `POST /oauth/:vendor/connect`.
+
 ## Organizations & ownership
 
 Users can belong to many orgs. Each org has exactly one **owner** (the user in the org row's
 `owner_id`) plus members whose abilities come from their bitwise-encoded permissions. The org
 API routes are authorization-aware: renaming an org or managing members requires the admin
 permission (`org_admin_permission`, default `'org:admin'` — the owner always qualifies), while
-deleting an org or transferring ownership requires being the current owner.
+deleting an org or transferring ownership requires being the current owner. The admin check reads
+the caller's current membership from the Durable Object, so someone removed or demoted is refused
+at once, even while their session token still lists the old permissions.
 
 ```typescript
 // Transfer ownership — only the current owner can do this

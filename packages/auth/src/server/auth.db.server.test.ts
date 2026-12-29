@@ -9,6 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
+import { isoBase64URL, isoCBOR } from '@simplewebauthn/server/helpers';
 
 vi.mock('cloudflare:workers', () => {
 	class DurableObject {
@@ -246,6 +247,36 @@ describe('OAuth applications answer 404 to anyone but their admins', () => {
 	});
 });
 
+describe("an OAuth application's authorization", () => {
+	const REDIRECT = 'https://app.example.com/callback';
+
+	it("gets the member's current permission, and refuses someone no longer a member", async () => {
+		const owner = await signUp('owner@example.com');
+		const member = await signUp('member@example.com');
+		const org_id = createOrg(owner.user_id);
+		server.addOrgUser(org_id, member.user_id, ADMIN | READ);
+		const app = server.createOauthApplication({
+			name: 'App',
+			user_id: member.user_id,
+			redirect_urls: [REDIRECT],
+		});
+		const authorize = () =>
+			server.createOauthApplicationAuthorizationCode(app.id, {
+				user_id: member.user_id,
+				org_id,
+				redirect_uri: REDIRECT,
+			});
+		expect(authorize().permission).toBe(ADMIN | READ);
+
+		// Demoted: the code carries the new permission, whatever the session token still says
+		server.updateUserPermission(member.user_id, org_id, READ);
+		expect(authorize().permission).toBe(READ);
+
+		server.updateUserPermission(member.user_id, org_id, 0);
+		expect(() => authorize()).toThrow(expect.objectContaining({ status: 403 }));
+	});
+});
+
 describe('invitations on sign-in and sign-up', () => {
 	let owner_id: string;
 	let org_id: string;
@@ -437,9 +468,9 @@ describe('the first proof of an address wipes what was set up before it', () => 
 		expect(await passwordWorks('victim@example.com', 'squatters password 1')).toBe(false);
 		expect(passkeys(squatter.user_id)).toEqual([]);
 		expect(sessions(squatter.user_id).map((s) => s.id)).toEqual([owner.user_session_id]);
-		await expect(server.refreshSession(squatter.user_session_id, meta())).rejects.toThrow(
-			expect.objectContaining({ status: 404 }),
-		);
+		await expect(
+			server.refreshSession(squatter.user_session_id, meta(), squatter.jwt),
+		).rejects.toThrow(expect.objectContaining({ status: 404 }));
 	});
 
 	it("a password reset drops a squatter's password, passkey and sessions", async () => {
@@ -486,16 +517,374 @@ describe('sessions', () => {
 	}
 
 	it('refreshes only sign-in sessions', async () => {
-		const { user_session_id } = await signUp('me@example.com');
+		const { user_session_id, jwt } = await signUp('me@example.com');
 		const pending = await server.createEmailSignInToken('me@example.com', meta());
-		await expect(server.refreshSession(pending!.user_session_id, meta())).rejects.toThrow(
-			expect.objectContaining({ status: 404 }),
-		);
+		await expect(
+			server.refreshSession(pending!.user_session_id, meta(), pending!.jwt),
+		).rejects.toThrow(expect.objectContaining({ status: 404 }));
 		const reset = await server.createPasswordResetToken('me@example.com', meta());
-		await expect(server.refreshSession(reset!.user_session_id, meta())).rejects.toThrow(
-			expect.objectContaining({ status: 404 }),
-		);
-		expect((await server.refreshSession(user_session_id, meta())).jwt).toBeTruthy();
+		await expect(
+			server.refreshSession(reset!.user_session_id, meta(), reset!.jwt),
+		).rejects.toThrow(expect.objectContaining({ status: 404 }));
+		expect((await server.refreshSession(user_session_id, meta(), jwt)).jwt).toBeTruthy();
+	});
+
+	describe('refresh rotates the token', () => {
+		const revoked = expect.objectContaining({
+			status: 404,
+			message: `Can't refresh a revoked session`,
+		});
+
+		/** Tokens are issued per second, so step past it to get a distinct one */
+		function nextSecond() {
+			vi.setSystemTime(Date.now() + 1000);
+		}
+		beforeEach(() => vi.useFakeTimers({ toFake: ['Date'] }));
+		afterEach(() => vi.useRealTimers());
+
+		it('rotates the current token, and the new one rotates again', async () => {
+			const { user_session_id, jwt: first } = await signUp('me@example.com');
+			nextSecond();
+			const second = await server.refreshSession(user_session_id, meta(), first);
+			expect(second.jwt).not.toBe(first);
+			nextSecond();
+			const third = await server.refreshSession(user_session_id, meta(), second.jwt);
+			expect(third.jwt).not.toBe(second.jwt);
+			expect(third.decoded_jwt.jti).toBe(user_session_id);
+		});
+
+		it('gives the previous token the current one within 60 seconds, without rotating', async () => {
+			const { user_session_id, jwt: first } = await signUp('me@example.com');
+			nextSecond();
+			const second = await server.refreshSession(user_session_id, meta(), first);
+			vi.setSystemTime(Date.now() + 59 * 1000);
+			const again = await server.refreshSession(user_session_id, meta(), first);
+			expect(again.jwt).toBe(second.jwt);
+			expect(again.decoded_jwt).toEqual(second.decoded_jwt);
+			// Still the same current token: it rotates normally
+			nextSecond();
+			const third = await server.refreshSession(user_session_id, meta(), second.jwt);
+			expect(third.jwt).not.toBe(second.jwt);
+		});
+
+		it('ends the session when the previous token comes back after 60 seconds', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const { user_id, user_session_id, jwt: first } = await signUp('me@example.com');
+			nextSecond();
+			const second = await server.refreshSession(user_session_id, meta(), first);
+			vi.setSystemTime(Date.now() + 61 * 1000);
+			await expect(server.refreshSession(user_session_id, meta(), first)).rejects.toThrow(
+				revoked,
+			);
+			expect(sessions(user_id)).toEqual([]);
+			// The owner's current token is gone with it
+			await expect(
+				server.refreshSession(user_session_id, meta(), second.jwt),
+			).rejects.toThrow(revoked);
+			expect(warn).toHaveBeenCalledOnce();
+			expect(String(warn.mock.calls[0][0])).toContain(user_session_id);
+			expect(String(warn.mock.calls[0][0])).not.toContain(first);
+		});
+
+		it('a password change rotates the same way: the replaced token gets the new one', async () => {
+			const { user_session_id, jwt: first } = await signUp('me@example.com');
+			nextSecond();
+			const changed = await server.updateSignInMethodPassword(
+				user_session_id,
+				'a brand new password 4',
+				{ current_password: PASSWORD },
+			);
+			expect(changed.jwt).not.toBe(first);
+			// A request already in flight with the old token refreshes to the new one
+			vi.setSystemTime(Date.now() + 59 * 1000);
+			const again = await server.refreshSession(user_session_id, meta(), first);
+			expect(again.jwt).toBe(changed.jwt);
+			nextSecond();
+			const next = await server.refreshSession(user_session_id, meta(), changed.jwt);
+			expect(next.jwt).not.toBe(changed.jwt);
+		});
+
+		/** The session row's replaced-token list, as stored */
+		function replacedHashes(user_session_id: string) {
+			const row = db
+				.prepare('SELECT previous_jwt_hashes, rotated_at FROM user_session WHERE id = ?')
+				.get(user_session_id) as { previous_jwt_hashes: string | null };
+			return JSON.parse(row.previous_jwt_hashes ?? '[]') as {
+				hash: string;
+				at: number;
+			}[];
+		}
+
+		async function sha256(text: string) {
+			const digest = await crypto.subtle.digest(
+				'SHA-256',
+				new TextEncoder().encode(text),
+			);
+			return Array.from(new Uint8Array(digest), (b) =>
+				b.toString(16).padStart(2, '0'),
+			).join('');
+		}
+
+		it('a token replaced twice inside 60 seconds still gets the current one', async () => {
+			// The handle rotates an expired cookie, then a route (org switch) rotates again,
+			// while another tab's request is still in flight with the first token
+			const { user_id, user_session_id, jwt: first } = await signUp('me@example.com');
+			nextSecond();
+			const second = await server.refreshSession(user_session_id, meta(), first);
+			nextSecond();
+			const third = await server.refreshSession(user_session_id, meta(), second.jwt);
+			const late = await server.refreshSession(user_session_id, meta(), first);
+			expect(late.jwt).toBe(third.jwt);
+			expect((await server.refreshSession(user_session_id, meta(), second.jwt)).jwt).toBe(
+				third.jwt,
+			);
+			expect(sessions(user_id).map((s) => s.id)).toEqual([user_session_id]);
+			nextSecond();
+			const fourth = await server.refreshSession(user_session_id, meta(), third.jwt);
+			expect(fourth.jwt).not.toBe(third.jwt);
+		});
+
+		it('ends the session when a token replaced more than 60 seconds ago comes back', async () => {
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const { user_id, user_session_id, jwt: first } = await signUp('me@example.com');
+			nextSecond();
+			const second = await server.refreshSession(user_session_id, meta(), first);
+			nextSecond();
+			await server.refreshSession(user_session_id, meta(), second.jwt);
+			vi.setSystemTime(Date.now() + 60 * 1000);
+			await expect(server.refreshSession(user_session_id, meta(), first)).rejects.toThrow(
+				revoked,
+			);
+			expect(sessions(user_id)).toEqual([]);
+		});
+
+		it('drops a replaced token from the stored list once it is past 60 seconds', async () => {
+			const { user_session_id, jwt: first } = await signUp('me@example.com');
+			nextSecond();
+			const second = await server.refreshSession(user_session_id, meta(), first);
+			expect(replacedHashes(user_session_id).map((entry) => entry.hash)).toEqual([
+				await sha256(`${user_session_id}:${first}`),
+			]);
+			vi.setSystemTime(Date.now() + 61 * 1000);
+			await server.refreshSession(user_session_id, meta(), second.jwt);
+			// The token is hashed exactly as given, with the session id mixed in
+			expect(replacedHashes(user_session_id)).toEqual([
+				{ hash: await sha256(`${user_session_id}:${second.jwt}`), at: Date.now() },
+			]);
+		});
+
+		it('a session that never rotated refreshes from a different token once', async () => {
+			// Before rotation existed, two parallel refreshes could each mint a token, so a
+			// browser can hold a validly signed token that is not the row's
+			vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const { user_id, user_session_id, jwt: orphan } = await signUp('me@example.com');
+			nextSecond();
+			const { jwt: stored } = await server.refreshSession(
+				user_session_id,
+				meta(),
+				orphan,
+			);
+			db.prepare(
+				'UPDATE user_session SET jwt = ?, rotated_at = NULL, previous_jwt_hashes = NULL WHERE id = ?',
+			).run(stored, user_session_id);
+
+			nextSecond();
+			const refreshed = await server.refreshSession(user_session_id, meta(), orphan);
+			expect(refreshed.jwt).not.toBe(stored);
+			expect(refreshed.jwt).not.toBe(orphan);
+			expect(sessions(user_id).map((s) => s.id)).toEqual([user_session_id]);
+			// The row's own token was replaced, so it gets the new one back
+			expect((await server.refreshSession(user_session_id, meta(), stored)).jwt).toBe(
+				refreshed.jwt,
+			);
+			// So was the token the browser held: its other requests in flight get the new one
+			expect((await server.refreshSession(user_session_id, meta(), orphan)).jwt).toBe(
+				refreshed.jwt,
+			);
+			// Now rotated, so the strict rule holds once the 60 seconds are up
+			vi.setSystemTime(Date.now() + 61 * 1000);
+			await expect(
+				server.refreshSession(user_session_id, meta(), orphan),
+			).rejects.toThrow(revoked);
+			expect(sessions(user_id)).toEqual([]);
+		});
+
+		it('a password change rotates from the token a refresh handed out meanwhile', async () => {
+			const { user_session_id, jwt: first } = await signUp('me@example.com');
+			let refreshed: string | undefined;
+			// The breached-password check is the password change's network wait; a refresh
+			// from another tab lands during it
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () => {
+					nextSecond();
+					refreshed = (await server.refreshSession(user_session_id, meta(), first)).jwt;
+					nextSecond();
+					return new Response('', { status: 503 });
+				}),
+			);
+			const changed = await server.updateSignInMethodPassword(
+				user_session_id,
+				'a brand new password 4',
+				{ current_password: PASSWORD },
+			);
+			expect(refreshed).toBeTruthy();
+			expect(changed.jwt).not.toBe(refreshed);
+			// The tab that got the refreshed token, and one still on the first, both get the
+			// password change's token instead of ending the session
+			expect((await server.refreshSession(user_session_id, meta(), refreshed!)).jwt).toBe(
+				changed.jwt,
+			);
+			expect((await server.refreshSession(user_session_id, meta(), first)).jwt).toBe(
+				changed.jwt,
+			);
+		});
+
+		it('keeps only the newest 20 replaced tokens', async () => {
+			const { user_session_id, jwt } = await signUp('me@example.com');
+			let current = jwt;
+			const replaced: string[] = [];
+			for (let i = 0; i < 25; i++) {
+				nextSecond();
+				replaced.push(current);
+				current = (await server.refreshSession(user_session_id, meta(), current)).jwt;
+			}
+			const kept = replacedHashes(user_session_id).map((entry) => entry.hash);
+			expect(kept).toHaveLength(20);
+			expect(kept).toEqual(
+				await Promise.all(
+					replaced.slice(-20).map((token) => sha256(`${user_session_id}:${token}`)),
+				),
+			);
+		});
+
+		it('refuses a missing token with a 400 before comparing anything', async () => {
+			const { user_id, user_session_id, jwt } = await signUp('me@example.com');
+			const bad_request = expect.objectContaining({ status: 400 });
+			for (const token of [undefined, '', 42]) {
+				await expect(
+					server.refreshSession(user_session_id, meta(), token as unknown as string),
+				).rejects.toThrow(bad_request);
+				await expect(
+					server.readSessionClaims(user_session_id, token as unknown as string),
+				).rejects.toThrow(bad_request);
+			}
+			expect(sessions(user_id).map((s) => s.id)).toEqual([user_session_id]);
+			const row = db
+				.prepare('SELECT jwt FROM user_session WHERE id = ?')
+				.get(user_session_id) as { jwt: string };
+			expect(row.jwt).toBe(jwt);
+		});
+
+		describe('readSessionClaims', () => {
+			function row(user_session_id: string) {
+				return db
+					.prepare(
+						'SELECT jwt, previous_jwt_hashes, rotated_at, updated_at FROM user_session WHERE id = ?',
+					)
+					.get(user_session_id);
+			}
+
+			it('gives the current token fresh claims and writes nothing', async () => {
+				const { user_session_id, jwt } = await signUp('me@example.com');
+				const before = row(user_session_id);
+				nextSecond();
+				const claims = await server.readSessionClaims(user_session_id, jwt);
+				expect(claims.jti).toBe(user_session_id);
+				expect(claims.uid).toBeTruthy();
+				expect(claims.iat).toBe(Math.floor(Date.now() / 1000));
+				expect(row(user_session_id)).toEqual(before);
+			});
+
+			it('reads permissions as they are now', async () => {
+				const { user_id, user_session_id, jwt } = await signUp('me@example.com');
+				await server.createOrg({
+					id: 'org_new',
+					name: 'New',
+					owner_id: user_id,
+					db_id: '',
+					plan: 0,
+					json: '{}',
+				} as Parameters<typeof server.createOrg>[0]);
+				const claims = await server.readSessionClaims(user_session_id, jwt);
+				expect(claims.org.org_new?.n).toBe('New');
+			});
+
+			it('accepts a token replaced in the last 60 seconds', async () => {
+				const { user_session_id, jwt: first } = await signUp('me@example.com');
+				nextSecond();
+				await server.refreshSession(user_session_id, meta(), first);
+				const before = row(user_session_id);
+				vi.setSystemTime(Date.now() + 59 * 1000);
+				await expect(
+					server.readSessionClaims(user_session_id, first),
+				).resolves.toMatchObject({ jti: user_session_id });
+				expect(row(user_session_id)).toEqual(before);
+			});
+
+			it('accepts any token of a session that never rotated', async () => {
+				const { user_session_id, jwt: orphan } = await signUp('me@example.com');
+				nextSecond();
+				const { jwt: stored } = await server.refreshSession(
+					user_session_id,
+					meta(),
+					orphan,
+				);
+				db.prepare(
+					'UPDATE user_session SET jwt = ?, rotated_at = NULL, previous_jwt_hashes = NULL WHERE id = ?',
+				).run(stored, user_session_id);
+				vi.setSystemTime(Date.now() + 120 * 1000);
+				await expect(
+					server.readSessionClaims(user_session_id, orphan),
+				).resolves.toMatchObject({ jti: user_session_id });
+			});
+
+			it('refuses any other token with a 404, leaving the session in place', async () => {
+				const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+				const { user_id, user_session_id, jwt: first } = await signUp('me@example.com');
+				nextSecond();
+				const second = await server.refreshSession(user_session_id, meta(), first);
+				vi.setSystemTime(Date.now() + 61 * 1000);
+				await expect(server.readSessionClaims(user_session_id, first)).rejects.toThrow(
+					revoked,
+				);
+				expect(sessions(user_id).map((s) => s.id)).toEqual([user_session_id]);
+				expect(warn).not.toHaveBeenCalled();
+				// The owner's current token still works
+				nextSecond();
+				await expect(
+					server.refreshSession(user_session_id, meta(), second.jwt),
+				).resolves.toBeTruthy();
+			});
+
+			it('refuses a one-time session', async () => {
+				await signUp('me@example.com');
+				const pending = await server.createEmailSignInToken('me@example.com', meta());
+				await expect(
+					server.readSessionClaims(pending!.user_session_id, pending!.jwt),
+				).rejects.toThrow(expect.objectContaining({ status: 404 }));
+			});
+
+			it('refuses a session past its maximum age that the sweep has not deleted yet', async () => {
+				const { user_session_id, jwt } = await signUp('me@example.com');
+				const day_ms = 24 * 60 * 60 * 1000;
+				db.prepare('UPDATE user_session SET expires_at = ? WHERE id = ?').run(
+					Date.now() - 401 * day_ms,
+					user_session_id,
+				);
+				await expect(server.readSessionClaims(user_session_id, jwt)).rejects.toThrow(
+					expect.objectContaining({ status: 404 }),
+				);
+				// A day inside the limit still reads
+				db.prepare('UPDATE user_session SET expires_at = ? WHERE id = ?').run(
+					Date.now() - 399 * day_ms,
+					user_session_id,
+				);
+				await expect(
+					server.readSessionClaims(user_session_id, jwt),
+				).resolves.toBeTruthy();
+			});
+		});
 	});
 
 	it("revokeSession with an owner refuses someone else's session", async () => {
@@ -842,14 +1231,14 @@ describe('one account for a provider and an inbox with the same address', () => 
 			meta(),
 		);
 		await expect(
-			server.addEmailSignInMethod(other.user_id, 'ada@example.com', meta()),
+			server.addEmailSignInMethod(other.user_session_id, 'ada@example.com', meta()),
 		).rejects.toMatchObject({ message: 'Email is already in use' });
 	});
 
 	it('lets its own account add the address, to give it a password', async () => {
-		const { user_id } = await google('ada@example.com');
+		const { user_id, user_session_id } = await google('ada@example.com');
 		const { code } = await server.addEmailSignInMethod(
-			user_id,
+			user_session_id,
 			'ada@example.com',
 			meta(),
 			PASSWORD,
@@ -909,5 +1298,586 @@ describe('rate limit buckets', () => {
 		expect(allowedFrom(undefined)).toBe(10);
 		expect(allowedFrom('')).toBe(0);
 		expect(allowedFrom('203.0.113.3')).toBe(10);
+	});
+});
+
+const RP = {
+	rp_id: 'app.example.com',
+	rp_name: 'App',
+	origins: ['https://app.example.com'],
+};
+
+/**
+ * A 'none' attestation for a fresh P-256 key, as a browser sends it. `user_verified` sets
+ * the authenticator's UV flag (the PIN or biometric was checked).
+ */
+async function passkeyAttestation(
+	challenge: string,
+	user_verified: boolean,
+	authenticator?: { keys: CryptoKeyPair; credential_id: Uint8Array<ArrayBuffer> },
+) {
+	const keys =
+		authenticator?.keys ??
+		(await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+			'sign',
+			'verify',
+		]));
+	const jwk = await crypto.subtle.exportKey('jwk', keys.publicKey);
+	const cose_key = isoCBOR.encode(
+		new Map<number, number | Uint8Array>([
+			[1, 2], // kty: EC2
+			[3, -7], // alg: ES256
+			[-1, 1], // crv: P-256
+			[-2, isoBase64URL.toBuffer(jwk.x!)],
+			[-3, isoBase64URL.toBuffer(jwk.y!)],
+		]) as never,
+	);
+	const credential_id =
+		authenticator?.credential_id ?? crypto.getRandomValues(new Uint8Array(16));
+	const rp_id_hash = new Uint8Array(
+		await crypto.subtle.digest('SHA-256', new TextEncoder().encode(RP.rp_id)),
+	);
+	// UP (0x01) and AT (0x40), plus UV (0x04) when the user was verified
+	const flags = 0x41 | (user_verified ? 0x04 : 0);
+	const auth_data = new Uint8Array([
+		...rp_id_hash,
+		flags,
+		0,
+		0,
+		0,
+		0,
+		...new Uint8Array(16),
+		0,
+		credential_id.length,
+		...credential_id,
+		...cose_key,
+	]);
+	const attestation = isoCBOR.encode(
+		new Map<string, unknown>([
+			['fmt', 'none'],
+			['attStmt', new Map()],
+			['authData', auth_data],
+		]) as never,
+	);
+	const client_data = new TextEncoder().encode(
+		JSON.stringify({ type: 'webauthn.create', challenge, origin: RP.origins[0] }),
+	);
+	const id = isoBase64URL.fromBuffer(credential_id);
+	return {
+		id,
+		rawId: id,
+		type: 'public-key' as const,
+		response: {
+			clientDataJSON: isoBase64URL.fromBuffer(client_data),
+			attestationObject: isoBase64URL.fromBuffer(attestation),
+			transports: ['internal'],
+		},
+		clientExtensionResults: {},
+	};
+}
+
+/** A sign-in assertion from the authenticator `passkeyAttestation` registered */
+async function passkeyAssertion(
+	authenticator: { keys: CryptoKeyPair; credential_id: Uint8Array<ArrayBuffer> },
+	challenge: string,
+	user_verified: boolean,
+	user_id: string,
+) {
+	const rp_id_hash = new Uint8Array(
+		await crypto.subtle.digest('SHA-256', new TextEncoder().encode(RP.rp_id)),
+	);
+	// UP (0x01), plus UV (0x04) when the user was verified; sign count 1
+	const auth_data = new Uint8Array([
+		...rp_id_hash,
+		0x01 | (user_verified ? 0x04 : 0),
+		0,
+		0,
+		0,
+		1,
+	]);
+	const client_data = new TextEncoder().encode(
+		JSON.stringify({ type: 'webauthn.get', challenge, origin: RP.origins[0] }),
+	);
+	const client_data_hash = new Uint8Array(
+		await crypto.subtle.digest('SHA-256', client_data),
+	);
+	const raw = new Uint8Array(
+		await crypto.subtle.sign(
+			{ name: 'ECDSA', hash: 'SHA-256' },
+			authenticator.keys.privateKey,
+			new Uint8Array([...auth_data, ...client_data_hash]),
+		),
+	);
+	// WebCrypto signs as r||s; WebAuthn carries an ASN.1 DER sequence of two integers
+	const integer = (bytes: Uint8Array) => {
+		let start = 0;
+		while (start < bytes.length - 1 && bytes[start] === 0) start++;
+		const trimmed = bytes.slice(start);
+		const value = trimmed[0] & 0x80 ? [0, ...trimmed] : [...trimmed];
+		return [0x02, value.length, ...value];
+	};
+	const body = [...integer(raw.slice(0, 32)), ...integer(raw.slice(32))];
+	const signature = new Uint8Array([0x30, body.length, ...body]);
+	const id = isoBase64URL.fromBuffer(authenticator.credential_id);
+	return {
+		id,
+		rawId: id,
+		type: 'public-key' as const,
+		response: {
+			clientDataJSON: isoBase64URL.fromBuffer(client_data),
+			authenticatorData: isoBase64URL.fromBuffer(auth_data),
+			signature: isoBase64URL.fromBuffer(signature),
+			userHandle: isoBase64URL.fromUTF8String(user_id),
+		},
+		clientExtensionResults: {},
+	};
+}
+
+describe('passkeys without user verification', () => {
+	it('registers and signs in with a key that has no PIN or biometric', async () => {
+		const me = await signUp('me@example.com');
+		const authenticator = {
+			keys: await crypto.subtle.generateKey(
+				{ name: 'ECDSA', namedCurve: 'P-256' },
+				true,
+				['sign', 'verify'],
+			),
+			credential_id: crypto.getRandomValues(new Uint8Array(16)),
+		};
+		const registration = await server.createPasskeyRegistrationOptions(
+			me.user_session_id,
+			RP,
+			meta(),
+			{ current_password: PASSWORD },
+		);
+		expect(registration.authenticatorSelection?.userVerification).toBe('preferred');
+		await server.verifyPasskeyRegistration(
+			me.user_session_id,
+			await passkeyAttestation(registration.challenge, false, authenticator),
+			RP,
+			{ current_password: PASSWORD },
+			meta(),
+		);
+		const authentication = await server.createPasskeyAuthenticationOptions(RP, meta());
+		expect(authentication.userVerification).toBe('preferred');
+		await expect(
+			server.signInWithPasskey(
+				await passkeyAssertion(
+					authenticator,
+					authentication.challenge,
+					false,
+					me.user_id,
+				),
+				{},
+				RP,
+				meta(),
+			),
+		).resolves.toMatchObject({ user_id: me.user_id });
+	});
+});
+
+describe('adding a sign-in method needs the same proof as a password change', () => {
+	/** Registers a passkey from the session, with or without `current_password` */
+	async function addPasskey(user_session_id: string, current_password?: string) {
+		const options = await server.createPasskeyRegistrationOptions(
+			user_session_id,
+			RP,
+			meta(),
+			{ current_password },
+		);
+		return server.verifyPasskeyRegistration(
+			user_session_id,
+			await passkeyAttestation(options.challenge, true),
+			RP,
+			{ current_password },
+			meta(),
+		);
+	}
+	const addEmail = (user_session_id: string, current_password?: string) =>
+		server.addEmailSignInMethod(
+			user_session_id,
+			`added-${Math.random()}@example.com`,
+			meta(),
+			undefined,
+			current_password,
+		);
+
+	it('with a password set, needs the right current_password', async () => {
+		const me = await signUp('me@example.com');
+		for (const add of [addPasskey, addEmail]) {
+			await expect(add(me.user_session_id)).rejects.toMatchObject({
+				status: 400,
+				code: 'current_password_required',
+			});
+			await expect(add(me.user_session_id, 'not it')).rejects.toMatchObject({
+				status: 400,
+				code: 'current_password_wrong',
+			});
+			await expect(add(me.user_session_id, PASSWORD)).resolves.toBeTruthy();
+		}
+	});
+
+	it('checks the proof again when the passkey comes back', async () => {
+		const me = await signUp('me@example.com');
+		const options = await server.createPasskeyRegistrationOptions(
+			me.user_session_id,
+			RP,
+			meta(),
+			{ current_password: PASSWORD },
+		);
+		await expect(
+			server.verifyPasskeyRegistration(
+				me.user_session_id,
+				await passkeyAttestation(options.challenge, true),
+				RP,
+				{},
+				meta(),
+			),
+		).rejects.toMatchObject({ code: 'current_password_required' });
+	});
+
+	it('without a password, needs a session from the last 24 hours', async () => {
+		// Signs in by code: no password on the sign-in
+		const me = await server.signUpWithEmail(
+			{ name: 'me', email: 'me@example.com' },
+			meta(),
+		);
+		db.prepare('UPDATE user_session SET created_at = ? WHERE id = ?').run(
+			Date.now() - 1000 * 60 * 60 * 25,
+			me.user_session_id,
+		);
+		await expect(addPasskey(me.user_session_id)).rejects.toMatchObject({
+			status: 400,
+			message: expect.stringContaining('sign in again to add a passkey'),
+		});
+		await expect(addEmail(me.user_session_id)).rejects.toMatchObject({
+			status: 400,
+			message: expect.stringContaining('sign in again to add an email address'),
+		});
+
+		db.prepare('UPDATE user_session SET created_at = ? WHERE id = ?').run(
+			Date.now(),
+			me.user_session_id,
+		);
+		await expect(addPasskey(me.user_session_id)).resolves.toBeTruthy();
+		await expect(addEmail(me.user_session_id)).resolves.toBeTruthy();
+	});
+
+	it('linking a provider account asks for the same proof', async () => {
+		const me = await signUp('me@example.com');
+		const check = (current_password?: string) =>
+			server.checkSignInProof(me.user_session_id, { current_password });
+		await expect(check()).rejects.toMatchObject({
+			status: 400,
+			code: 'current_password_required',
+		});
+		await expect(check('not it')).rejects.toMatchObject({
+			status: 400,
+			code: 'current_password_wrong',
+		});
+		await expect(check(PASSWORD)).resolves.toBeUndefined();
+
+		// Without a password on the sign-in: a session from the last 24 hours
+		const coded = await server.signUpWithEmail(
+			{ name: 'coded', email: 'coded@example.com' },
+			meta(),
+		);
+		await expect(
+			server.checkSignInProof(coded.user_session_id, {}),
+		).resolves.toBeUndefined();
+		db.prepare('UPDATE user_session SET created_at = ? WHERE id = ?').run(
+			Date.now() - 1000 * 60 * 60 * 25,
+			coded.user_session_id,
+		);
+		await expect(
+			server.checkSignInProof(coded.user_session_id, {}),
+		).rejects.toMatchObject({
+			status: 400,
+			message: expect.stringContaining('sign in again to link an account'),
+		});
+		// A revoked session has nothing to prove with
+		server.revokeSession(me.user_session_id);
+		await expect(check(PASSWORD)).rejects.toMatchObject({ status: 404 });
+	});
+
+	it('wrong current_passwords lock the check on their own count, not the sign-in', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		const me = await signUp('me@example.com');
+		for (let i = 0; i < 5; i++) {
+			await expect(addEmail(me.user_session_id, 'not it')).rejects.toMatchObject({
+				code: 'current_password_wrong',
+			});
+		}
+		// Locked for 30 s, even with the right password
+		await expect(addEmail(me.user_session_id, PASSWORD)).rejects.toMatchObject({
+			status: 429,
+		});
+		// The address's sign-in is a separate count
+		await expect(
+			server.signInWithEmail({ email: 'me@example.com', password: PASSWORD }, meta()),
+		).resolves.toBeTruthy();
+		vi.setSystemTime(Date.now() + 31 * 1000);
+		await expect(addEmail(me.user_session_id, PASSWORD)).resolves.toBeTruthy();
+		vi.useRealTimers();
+	});
+
+	it("a stranger failing the sign-in form doesn't stop the owner proving it's them", async () => {
+		const me = await signUp('me@example.com');
+		for (let i = 0; i < 5; i++) {
+			await expect(
+				server.signInWithEmail({ email: 'me@example.com', password: 'wrong' }, meta()),
+			).rejects.toMatchObject({ status: 401 });
+		}
+		await expect(
+			server.signInWithEmail({ email: 'me@example.com', password: PASSWORD }, meta()),
+		).rejects.toMatchObject({ status: 429 });
+		await expect(addEmail(me.user_session_id, PASSWORD)).resolves.toBeTruthy();
+		await expect(addPasskey(me.user_session_id, PASSWORD)).resolves.toBeTruthy();
+		await expect(
+			server.updateSignInMethodPassword(me.user_session_id, 'a brand new password 4', {
+				current_password: PASSWORD,
+			}),
+		).resolves.toMatchObject({ type: 'password-change' });
+	});
+});
+
+describe('per-address throttles', () => {
+	beforeEach(() => vi.useFakeTimers({ toFake: ['Date'] }));
+	afterEach(() => vi.useRealTimers());
+
+	const signIn = (email: string, password: string) =>
+		server.signInWithEmail({ email, password }, meta());
+	const advance = (ms: number) => vi.setSystemTime(Date.now() + ms);
+	const unauthorized = expect.objectContaining({ status: 401 });
+	const limited = expect.objectContaining({ status: 429 });
+
+	it('locks an address from the 5th wrong password, doubling the wait', async () => {
+		await signUp('me@example.com');
+		for (let i = 0; i < 5; i++) {
+			await expect(signIn('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		}
+		// Locked for 30 s, even with the right password
+		await expect(signIn('me@example.com', PASSWORD)).rejects.toThrow(limited);
+		advance(29 * 1000);
+		await expect(signIn('ME@example.com', PASSWORD)).rejects.toThrow(limited);
+		advance(2 * 1000);
+		// The 6th wrong one locks it for 60 s
+		await expect(signIn('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		advance(59 * 1000);
+		await expect(signIn('me@example.com', PASSWORD)).rejects.toThrow(limited);
+		advance(2 * 1000);
+		await expect(signIn('me@example.com', PASSWORD)).resolves.toBeTruthy();
+	});
+
+	it('a successful sign-in clears the count', async () => {
+		await signUp('me@example.com');
+		for (let i = 0; i < 4; i++) {
+			await expect(signIn('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		}
+		await expect(signIn('me@example.com', PASSWORD)).resolves.toBeTruthy();
+		expect(db.prepare('SELECT * FROM auth_throttle').all()).toEqual([]);
+		for (let i = 0; i < 4; i++) {
+			await expect(signIn('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		}
+		await expect(signIn('me@example.com', PASSWORD)).resolves.toBeTruthy();
+	});
+
+	it('locks an address with no account the same way', async () => {
+		for (let i = 0; i < 5; i++) {
+			await expect(signIn('nobody@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		}
+		await expect(signIn('nobody@example.com', 'wrong')).rejects.toThrow(limited);
+	});
+
+	it('starts the count again when the last wrong password is over an hour old', async () => {
+		await signUp('me@example.com');
+		for (let i = 0; i < 4; i++) {
+			await expect(signIn('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		}
+		advance(60 * 60 * 1000 + 1000);
+		for (let i = 0; i < 4; i++) {
+			await expect(signIn('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		}
+		await expect(signIn('me@example.com', PASSWORD)).resolves.toBeTruthy();
+	});
+
+	it('a wrong one inside the hour keeps the count going', async () => {
+		await signUp('me@example.com');
+		for (let i = 0; i < 4; i++) {
+			await expect(signIn('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+			advance(50 * 60 * 1000);
+		}
+		await expect(signIn('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		await expect(signIn('me@example.com', PASSWORD)).rejects.toThrow(limited);
+	});
+
+	/** Locks an address with 5 wrong passwords */
+	async function lockOut(email: string) {
+		for (let i = 0; i < 5; i++) {
+			await expect(signIn(email, 'wrong')).rejects.toThrow(unauthorized);
+		}
+		await expect(signIn(email, PASSWORD)).rejects.toThrow(limited);
+	}
+
+	it('signing in by emailed code or link clears the lock', async () => {
+		await signUp('me@example.com');
+		// Proven already, so the code sign-in doesn't wipe the password as a squatter's
+		db.prepare(
+			"UPDATE user_auth SET verified_at = 1 WHERE email = 'me@example.com'",
+		).run();
+		await lockOut('me@example.com');
+		await signInWithCode('me@example.com');
+		await expect(signIn('me@example.com', PASSWORD)).resolves.toBeTruthy();
+
+		await lockOut('me@example.com');
+		const link = await server.createEmailSignInToken('me@example.com', meta());
+		await server.signInWithEmailToken({ email_signin_token: link!.jwt }, meta());
+		await expect(signIn('me@example.com', PASSWORD)).resolves.toBeTruthy();
+	});
+
+	it('a completed password reset clears the lock', async () => {
+		await signUp('me@example.com');
+		await lockOut('me@example.com');
+		const reset = await server.createPasswordResetToken('me@example.com', meta());
+		await server.resetPassword(reset!.jwt, 'a brand new password 4', meta());
+		await expect(
+			signIn('me@example.com', 'a brand new password 4'),
+		).resolves.toBeTruthy();
+	});
+
+	it('a completed password reset clears the proof lock too', async () => {
+		const me = await signUp('me@example.com');
+		const change = (user_session_id: string, current_password: string) =>
+			server.updateSignInMethodPassword(user_session_id, 'a third password 5', {
+				current_password,
+			});
+		for (let i = 0; i < 5; i++) {
+			await expect(change(me.user_session_id, 'not it')).rejects.toMatchObject({
+				status: 400,
+			});
+		}
+		// Past the per-sign-in rate limit's refill, still inside the 30 s lock
+		advance(11 * 1000);
+		await expect(change(me.user_session_id, PASSWORD)).rejects.toThrow(limited);
+		const reset = await server.createPasswordResetToken('me@example.com', meta());
+		const fresh = await server.resetPassword(
+			reset!.jwt,
+			'a brand new password 4',
+			meta(),
+		);
+		await expect(
+			change(fresh.user_session_id, 'a brand new password 4'),
+		).resolves.toMatchObject({ type: 'password-change' });
+	});
+
+	it('checkEmailAndPassword is counted and locked like a sign-in', async () => {
+		await signUp('me@example.com');
+		const check = (email: string, password: string) =>
+			server.checkEmailAndPassword({ email, password, ip_address: meta().ip_address });
+		await expect(check('me@example.com', PASSWORD)).resolves.toBeUndefined();
+		for (let i = 0; i < 5; i++) {
+			await expect(check('me@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		}
+		await expect(check('me@example.com', PASSWORD)).rejects.toThrow(limited);
+		await expect(signIn('me@example.com', PASSWORD)).rejects.toThrow(limited);
+		advance(31 * 1000);
+		// A right one clears the count
+		await expect(check('me@example.com', PASSWORD)).resolves.toBeUndefined();
+		expect(db.prepare('SELECT * FROM auth_throttle').all()).toEqual([]);
+		// An address with no account is counted the same way
+		for (let i = 0; i < 5; i++) {
+			await expect(check('nobody@example.com', 'wrong')).rejects.toThrow(unauthorized);
+		}
+		await expect(check('nobody@example.com', 'wrong')).rejects.toThrow(limited);
+	});
+
+	it('sends at most 5 emails an hour that anyone can trigger to an address', async () => {
+		const me = await signUp('me@example.com');
+		await expect(
+			server.createEmailSignInToken('me@example.com', meta()),
+		).resolves.toBeTruthy();
+		await expect(
+			server.createPasswordResetToken('me@example.com', meta()),
+		).resolves.toBeTruthy();
+		await expect(
+			server.createEmailVerificationToken(me.user_session_id, meta(), { signup: true }),
+		).resolves.toBeTruthy();
+		await expect(
+			server.createEmailSignInToken('me@example.com', meta()),
+		).resolves.toBeTruthy();
+		await expect(
+			server.createPasswordResetToken('me@example.com', meta()),
+		).resolves.toBeTruthy();
+
+		// The 6th answers as for an unknown address (the route then answers exactly as on
+		// success and sends nothing); the sign-up verification says 429
+		await expect(
+			server.createEmailSignInToken('me@example.com', meta()),
+		).resolves.toBeNull();
+		await expect(
+			server.createPasswordResetToken('ME@example.com', meta()),
+		).resolves.toBeNull();
+		await expect(
+			server.createEmailVerificationToken(me.user_session_id, meta(), { signup: true }),
+		).rejects.toThrow(limited);
+
+		// The signed-in user's own emails have their own budget
+		await expect(
+			server.createEmailVerificationToken(me.user_session_id, meta()),
+		).resolves.toBeTruthy();
+		await expect(
+			server.addEmailSignInMethod(
+				me.user_session_id,
+				'new@example.com',
+				meta(),
+				undefined,
+				PASSWORD,
+			),
+		).resolves.toBeTruthy();
+
+		advance(60 * 60 * 1000);
+		await expect(
+			server.createEmailSignInToken('me@example.com', meta()),
+		).resolves.toBeTruthy();
+	});
+
+	it("the signed-in user's own emails can't use up the budget anyone else has", async () => {
+		const me = await signUp('me@example.com');
+		for (let i = 0; i < 5; i++) {
+			await expect(
+				server.createEmailVerificationToken(me.user_session_id, meta()),
+			).resolves.toBeTruthy();
+		}
+		await expect(
+			server.createEmailVerificationToken(me.user_session_id, meta()),
+		).rejects.toThrow(limited);
+		await expect(
+			server.createEmailSignInToken('me@example.com', meta()),
+		).resolves.toBeTruthy();
+		await expect(
+			server.createPasswordResetToken('me@example.com', meta()),
+		).resolves.toBeTruthy();
+	});
+
+	it('counts an email add to the new address, and says 429 over the cap', async () => {
+		const me = await signUp('me@example.com');
+		for (let i = 0; i < 5; i++) {
+			await server.addEmailSignInMethod(
+				me.user_session_id,
+				'new@example.com',
+				meta(),
+				undefined,
+				PASSWORD,
+			);
+		}
+		await expect(
+			server.addEmailSignInMethod(
+				me.user_session_id,
+				'new@example.com',
+				meta(),
+				undefined,
+				PASSWORD,
+			),
+		).rejects.toThrow(limited);
 	});
 });
