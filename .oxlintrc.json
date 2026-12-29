@@ -20,7 +20,7 @@
 			{ "allowShortCircuit": true, "allowTernary": true }
 		],
 		"prefer-const": "warn",
-		"typescript/no-explicit-any": "off"
+		"typescript/no-explicit-any": "error"
 	},
 	"env": {
 		"builtin": true
@@ -32,6 +32,27 @@
 				"prefer-const": "off",
 				"no-unused-vars": "off",
 				"no-unassigned-vars": "off"
+			}
+		},
+		{
+			"files": [
+				"**/*.test.ts",
+				"**/*.test.svelte",
+				"**/__tests__/**",
+				"**/__workerd__/**",
+				"**/tests/**"
+			],
+			"rules": {
+				"typescript/no-explicit-any": "off"
+			}
+		},
+		{
+			"files": [
+				"packages/components/src/media/Gallery.svelte",
+				"packages/database/src/schema/generators.ts"
+			],
+			"rules": {
+				"typescript/no-explicit-any": "off"
 			}
 		}
 	],
