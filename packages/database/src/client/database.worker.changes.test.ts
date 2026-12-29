@@ -15,8 +15,6 @@ import type {
 // these tests are about ordering and ownership, so each one spells out exactly
 // which page or row arrives when.
 
-vi.mock('comlink', () => ({ expose: vi.fn() }));
-
 const itemTable = Database.table('item', (s) => ({
 	id: s.primaryKey(),
 	name: s.string().searchable(),

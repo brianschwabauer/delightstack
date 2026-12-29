@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compileModule } from 'svelte/compiler';
 import * as utilities from '@delightstack/utilities';
-import * as fast_equals from 'fast-equals';
+import * as equal from '../equal.js';
 import * as search_query from '../search-query.js';
 import { Database } from '../schema/schema.js';
 import type * as ClientModule from './database.client.svelte.js';
@@ -82,13 +82,13 @@ type Row = Record<string, unknown>;
 /**
  * Just enough of `DatabaseWorker` for the client: every method is a spy whose
  * behavior a test can replace. Results are what the real worker returns after
- * Comlink (plain data; errors as transferable `DelightError`s).
+ * the worker RPC (plain data; errors as transferable `DelightError`s).
  */
 function createFakeWorker() {
 	const entity_listeners: ((changes: EntityChangeBatch[]) => void)[] = [];
 	const worker = {
 		init: vi.fn(async (_config: unknown) => {}),
-		sync: vi.fn(async () => {}),
+		sync: vi.fn(async () => ({ caught_up: true })),
 		subscribeOutbox: vi.fn(async () => ({ id: 'outbox_1', snapshot: undefined })),
 		unsubscribeOutbox: vi.fn(async (_id: string) => {}),
 		subscribeEntityChanges: vi.fn(
@@ -123,13 +123,15 @@ function createFakeWorker() {
 				_query: unknown,
 				callback: (result: WorkerSearchResult) => void,
 				token = 0,
+				_ping?: () => unknown,
+				_client_id?: string,
 			) => {
 				callback({ hits: [], count: 0, mode: 'client', token });
 				return `sub_${++subscriptions}`;
 			},
 		),
 		updateSubscription: vi.fn(
-			async (_id: string, _query: unknown, _token?: number) => {},
+			async (_id: string, _query: unknown, _token?: number): Promise<boolean> => true,
 		),
 		unsubscribe: vi.fn(async (_id: string) => {}),
 		applyExternalChange: vi.fn(
@@ -140,11 +142,8 @@ function createFakeWorker() {
 				data?: Row,
 			): Promise<Row | undefined> => data,
 		),
-		/**
-		 * The worker's getter. Comlink hands it over as a thenable; a plain value
-		 * resolves the same way.
-		 */
-		offline_enabled: false as boolean,
+		/** The worker's getter, which the RPC reads with a call. */
+		offline_enabled: vi.fn(async () => false),
 		drainOutbox: vi.fn(async () => {}),
 		destroy: vi.fn(async () => {}),
 		wipe: vi.fn(async () => {}),
@@ -210,8 +209,7 @@ const client = evaluateRunes(
 	readFileSync(join(here, 'database.client.svelte.ts'), 'utf8'),
 	'database.client.svelte.js',
 	{
-		comlink: { proxy: <T>(value: T) => value },
-		'fast-equals': fast_equals,
+		'../equal.js': equal,
 		'@delightstack/utilities': utilities,
 		'../search-query.js': search_query,
 		'./database.worker.init.js': fake_init_module,
@@ -315,6 +313,102 @@ describe('DatabaseClient writes and init', () => {
 		await expect(db.update('post', 'p', { title: 'late' })).rejects.toMatchObject({
 			status: 503,
 		});
+	});
+
+	it('holds a Web Lock named by the id it gives the worker, until destroy()', async () => {
+		const db = createClient();
+		await db.init();
+		const handle = db.list('post', { term: '' });
+		const stop = watch(() => {
+			void handle.items;
+		});
+		await settle();
+		const client_id = worker.subscribe.mock.calls[0][5];
+		expect(typeof client_id).toBe('string');
+		expect(worker.subscribeEntityChanges.mock.calls[0]).toContain(client_id);
+		const held = async () =>
+			(await navigator.locks.query()).held?.some((lock) => lock.name === client_id);
+		expect(await held()).toBe(true);
+		stop();
+		await db.destroy();
+		await settle();
+		expect(await held()).toBe(false);
+	});
+
+	it('`synced` turns true only after a sync that caught up', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		worker.sync.mockResolvedValueOnce({ caught_up: false });
+		const db = createClient();
+		await db.init();
+		await settle();
+		expect(db.syncing).toBe(false);
+		expect(db.synced).toBe(false);
+
+		vi.setSystemTime(Date.now() + 31_000);
+		window.dispatchEvent(new Event('online'));
+		await settle();
+		expect(worker.sync).toHaveBeenCalledTimes(2);
+		expect(db.synced).toBe(true);
+		await db.destroy();
+	});
+
+	it('a boot sync that did not catch up is retried once, shortly after', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		// Skipped twice: another tab's worker holds the sync lock.
+		worker.sync.mockResolvedValueOnce({ caught_up: false });
+		worker.sync.mockResolvedValueOnce({ caught_up: false });
+		const db = createClient();
+		await db.init();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(worker.sync).toHaveBeenCalledTimes(1);
+		expect(db.synced).toBe(false);
+
+		await vi.advanceTimersByTimeAsync(4_000);
+		expect(worker.sync).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1_500);
+		expect(worker.sync).toHaveBeenCalledTimes(2);
+
+		// One retry, not a loop.
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(worker.sync).toHaveBeenCalledTimes(2);
+		expect(db.synced).toBe(false);
+		await db.destroy();
+	});
+
+	it('a boot sync retry that catches up sets `synced`; destroy() cancels a pending one', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		worker.sync.mockResolvedValueOnce({ caught_up: false });
+		const db = createClient();
+		await db.init();
+		await vi.advanceTimersByTimeAsync(6_000);
+		expect(worker.sync).toHaveBeenCalledTimes(2);
+		expect(db.synced).toBe(true);
+
+		worker.sync.mockResolvedValueOnce({ caught_up: false });
+		await db.init();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(worker.sync).toHaveBeenCalledTimes(3);
+		await db.destroy();
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(worker.sync).toHaveBeenCalledTimes(3);
+	});
+
+	it('tells the worker which fields are derived', async () => {
+		const noteTable = Database.table('note', (s) => ({
+			id: s.primaryKey(),
+			title: s.string().searchable(),
+			label: s.string().derived((data) => `${data.title}!`),
+		}));
+		const db = new DatabaseClient({
+			tables: { note: noteTable },
+			db_name: 'client-test',
+		});
+		await db.init();
+		const config = worker.init.mock.calls[0][0] as {
+			tables: Record<string, { derived_fields: string[] }>;
+		};
+		expect(config.tables.note.derived_fields).toEqual(['label']);
+		await db.destroy();
 	});
 
 	it('a failed init() leaves `initializing` for `error`, with the error readable', async () => {
@@ -467,6 +561,50 @@ describe('DatabaseClient: one worker per db_name', () => {
 		expect(worker_b.unsubscribe).not.toHaveBeenCalled();
 		expect(worker_b.subscribe).toHaveBeenCalledTimes(1);
 		stop();
+	});
+
+	it('a subscribe the switch gave up on is left under a lock nobody holds', async () => {
+		const worker_a = createFakeWorker();
+		const worker_b = createFakeWorker();
+		named_workers.set('org-a', worker_a);
+		named_workers.set('org-b', worker_b);
+		// The old worker never answers the subscribe: the client never learns its id.
+		worker_a.subscribe.mockImplementation(() => new Promise<string>(() => {}));
+		const db = new DatabaseClient({ tables, db_name: 'org-a' });
+		await db.init();
+		const posts = db.list('post', { term: '' });
+		const stop = watch(() => {
+			void posts.items;
+		});
+		await settle();
+		expect(worker_a.subscribe).toHaveBeenCalledTimes(1);
+		const old_name = worker_a.subscribe.mock.calls[0][5];
+		expect(typeof old_name).toBe('string');
+		const held = async (name: unknown) =>
+			(await navigator.locks.query()).held?.some((lock) => lock.name === name);
+		expect(await held(old_name)).toBe(true);
+
+		vi.useFakeTimers({ toFake: ['setTimeout'] });
+		const switching = db.setScope('org-b');
+		// Past every bounded wait of the leave.
+		await vi.advanceTimersByTimeAsync(10_000);
+		vi.useRealTimers();
+		await switching;
+		await settle();
+		expect(fake_init_module.releaseWorker.mock.calls).toEqual([['org-a']]);
+
+		// The old worker's sweep finds the name it was given free.
+		expect(await held(old_name)).toBe(false);
+		// The new worker is given the new name, which is held.
+		expect(worker_b.subscribe).toHaveBeenCalledTimes(1);
+		const new_name = worker_b.subscribe.mock.calls[0][5];
+		expect(typeof new_name).toBe('string');
+		expect(new_name).not.toBe(old_name);
+		expect(worker_b.subscribeEntityChanges.mock.calls[0]).toContain(new_name);
+		expect(await held(new_name)).toBe(true);
+		stop();
+		await db.destroy();
+		expect(await held(new_name)).toBe(false);
 	});
 
 	it('a re-init of the same db_name keeps the worker', async () => {
@@ -844,6 +982,22 @@ describe('EntityState', () => {
 		updated_at: 1,
 	};
 
+	it('passes no refresh callback when background refresh is skipped', async () => {
+		worker.get.mockResolvedValue(server_row);
+		const db = createClient();
+		await initHydrated(db);
+		await db.entity('post', 'p1').load();
+		expect(typeof worker.get.mock.calls[0]?.[3]).toBe('function');
+
+		worker.get.mockClear();
+		const live = createClient({ isLive: () => true });
+		await initHydrated(live);
+		await live.entity('post', 'p1').load();
+		expect(worker.get).toHaveBeenCalledTimes(1);
+		expect(worker.get.mock.calls[0]?.[3]).toBeUndefined();
+		expect(worker.get.mock.calls[0]?.[4]).toBe(true);
+	});
+
 	it('save() sends only the fields that changed, nested ones as a nested patch', async () => {
 		worker.get.mockResolvedValue(server_row);
 		const db = createClient();
@@ -891,7 +1045,7 @@ describe('EntityState', () => {
 
 	it('an offline save keeps the fields the queued answer lacks (no entity cache)', async () => {
 		worker.get.mockResolvedValue(server_row);
-		worker.offline_enabled = true;
+		worker.offline_enabled.mockResolvedValue(true);
 		// What the worker answers for a server-search table with `cache: false`:
 		// the patch, the id and its own clock — not the row.
 		worker.update.mockImplementation(async (_type, id, patch) => ({
@@ -924,7 +1078,7 @@ describe('EntityState', () => {
 
 	it('an offline save after a sync dropped the cached row keeps unindexed fields', async () => {
 		worker.get.mockResolvedValue(server_row);
-		worker.offline_enabled = true;
+		worker.offline_enabled.mockResolvedValue(true);
 		// First save: the worker still has the cached row and merges into it.
 		worker.update.mockImplementationOnce(async (_type, id, patch) => ({
 			...server_row,
@@ -1156,6 +1310,7 @@ describe('ListHandle', () => {
 		worker.updateSubscription.mockImplementation(
 			async (id: string, _query: unknown, token = 0) => {
 				tokens[id] = token;
+				return true;
 			},
 		);
 		const push = (title: string) =>
@@ -1196,6 +1351,7 @@ describe('ListHandle', () => {
 		worker.updateSubscription.mockImplementation(
 			async (id: string, _query: unknown, token = 0) => {
 				tokens[id] = token;
+				return true;
 			},
 		);
 		const db = createClient();
@@ -1221,6 +1377,28 @@ describe('ListHandle', () => {
 		});
 		svelte.flushSync();
 		expect(handle.items).toEqual([{ id: 'p1', title: 'live' }]);
+		stop();
+	});
+
+	it('subscribes again when the worker no longer knows the subscription', async () => {
+		const db = createClient();
+		await db.init();
+		const handle = db.list('post', { term: 'first' });
+		const stop = watch(() => {
+			void handle.items;
+		});
+		await settle();
+		expect(worker.subscribe).toHaveBeenCalledTimes(1);
+
+		// The dead-tab sweep dropped it (the tab was paused past the sweep).
+		worker.updateSubscription.mockResolvedValueOnce(false);
+		handle.query.term = 'second';
+		await settle();
+
+		expect(worker.updateSubscription).toHaveBeenCalledTimes(1);
+		expect(worker.subscribe).toHaveBeenCalledTimes(2);
+		expect(worker.subscribe.mock.calls[1][1]).toMatchObject({ term: 'second' });
+		expect(handle.status).toBe('ready');
 		stop();
 	});
 
@@ -1361,5 +1539,71 @@ describe('EntityHandle', () => {
 		expect(worker.get).toHaveBeenCalledTimes(2);
 		expect(handle.value).toMatchObject({ title: 'v2' });
 		stop();
+	});
+
+	it('a write refetches only the handle on its row, and a row nobody reads refetches nothing', async () => {
+		worker.get.mockImplementation(async (_type, id) => ({
+			id,
+			title: String(id),
+			created_at: 1,
+			updated_at: 1,
+		}));
+		const db = createClient();
+		await db.init();
+		const a = db.get('post', 'a');
+		const b = db.get('post', 'b');
+		const stop = watch(() => {
+			void a.value;
+			void b.value;
+		});
+		await settle();
+		expect(worker.get).toHaveBeenCalledTimes(2);
+		worker.get.mockClear();
+
+		await db.update('post', 'unread', { title: 'x' });
+		await settle();
+		expect(worker.get).not.toHaveBeenCalled();
+
+		await db.update('post', 'a', { title: 'a2' });
+		await settle();
+		expect(worker.get.mock.calls.map((call) => call[1])).toEqual(['a']);
+		stop();
+	});
+
+	it('passes one refresh callback for every refetch, and none when background refresh is skipped', async () => {
+		worker.get.mockImplementation(async (_type, id) => ({
+			id,
+			title: String(id),
+			created_at: 1,
+			updated_at: 1,
+		}));
+		const db = createClient();
+		await db.init();
+		const handle = db.get('post', 'p1');
+		const stop = watch(() => {
+			void handle.value;
+		});
+		await settle();
+		await db.update('post', 'p1', { title: 'p1b' });
+		await settle();
+		expect(worker.get).toHaveBeenCalledTimes(2);
+		const [first, second] = worker.get.mock.calls.map((call) => call[3]);
+		expect(typeof first).toBe('function');
+		// The same function, so the worker RPC registers it under one id.
+		expect(second).toBe(first);
+		stop();
+
+		const live = createClient({ isLive: () => true });
+		await live.init();
+		worker.get.mockClear();
+		const live_handle = live.get('post', 'p2');
+		const stop_live = watch(() => {
+			void live_handle.value;
+		});
+		await settle();
+		expect(worker.get).toHaveBeenCalledTimes(1);
+		expect(worker.get.mock.calls[0]?.[3]).toBeUndefined();
+		expect(worker.get.mock.calls[0]?.[4]).toBe(true);
+		stop_live();
 	});
 });

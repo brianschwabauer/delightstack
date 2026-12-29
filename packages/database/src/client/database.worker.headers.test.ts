@@ -23,8 +23,6 @@ vi.mock('cloudflare:workers', () => {
 	return { DurableObject };
 });
 
-vi.mock('comlink', () => ({ expose: vi.fn(), proxy: (value: unknown) => value }));
-
 const itemTable = Database.table('item', (s) => ({
 	id: s.primaryKey(),
 	name: s.string().searchable(),

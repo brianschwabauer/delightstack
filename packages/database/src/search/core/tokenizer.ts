@@ -81,7 +81,7 @@ export const MAX_TOKEN_LENGTH = 64;
 export const MAX_QUERY_TOKENS = 32;
 
 /** Anything outside ASCII. */
-const NON_ASCII = /[^\x00-\x7f]/;
+const NON_ASCII = /[\x80-\uffff]/;
 
 /**
  * An ASCII chunk the full pipeline would emit unchanged but lowercased:

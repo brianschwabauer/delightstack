@@ -1773,3 +1773,59 @@ describe('Schema: number validators (gt/lt/step)', () => {
 		expect(field.exclusive_max).toBe(10);
 	});
 });
+
+describe('Database.table() column limit', () => {
+	/** `count` top-level string fields named f0, f1, ... */
+	function strings(
+		schema: Parameters<Parameters<typeof Database.table>[1]>[0],
+		count: number,
+	) {
+		return Object.fromEntries(
+			Array.from({ length: count }, (_, i) => [`f${i}`, schema.string()]),
+		);
+	}
+
+	it('allows a table of exactly 100 columns', () => {
+		// id + 95 fields + created_at + updated_at + json + _w = 100
+		expect(() =>
+			Database.table('wide_ok', (schema) => ({
+				id: schema.primaryKey(),
+				...strings(schema, 95),
+			})),
+		).not.toThrow();
+	});
+
+	it('throws at definition for a table over 100 columns, naming it and the count', () => {
+		expect(() =>
+			Database.table('too_wide', (schema) => ({
+				id: schema.primaryKey(),
+				...strings(schema, 96),
+			})),
+		).toThrow(/'too_wide' would need 101 columns \(101 real \+ 0 generated/);
+	});
+
+	it('counts the generated search columns too', () => {
+		const child = (schema: Parameters<Parameters<typeof Database.table>[1]>[0]) =>
+			schema.object(
+				Object.fromEntries(
+					Array.from({ length: 6 }, (_, i) => [`c${i}`, schema.string().searchable()]),
+				),
+			);
+		// 1 + 90 + 1 (the object's own column) + 4 = 96 real columns
+		expect(() =>
+			Database.table('wide_plain', (schema) => ({
+				id: schema.primaryKey(),
+				...strings(schema, 90),
+				address: schema.object({ c0: schema.string() }),
+			})),
+		).not.toThrow();
+		// + 6 searchable child paths, each a generated column
+		expect(() =>
+			Database.table('wide_searchable', (schema) => ({
+				id: schema.primaryKey(),
+				...strings(schema, 90),
+				address: child(schema),
+			})),
+		).toThrow(/would need 102 columns \(96 real \+ 6 generated search columns\)/);
+	});
+});

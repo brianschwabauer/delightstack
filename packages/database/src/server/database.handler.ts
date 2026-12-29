@@ -151,16 +151,20 @@ export interface DatabaseRouteHooks<T extends Database.Table> {
 
 	/**
 	 * Called after an entity is created. Use for side effects (logging, notifications, etc.).
+	 * The write is already committed: an error thrown here is logged with
+	 * `console.error` and the client still gets the created row.
 	 */
 	afterCreate?: (ctx: AfterWriteContext<T>) => void | Promise<void>;
 
 	/**
-	 * Called after an entity is updated. Use for side effects.
+	 * Called after an entity is updated. Use for side effects. An error thrown
+	 * here is logged and the client still gets the updated row.
 	 */
 	afterUpdate?: (ctx: AfterWriteContext<T>) => void | Promise<void>;
 
 	/**
-	 * Called after an entity is deleted. Use for side effects.
+	 * Called after an entity is deleted. Use for side effects. An error thrown
+	 * here is logged and the client still gets its 204.
 	 */
 	afterDelete?: (ctx: AfterDeleteContext) => void | Promise<void>;
 }
@@ -219,10 +223,11 @@ export interface DatabaseHandleOptions<
 	version_fields?: { [K in keyof Tables]?: keyof Database.Entity<Tables[K]> & string };
 
 	/**
-	 * Require an authenticated session (`event.locals.session`) for
-	 * create/update/delete on all `tables`. Defaults to `true`. Read
-	 * operations are unaffected — wire auth there via `hooks[entity].beforeGet`
-	 * or `beforeList`.
+	 * Require an authenticated session (`event.locals.session`) for every
+	 * route on all `tables` (list, get, create, update, delete) and for the
+	 * sync endpoint. Defaults to `true`; a request without a session gets a
+	 * 401 before any hook runs. Pass `false` for public reads, and guard the
+	 * writes yourself in `beforeCreate` / `beforeUpdate` / `beforeDelete`.
 	 */
 	requireAuth?: boolean;
 
@@ -451,19 +456,21 @@ function matchRoute(
 // Hook composition helpers
 // ---------------------------------------------------------------------------
 
+/** Rejects a request without `event.locals.session` with a 401. */
+function requireSession(event: RequestEvent) {
+	if (!(event.locals as { session?: unknown }).session) {
+		throw new DelightError({
+			message: 'Unauthorized',
+			status: 401,
+			code: 'unauthorized',
+		});
+	}
+}
+
 /** Wraps before{Create,Update,Delete} hooks to reject requests without a session. */
 function withAuthGuards(
 	hooks: DatabaseRouteHooks<Database.Table>,
 ): DatabaseRouteHooks<Database.Table> {
-	const requireSession = (event: RequestEvent) => {
-		if (!(event.locals as { session?: unknown }).session) {
-			throw new DelightError({
-				message: 'Unauthorized',
-				status: 401,
-				code: 'unauthorized',
-			});
-		}
-	};
 	return {
 		...hooks,
 		beforeCreate: async (ctx) => {
@@ -566,11 +573,20 @@ async function handleCreate(
 		...(supplied_key !== undefined ? { preserve_id: true } : {}),
 	});
 
+	// The row is committed: a failing side effect must not tell the client it
+	// was not, or its outbox retries the write and the hook runs again
 	if (route.hooks?.afterCreate) {
-		await route.hooks.afterCreate({
-			data: created as Database.Entity<Database.Table>,
-			event,
-		});
+		try {
+			await route.hooks.afterCreate({
+				data: created as Database.Entity<Database.Table>,
+				event,
+			});
+		} catch (error) {
+			console.error(
+				`[@delightstack/database] afterCreate failed for '${route.entity}'`,
+				error,
+			);
+		}
 	}
 
 	return jsonResponse(created);
@@ -628,11 +644,19 @@ async function handleUpdate(
 		...(expected ? { expected } : {}),
 	});
 
+	// Committed already, see handleCreate
 	if (route.hooks?.afterUpdate) {
-		await route.hooks.afterUpdate({
-			data: updated as Database.Entity<Database.Table>,
-			event,
-		});
+		try {
+			await route.hooks.afterUpdate({
+				data: updated as Database.Entity<Database.Table>,
+				event,
+			});
+		} catch (error) {
+			console.error(
+				`[@delightstack/database] afterUpdate failed for '${route.entity}'`,
+				error,
+			);
+		}
 	}
 
 	return jsonResponse(updated);
@@ -658,8 +682,16 @@ async function handleDelete(
 
 	await db.delete(route.entity, id, { op_id: requestOpId(event) });
 
+	// Committed already, see handleCreate
 	if (route.hooks?.afterDelete) {
-		await route.hooks.afterDelete({ id, event });
+		try {
+			await route.hooks.afterDelete({ id, event });
+		} catch (error) {
+			console.error(
+				`[@delightstack/database] afterDelete failed for '${route.entity}'`,
+				error,
+			);
+		}
 	}
 
 	return new Response(null, { status: 204 });
@@ -745,7 +777,7 @@ async function handleSync(
 		| undefined;
 
 	if (data && typeof data === 'object' && Object.keys(denied).length > 0) {
-		data.entity = { ...(data.entity ?? {}), ...denied };
+		data.entity = { ...data.entity, ...denied };
 	}
 	return jsonResponse(data);
 }
@@ -760,7 +792,7 @@ async function handleSync(
  *
  * Pass your `tables` map and optional per-entity `hooks`. CRUD routes at
  * `/api/${entity}` are generated automatically. `requireAuth: true` (the
- * default) rejects create/update/delete without a session.
+ * default) rejects every request without a session, reads included.
  *
  * ```ts
  * const databaseHandle = createDatabaseHandle({
@@ -829,13 +861,7 @@ export function createDatabaseHandle<
 			try {
 				// The sync endpoint exposes the sparse search data of every entity —
 				// it must not be publicly dumpable by default
-				if (require_auth && !(event.locals as { session?: unknown }).session) {
-					throw new DelightError({
-						message: 'Unauthorized',
-						status: 401,
-						code: 'unauthorized',
-					});
-				}
+				if (require_auth) requireSession(event);
 				if (before_sync) await before_sync(event);
 				return await handleSync(db, event, routes);
 			} catch (error) {
@@ -857,6 +883,10 @@ export function createDatabaseHandle<
 		}
 
 		try {
+			// Reads return whole rows (`?sparse=false`), so they are no more public
+			// than the sync endpoint. Writes are checked by `withAuthGuards`.
+			if (require_auth && method === 'GET') requireSession(event);
+
 			// Collection routes (no ID): GET = list, POST = create
 			if (id === undefined) {
 				if (method === 'GET') return await handleList(db, route, event);

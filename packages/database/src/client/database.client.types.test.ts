@@ -2,7 +2,11 @@
 import { describe, it, expect, expectTypeOf } from 'vitest';
 import { Database } from '../schema/schema.js';
 import type { DatabaseClient, SearchResult } from './database.client.svelte.js';
-import type { DatabaseStub, ScopedDatabase } from '../server/db.server.js';
+import type {
+	DatabaseServer,
+	DatabaseStub,
+	ScopedDatabase,
+} from '../server/db.server.js';
 
 // ── Type-level tests ─────────────────────────────────────────────────────────
 // These assert how `db.list(...)` types its documents: the sparse projection by
@@ -207,6 +211,23 @@ function assertUpdatePatch() {
 
 declare const erased: DatabaseClient<{ image: Database.Table }>;
 
+/**
+ * A server with its own tables fits where any database server is asked for,
+ * which is how `imageProcessing(this)` and `aiProcessing(this)` take one.
+ */
+function assertServerFitsAnyDatabaseServer(
+	server: DatabaseServer<{ template: typeof TEMPLATE; note: typeof NOTE }>,
+) {
+	const any_server: DatabaseServer<Record<string, Database.Table>> = server;
+	return any_server;
+}
+
+describe('DatabaseServer assignability', () => {
+	it('is asserted at compile time', () => {
+		expect(assertServerFitsAnyDatabaseServer).toBeTypeOf('function');
+	});
+});
+
 describe('db.create / db.update input typing', () => {
 	it('is asserted at compile time', () => {
 		expect([assertCreateInput, assertServerCreateInput, assertUpdatePatch]).toHaveLength(
@@ -223,6 +244,7 @@ describe('db.list document typing', () => {
 			assertConstAndFunctionFormNarrow,
 			assertWidenedQueryStaysSparse,
 			assertLoadMatchesHandle,
-		]).toHaveLength(5);
+			assertServerOnlyIsNotInTheSparseDocument,
+		]).toHaveLength(6);
 	});
 });

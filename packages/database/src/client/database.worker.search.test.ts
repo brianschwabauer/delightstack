@@ -29,8 +29,6 @@ vi.mock('cloudflare:workers', () => {
 	return { DurableObject };
 });
 
-vi.mock('comlink', () => ({ expose: vi.fn() }));
-
 // ── The server side (same in-memory SQL fake the other worker tests use) ────
 
 const noteTable = Database.table('note', (s) => ({
@@ -406,6 +404,127 @@ describe('DatabaseWorker client search (IndexedDB driver)', () => {
 		expect(corrected?.sparse_doc.title).toBe('server title');
 		expect(corrected?.sparse_doc.body).toBe('alpha beta gamma');
 		expect((await worker.list('note', { term: 'optimistic' })).count).toBe(0);
+	});
+
+	it('a full entity from a read or a write keeps the derived fields a sync page indexed', async () => {
+		const derivedTable = Database.table('note', (s) => ({
+			id: s.primaryKey(),
+			title: s.string().searchable(),
+			body: s.string().searchable(),
+			folder: s.enum(['inbox', 'archive']).searchable().default('inbox'),
+			rank: s.number().searchable().sortable(),
+			badge: s.string().derived((data) => `badge${data.rank}`),
+		}));
+		const { server } = await createTestServer(derivedTable);
+		const [id] = seed(server as any, 1);
+		const sync = bridgeFetch(server);
+		vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (!url.startsWith(`/api/note/`)) return sync(input, init);
+			const row =
+				init?.method === 'PATCH'
+					? server.update('note', id, JSON.parse(String(init.body)))
+					: server.get('note', id);
+			return new Response(JSON.stringify(row), {
+				status: 200,
+				headers: { 'content-type': 'application/json' },
+			});
+		});
+		// The premise: a full entity has no derived values.
+		expect((server.get('note', id) as Record<string, unknown>).badge).toBeUndefined();
+
+		const worker = await createWorker(
+			{
+				tables: {
+					note: {
+						index_schema: derivedTable.config.index_schema as never,
+						derived_fields: ['badge'],
+						primary_key: 'id',
+					},
+				},
+			},
+			derivedTable,
+		);
+		await worker.sync();
+		const indexed = async () =>
+			(await readAll<DocRecord>('docs')).find((row) => row.doc_id === id)?.sparse_doc;
+		expect((await indexed())?.badge).toBe('badge0');
+
+		// A `db.get` cache miss: the row is fetched whole and reindexed.
+		expect(await worker.get('note', id)).toMatchObject({ id, title: 'note 0' });
+		expect((await indexed())?.badge).toBe('badge0');
+		expect(
+			(await worker.list('note', { term: 'badge0' })).hits.map((hit) => hit.id),
+		).toEqual([id]);
+
+		// An update: the optimistic document, then the server's answer.
+		vi.setSystemTime(T0 + 10_000);
+		await worker.update('note', id, { title: 'renamed' });
+		expect(await indexed()).toMatchObject({ title: 'renamed', badge: 'badge0' });
+		const found = await worker.list('note', { term: 'badge0' });
+		expect(found.mode).toBe('client');
+		expect(found.hits.map((hit) => hit.id)).toEqual([id]);
+		// The update kept a derived value, so it started a sync: let it finish.
+		await worker.sync();
+	});
+
+	it('a write that changes a derived field’s source is resynced to the new derived value', async () => {
+		const derivedTable = Database.table('note', (s) => ({
+			id: s.primaryKey(),
+			title: s.string().searchable(),
+			body: s.string().searchable(),
+			folder: s.enum(['inbox', 'archive']).searchable().default('inbox'),
+			rank: s.number().searchable().sortable(),
+			badge: s.string().derived((data) => `badge${data.rank}`),
+		}));
+		const { server } = await createTestServer(derivedTable);
+		const [id] = seed(server as any, 1);
+		const sync = bridgeFetch(server);
+		vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (!url.startsWith(`/api/note/`)) return sync(input, init);
+			const row =
+				init?.method === 'PATCH'
+					? server.update('note', id, JSON.parse(String(init.body)))
+					: server.get('note', id);
+			return new Response(JSON.stringify(row), {
+				status: 200,
+				headers: { 'content-type': 'application/json' },
+			});
+		});
+		const worker = await createWorker(
+			{
+				tables: {
+					note: {
+						index_schema: derivedTable.config.index_schema as never,
+						derived_fields: ['badge'],
+						primary_key: 'id',
+					},
+				},
+			},
+			derivedTable,
+		);
+		await worker.sync();
+		const syncs_before = sync.mock.calls.filter(([input]) =>
+			String(input).startsWith('/api/sync'),
+		).length;
+
+		vi.setSystemTime(T0 + 10_000);
+		await worker.update('note', id, { rank: 2 });
+		// No sync from the app: the write starts it, and its page brings the
+		// server's sparse document with the new derived value.
+		await vi.waitFor(
+			async () => {
+				const found = await worker.list('note', { term: 'badge2' });
+				expect(found.mode).toBe('client');
+				expect(found.hits.map((hit) => hit.id)).toEqual([id]);
+			},
+			{ timeout: 3000, interval: 20 },
+		);
+		expect((await worker.list('note', { term: 'badge0' })).hits).toEqual([]);
+		expect(
+			sync.mock.calls.filter(([input]) => String(input).startsWith('/api/sync')).length,
+		).toBeGreaterThan(syncs_before);
 	});
 
 	it('a websocket event carrying the sparse document indexes it verbatim', async () => {

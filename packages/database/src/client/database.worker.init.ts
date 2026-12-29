@@ -1,4 +1,4 @@
-import type { Remote } from 'comlink';
+import { wrap, type Remote, type RpcConnection } from './database.rpc.js';
 import type { DatabaseWorker } from './database.worker.js';
 
 /**
@@ -9,8 +9,8 @@ import type { DatabaseWorker } from './database.worker.js';
  */
 interface WorkerEntry {
 	promise: Promise<Remote<DatabaseWorker>>;
-	/** Set once the worker is constructed (after comlink loads). */
-	raw: Worker | SharedWorker | undefined;
+	raw: Worker | SharedWorker;
+	connection: RpcConnection<DatabaseWorker>;
 	/** Clients in this tab holding the connection (see {@link acquireWorker}). */
 	holders: number;
 }
@@ -22,14 +22,19 @@ function isShared(raw: Worker | SharedWorker | undefined): raw is SharedWorker {
 	return typeof SharedWorker !== 'undefined' && raw instanceof SharedWorker;
 }
 
-/** Close this tab's port to a SharedWorker, or terminate a dedicated Worker. */
-function close(raw: Worker | SharedWorker): void {
-	if (isShared(raw)) raw.port.close();
-	else (raw as Worker).terminate();
+/**
+ * Reject the calls still waiting on the connection (a call on a closed port
+ * would otherwise never settle), then close this tab's port to a
+ * SharedWorker, or terminate a dedicated Worker.
+ */
+function close(entry: WorkerEntry): void {
+	entry.connection.close();
+	if (isShared(entry.raw)) entry.raw.port.close();
+	else (entry.raw as Worker).terminate();
 }
 
 /**
- * Returns the comlink-wrapped DatabaseWorker for the database `name`.
+ * Returns the DatabaseWorker for the database `name`, over the worker RPC.
  * Uses a SharedWorker named `name` in production and a dedicated Worker in dev.
  * Repeated calls with the same name return the same promise.
  */
@@ -37,44 +42,36 @@ export function getWorker(name: string, dev = false): Promise<Remote<DatabaseWor
 	const existing = workers.get(name);
 	if (existing) return existing.promise;
 
-	const state: Omit<WorkerEntry, 'promise'> = { raw: undefined, holders: 0 };
-	const entry: WorkerEntry = Object.assign(state, { promise: spawn(name, dev, state) });
-	workers.set(name, entry);
-	// A worker that failed to start is not cached: the next call tries again.
-	entry.promise.catch(() => {
-		if (workers.get(name) === entry) workers.delete(name);
-	});
-	return entry.promise;
-}
-
-async function spawn(
-	name: string,
-	dev: boolean,
-	state: Omit<WorkerEntry, 'promise'>,
-): Promise<Remote<DatabaseWorker>> {
-	const { wrap } = await import('comlink');
-
 	let raw: Worker | SharedWorker;
-	let remote: Remote<DatabaseWorker>;
-	if (typeof SharedWorker !== 'undefined' && !dev) {
-		const sw = new SharedWorker(new URL('./database.worker.js', import.meta.url), {
-			type: 'module',
-			name,
-		});
-		raw = sw;
-		remote = wrap<DatabaseWorker>(sw.port) as Remote<DatabaseWorker>;
-	} else {
-		const w = new Worker(new URL('./database.worker.js', import.meta.url), {
-			type: 'module',
-			name,
-		});
-		raw = w;
-		remote = wrap<DatabaseWorker>(w) as Remote<DatabaseWorker>;
+	let connection: RpcConnection<DatabaseWorker>;
+	try {
+		if (typeof SharedWorker !== 'undefined' && !dev) {
+			const shared = new SharedWorker(new URL('./database.worker.js', import.meta.url), {
+				type: 'module',
+				name,
+			});
+			raw = shared;
+			connection = wrap<DatabaseWorker>(shared.port);
+		} else {
+			const dedicated = new Worker(new URL('./database.worker.js', import.meta.url), {
+				type: 'module',
+				name,
+			});
+			raw = dedicated;
+			connection = wrap<DatabaseWorker>(dedicated);
+		}
+	} catch (error) {
+		// A worker that failed to start is not cached: the next call tries again.
+		return Promise.reject(error);
 	}
-	// Reset while comlink was loading: nobody holds this worker anymore.
-	if (workers.get(name) === state) state.raw = raw;
-	else close(raw);
-	return remote;
+	const entry: WorkerEntry = {
+		promise: Promise.resolve(connection.remote),
+		raw,
+		connection,
+		holders: 0,
+	};
+	workers.set(name, entry);
+	return entry.promise;
 }
 
 /**
@@ -89,7 +86,9 @@ export function acquireWorker(
 	dev = false,
 ): Promise<Remote<DatabaseWorker>> {
 	const promise = getWorker(name, dev);
-	(workers.get(name) as WorkerEntry).holders++;
+	// Absent when the worker failed to start: there is no hold to take.
+	const entry = workers.get(name);
+	if (entry) entry.holders++;
 	return promise;
 }
 
@@ -129,6 +128,6 @@ export function resetWorker(name?: string): void {
 		const entry = workers.get(key);
 		if (!entry) continue;
 		workers.delete(key);
-		if (entry.raw) close(entry.raw);
+		close(entry);
 	}
 }

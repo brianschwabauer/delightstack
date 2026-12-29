@@ -1,4 +1,4 @@
-import { expose } from 'comlink';
+import { expose, type RpcEndpoint } from './database.rpc.js';
 import {
 	idbGet,
 	idbPut,
@@ -44,6 +44,12 @@ import type {
 } from '../search/core/types.js';
 import type { WhereSchema } from '../search/core/where.js';
 import { type SearchQueryInput, encodeSearchQuery } from '../search-query.js';
+
+/** What {@link DatabaseWorker.sync} resolves with. */
+export interface SyncResult {
+	/** Every client-mode entity finished its sync this run. */
+	caught_up: boolean;
+}
 
 /** Inline sync response type to avoid importing server module in worker context. */
 interface SyncEntityResult {
@@ -94,6 +100,13 @@ export interface WorkerInitConfig {
 			 * README — so the optimistic projection has to be told about them.
 			 */
 			carried_fields?: string[];
+			/**
+			 * Fields declared `.derived()`. Their values exist only in the
+			 * server's sparse projection (sync pages and pushes carry it), never
+			 * in a full entity (`GET`/`POST`/`PATCH` answers), so reindexing a
+			 * row from a full entity keeps the indexed values of these.
+			 */
+			derived_fields?: string[];
 			/**
 			 * Dot-paths declared `.serverOnly()`. Pruned from
 			 * `index_schema` before it reaches here, so the worker is told about
@@ -147,7 +160,7 @@ export interface WorkerInitConfig {
 	headers?: Record<string, string>;
 	/**
 	 * Injectable clock/timer/jitter for the outbox (tests). Like
-	 * {@link WorkerInitConfig.idb_factory}, this never crosses a Comlink
+	 * {@link WorkerInitConfig.idb_factory}, this never crosses the worker RPC
 	 * boundary — it exists for the in-process worker the test suite drives.
 	 */
 	outbox_scheduler?: OutboxScheduler;
@@ -223,6 +236,8 @@ interface EntitySyncState {
 	index_paths: DocIndexPath[];
 	/** Dot-paths projected into the sparse document but never indexed. */
 	carried_fields: string[];
+	/** See {@link WorkerInitConfig.tables}' `derived_fields`. */
+	derived_fields: string[];
 	/** The registered search config (primary key, text fields). */
 	client_type: ClientSearchType;
 }
@@ -235,13 +250,20 @@ type SearchSubscriber = {
 	query_token: number;
 	callback: (result: WorkerSearchResult) => void;
 	/**
-	 * Liveness probe registered by the client alongside `callback`. A Comlink
-	 * call into a closed MessagePort never settles (SharedWorker ports have no
-	 * close event), so the sweep drops subscribers whose ping times out.
-	 * Optional for wire compatibility with clients that don't send one — those
-	 * are never swept.
+	 * The name of the Web Lock the subscribing client holds for its lifetime.
+	 * The dead-tab sweep drops the subscriber once that lock is gone.
+	 */
+	client_id?: string;
+	/**
+	 * Liveness probe, used where there is no lock to check. A call into a
+	 * closed port never settles (SharedWorker ports have no close event), but
+	 * neither does one into a tab that is only paused, so a ping that rejects
+	 * drops the subscriber at once and one left unanswered drops it only after
+	 * {@link SUBSCRIBER_MISSED_PINGS_MAX} sweeps in a row.
 	 */
 	ping?: () => unknown;
+	/** Sweeps in a row whose ping went unanswered; any answer resets it. */
+	missed_pings?: number;
 };
 
 /**
@@ -255,12 +277,16 @@ export interface EntityChangeBatch {
 	ids: (string | number)[];
 }
 
-/** A main-thread listener registered over Comlink, probed by the liveness sweep. */
+/** A main-thread listener registered over the worker RPC, checked by the dead-tab sweep. */
 type PortListener<Callback> = {
 	id: string;
 	callback: Callback;
-	/** See {@link SearchSubscriber.ping}. Unprobed listeners are never swept. */
+	/** See {@link SearchSubscriber.client_id}. */
+	client_id?: string;
+	/** See {@link SearchSubscriber.ping}. Listeners with neither are never swept. */
 	ping?: () => unknown;
+	/** See {@link SearchSubscriber.missed_pings}. */
+	missed_pings?: number;
 };
 
 type OutboxListener = PortListener<(snapshot: OutboxSnapshot) => void> & {
@@ -292,8 +318,15 @@ const SERVER_SEARCH_CACHE_MAX = 50;
 /** How often the subscriber liveness sweep runs (only while subscribers exist). */
 const SUBSCRIBER_SWEEP_MS = 60_000;
 
-/** How long a subscriber's ping may take before it is presumed dead. */
+/** How long the sweep waits on a subscriber's ping before counting it unanswered. */
 const SUBSCRIBER_PING_TIMEOUT_MS = 5_000;
+
+/**
+ * Without Web Locks, how many sweeps in a row a subscriber's ping may go
+ * unanswered before it is dropped (about five minutes). A closed tab's port
+ * never answers and never rejects, so without this it would stay forever.
+ */
+const SUBSCRIBER_MISSED_PINGS_MAX = 5;
 
 /**
  * How long a delete is remembered, so a sync page or push that was already in
@@ -449,9 +482,10 @@ function writePath(doc: Record<string, unknown>, path: string, value: unknown): 
  * event carrying the full entity, a local patch — has no sparse form yet, so it
  * is reshaped the same way `toSparse` does: keep exactly the declared searchable
  * paths, drop null/undefined, keep every value **as it is** (no type guarding —
- * a mistyped value can only mis-tokenize, never throw). FK-derived fields cannot
- * be computed here and simply arrive with the server echo, which overwrites this
- * document wholesale.
+ * a mistyped value can only mis-tokenize, never throw). Derived fields cannot
+ * be computed here: `#indexEntity` keeps the values already indexed, and the
+ * server's sparse projection (a sync page, a push) brings new ones; after a
+ * write response that kept any, it starts that sync itself.
  */
 function toSparseLike(
 	schema: WhereSchema,
@@ -469,7 +503,7 @@ function toSparseLike(
 	return sparse;
 }
 
-/** The 400 an unknown entity type earns, encoded to survive Comlink. */
+/** The 400 an unknown entity type earns, encoded to survive the worker RPC. */
 function unknownEntityType(entity_type: string): DelightError {
 	return DelightError.transferable({
 		message: `Unknown entity type: ${entity_type}`,
@@ -559,6 +593,28 @@ function updatedAtOf(
 	return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+/**
+ * The names of every Web Lock held or waited for in this origin, or `null`
+ * where Web Locks is unavailable (or the query fails).
+ */
+async function heldLockNames(): Promise<Set<string> | null> {
+	const locks =
+		typeof navigator !== 'undefined'
+			? (navigator as { locks?: LockManager }).locks
+			: undefined;
+	if (!locks) return null;
+	try {
+		const snapshot = await locks.query();
+		const names = new Set<string>();
+		for (const lock of [...(snapshot.held ?? []), ...(snapshot.pending ?? [])]) {
+			if (lock.name !== undefined) names.add(lock.name);
+		}
+		return names;
+	} catch {
+		return null;
+	}
+}
+
 /** A structured-cloneable error payload for a subscription callback. */
 function searchErrorPayload(error: unknown): NonNullable<WorkerSearchResult['error']> {
 	// A transferable error carries a JSON envelope as its message; decode it so
@@ -591,7 +647,7 @@ export class DatabaseWorker {
 	#notify_scheduled = false;
 	#pending_refreshes = new Set<string>();
 	#db_name: string | undefined;
-	#sync_in_flight: Promise<void> | null = null;
+	#sync_in_flight: Promise<SyncResult> | null = null;
 	/** The IndexedDB postings store — the whole client search index (§7.6). */
 	#store: IdbSearchStore | null = null;
 	/** Entity types the app explicitly marked client-side (§7.6 rule 2). */
@@ -645,6 +701,8 @@ export class DatabaseWorker {
 	#scope = 0;
 	/** The scope the in-flight sync belongs to. */
 	#sync_scope = 0;
+	/** The entity types the in-flight sync runs; `undefined` for all of them. */
+	#sync_types: readonly string[] | undefined;
 	/** Main-thread listeners for {@link EntityChangeBatch}es. */
 	#entity_listeners: PortListener<(changes: EntityChangeBatch[]) => void>[] = [];
 	#listener_counter = 0;
@@ -821,6 +879,7 @@ export class DatabaseWorker {
 			const schema = flattenSearchSchema(table.index_schema);
 			this.#entities[entity_type] = {
 				carried_fields: table.carried_fields ?? [],
+				derived_fields: table.derived_fields ?? [],
 				search_mode: forced_mode ?? meta?.search_mode ?? 'client',
 				config_version: meta?.config_version ?? 0,
 				last_synced_at: meta?.last_synced_at ?? 0,
@@ -896,18 +955,21 @@ export class DatabaseWorker {
 	/**
 	 * Register a main thread's reactive mirror. Every connected client gets its
 	 * own listener (a SharedWorker serves many tabs), so the result carries an
-	 * id for {@link unsubscribeOutbox}. Comlink proxies the callbacks; the
-	 * current snapshot comes back immediately so a late subscriber (a tab that
-	 * connected to an already-running SharedWorker) is not blank until the next
-	 * change. `ping` is the liveness probe the dead-port sweep uses.
+	 * id for {@link unsubscribeOutbox}. The callbacks stay on the main thread
+	 * (the worker RPC invokes them there); the current snapshot comes back
+	 * immediately so a late subscriber (a tab that connected to an
+	 * already-running SharedWorker) is not blank until the next change.
+	 * `ping` and `client_id` are what the dead-tab sweep checks (see
+	 * {@link subscribe}).
 	 */
 	async subscribeOutbox(
 		on_change: (snapshot: OutboxSnapshot) => void,
 		on_failed?: (operation: FailedOperation) => void,
 		ping?: () => unknown,
+		client_id?: string,
 	): Promise<{ id: string; snapshot: OutboxSnapshot | undefined }> {
 		const id = `outbox_${++this.#listener_counter}`;
-		this.#outbox_listeners.push({ id, callback: on_change, on_failed, ping });
+		this.#outbox_listeners.push({ id, callback: on_change, on_failed, ping, client_id });
 		this.#startLivenessSweep();
 		return { id, snapshot: this.#outbox?.snapshot() };
 	}
@@ -922,8 +984,8 @@ export class DatabaseWorker {
 			try {
 				listener.callback(snapshot);
 			} catch {
-				// A dead Comlink proxy (the tab closed) must never break a drain;
-				// the liveness sweep removes it.
+				// A callback into a closed tab must never break a drain; the
+				// dead-tab sweep removes it.
 			}
 		}
 	}
@@ -946,10 +1008,11 @@ export class DatabaseWorker {
 	async subscribeEntityChanges(
 		callback: (changes: EntityChangeBatch[]) => void,
 		ping?: () => unknown,
+		client_id?: string,
 	): Promise<string> {
 		const id = `entity_${++this.#listener_counter}`;
 		if (this.#wiped) return id;
-		this.#entity_listeners.push({ id, callback, ping });
+		this.#entity_listeners.push({ id, callback, ping, client_id });
 		this.#startLivenessSweep();
 		return id;
 	}
@@ -1105,7 +1168,7 @@ export class DatabaseWorker {
 		if (!state) return;
 		const id = entity[state.primary_key] as string | number;
 		if (this.#acceptsLocalWrites(entity_type)) {
-			const applied = await this.#indexEntity(entity_type, entity);
+			const applied = await this.#indexEntity(entity_type, entity, true);
 			if (scope !== this.#scope) return;
 			if (!applied) this.#recoverDroppedIndexWrite(entity_type, entity);
 			this.#notifySubscribers([entity_type]);
@@ -1605,21 +1668,46 @@ export class DatabaseWorker {
 	// Sync
 	// -----------------------------------------------------------------------
 
-	async sync(entity_types?: string[]): Promise<void> {
-		if (this.#wiped) return;
+	/**
+	 * Pull every change since the stored cursors. `caught_up` is true only
+	 * when every client-mode entity finished its sync this run; a run that
+	 * failed (a non-OK response, the network, a page that did not apply),
+	 * stopped at the page cap, was abandoned, or was skipped because another
+	 * tab holds the sync, answers false. A call made while a run is in flight
+	 * shares that run when it covers every type asked for, and otherwise
+	 * starts its own once that run ends, so its answer is about its own types.
+	 */
+	async sync(entity_types?: string[]): Promise<SyncResult> {
+		if (this.#wiped) return { caught_up: false };
 		// Single-flight: concurrent sync calls (e.g. several tabs sharing this
 		// worker) would interleave cursor updates and corrupt pagination state.
 		// A sync of a previous scope does not count — it bails at its next
 		// checkpoint, and the new scope's first sync must not wait it out.
 		if (this.#sync_in_flight && this.#sync_scope === this.#scope) {
-			return this.#sync_in_flight;
+			if (this.#inFlightSyncCovers(entity_types)) return this.#sync_in_flight;
+			// A narrower run is in flight (one type's recovery, say): its answer
+			// says nothing about the rest. Run what was asked for after it.
+			return this.#sync_in_flight.then(
+				() => this.sync(entity_types),
+				() => this.sync(entity_types),
+			);
 		}
 		this.#sync_scope = this.#scope;
-		const run: Promise<void> = this.#syncSingleFlight(entity_types).finally(() => {
+		this.#sync_types = entity_types;
+		const run: Promise<SyncResult> = this.#syncSingleFlight(entity_types).finally(() => {
 			if (this.#sync_in_flight === run) this.#sync_in_flight = null;
 		});
 		this.#sync_in_flight = run;
 		return run;
+	}
+
+	/** Whether the in-flight sync runs every type `entity_types` asks for. */
+	#inFlightSyncCovers(entity_types: string[] | undefined): boolean {
+		const running = this.#sync_types;
+		if (running === undefined) return true;
+		return (entity_types ?? Object.keys(this.#entities)).every((type) =>
+			running.includes(type),
+		);
 	}
 
 	/**
@@ -1630,20 +1718,22 @@ export class DatabaseWorker {
 	 * skipped — that tab's commit broadcast invalidates us when it lands.
 	 * Harmless under a SharedWorker (one instance, the lock is always free).
 	 */
-	async #syncSingleFlight(entity_types?: string[]): Promise<void> {
+	async #syncSingleFlight(entity_types?: string[]): Promise<SyncResult> {
 		const locks =
 			typeof navigator !== 'undefined'
 				? (navigator as { locks?: LockManager }).locks
 				: undefined;
-		if (!locks || !this.#db_name) return this.#runSync(entity_types);
+		if (!locks || !this.#db_name) return { caught_up: await this.#runSync(entity_types) };
+		let caught_up = false;
 		await locks.request(
 			`delight-db-sync-${this.#db_name}`,
 			{ ifAvailable: true },
 			async (lock) => {
 				if (!lock) return;
-				await this.#runSync(entity_types);
+				caught_up = await this.#runSync(entity_types);
 			},
 		);
+		return { caught_up };
 	}
 
 	/**
@@ -1662,18 +1752,20 @@ export class DatabaseWorker {
 	 * server treats as authoritative range overrides) — never in both the body
 	 * and URL params, which previously made the cursor echo back as a range and
 	 * re-fetched the same page forever.
+	 *
+	 * Resolves whether every client-mode entity finished (see {@link sync}).
 	 */
-	async #runSync(entity_types?: string[]): Promise<void> {
+	async #runSync(entity_types?: string[]): Promise<boolean> {
 		const scope = this.#scope;
 		/** Whether this run must stop: a wipe, or a switch to another scope. */
 		const abandoned = () => this.#wiped || scope !== this.#scope;
 		// A `versionchange` may have released the connection — try to reopen
 		// before giving up on the run.
 		await this.#ensureStore();
-		if (abandoned() || !this.#db) return;
+		if (abandoned() || !this.#db) return false;
 
 		const types = entity_types ?? Object.keys(this.#entities);
-		if (types.length === 0) return;
+		if (types.length === 0) return true;
 
 		/** Entities that need no further pages this run */
 		const done = new Set<string>();
@@ -1748,16 +1840,16 @@ export class DatabaseWorker {
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({ entity: entity_request }),
 				});
-				if (!response.ok) return; // leave state resumable; do NOT mark synced
+				if (!response.ok) return false; // leave state resumable; do NOT mark synced
 				body = (await response.json().catch(() => undefined)) as SyncResponse | undefined;
 			} catch {
-				return; // network error — leave state resumable; do NOT mark synced
+				return false; // network error — leave state resumable; do NOT mark synced
 			}
-			if (!body) return;
+			if (!body) return false;
 			// A wipe or a scope switch landed while the request was in flight —
 			// nothing this page carries may be written or notified about: the
 			// stores and entity states now belong to another database.
-			if (abandoned()) return;
+			if (abandoned()) return false;
 
 			let any_changes = false;
 
@@ -1783,7 +1875,7 @@ export class DatabaseWorker {
 						entity_result.config,
 						entity_result.config_version,
 					);
-					if (abandoned()) return;
+					if (abandoned()) return false;
 					descending_request.add(entity_type);
 					changed.add(entity_type);
 				}
@@ -1808,7 +1900,7 @@ export class DatabaseWorker {
 					// the first one, so this runs at most once per revocation.
 					if (newly_denied) {
 						await this.#purgeDeniedEntity(entity_type);
-						if (abandoned()) return;
+						if (abandoned()) return false;
 						changed.add(entity_type);
 					}
 					continue;
@@ -1854,7 +1946,7 @@ export class DatabaseWorker {
 					} catch {
 						// Unreadable means "nothing to compare against" — the page wins.
 					}
-					if (abandoned()) return;
+					if (abandoned()) return false;
 				}
 				// Rows with mutations still in the outbox: the page predates them.
 				// Their cached entity (which carries the local edit) stays and no
@@ -1865,7 +1957,7 @@ export class DatabaseWorker {
 					for (const row of await this.#outbox.pending([entity_type])) {
 						queued.add(String(row.id));
 					}
-					if (abandoned()) return;
+					if (abandoned()) return false;
 				}
 
 				// One transaction per entity per page: the documents this page
@@ -1945,7 +2037,7 @@ export class DatabaseWorker {
 
 				// Re-check at every await boundary: a wipe or scope switch mid-page
 				// must stop the loop before the next write or notification.
-				if (abandoned()) return;
+				if (abandoned()) return false;
 				try {
 					await store.applyWrites(writes, { extra_ops });
 				} catch (error) {
@@ -1955,9 +2047,9 @@ export class DatabaseWorker {
 						`[database] failed to apply a sync page for ${entity_type}`,
 						error,
 					);
-					return;
+					return false;
 				}
-				if (abandoned()) return;
+				if (abandoned()) return false;
 				// The page's upper bound is on the server's clock and no earlier than
 				// any delete it carries, so it orders against later pushes exactly.
 				for (const id of entity_result.deleted ?? []) {
@@ -2010,7 +2102,15 @@ export class DatabaseWorker {
 			if (pages_without_changes >= 2) break;
 		}
 
-		if (abandoned()) return;
+		if (abandoned()) return false;
+
+		// Every client-mode entity needs no further pages (caught up, deferred,
+		// or unknown to the server) — not cut off by the page cap or the
+		// no-progress valve.
+		const finished = types.every((t) => {
+			const state = this.#entities[t];
+			return !state || state.search_mode !== 'client' || state.denied || done.has(t);
+		});
 
 		// Only entities that are confirmed caught up are marked as synced
 		for (const t of caught_up) {
@@ -2021,14 +2121,14 @@ export class DatabaseWorker {
 		// last committed page (the backfill-complete sentinel above), never behind.
 		const persist_types = types.filter((t) => this.#entities[t]);
 		await this.#persistSyncState(persist_types);
-		if (abandoned()) return;
+		if (abandoned()) return false;
 
 		// The server's answer predates everything still in the outbox, so a
 		// synced page would otherwise erase local edits until the queue drains.
 		// Layered back on BEFORE the notifications, so subscribers never observe
 		// the intermediate state.
 		if (changed.size > 0) await this.#reapplyPending([...changed], scope);
-		if (abandoned()) return;
+		if (abandoned()) return false;
 
 		// Peer workers over the same database (dedicated-Worker fallback) must
 		// drop their dictionary caches and re-run their subscribers too.
@@ -2040,6 +2140,7 @@ export class DatabaseWorker {
 		// subscriptions to refetch over the network for nothing.
 		const notify_types = [...new Set([...changed, ...routing_flipped])];
 		if (notify_types.length > 0) this.#notifySubscribers(notify_types);
+		return finished;
 	}
 
 	// -----------------------------------------------------------------------
@@ -2076,7 +2177,7 @@ export class DatabaseWorker {
 		// window-rollback + resync recovery an external change uses — otherwise
 		// the row is invisible to local search until the next app-driven sync.
 		if (this.#acceptsLocalWrites(entity_type)) {
-			const applied = await this.#indexEntity(entity_type, server_entity);
+			const applied = await this.#indexEntity(entity_type, server_entity, true);
 			if (scope !== this.#scope) return server_entity;
 			if (!applied) this.#recoverDroppedIndexWrite(entity_type, server_entity);
 			this.#notifySubscribers([entity_type]);
@@ -2205,7 +2306,7 @@ export class DatabaseWorker {
 		// local write here leaves the STALE optimistic document in local search —
 		// recover the same way applyExternalChange does.
 		if (this.#acceptsLocalWrites(entity_type)) {
-			const applied = await this.#indexEntity(entity_type, server_entity);
+			const applied = await this.#indexEntity(entity_type, server_entity, true);
 			if (scope !== this.#scope) return server_entity;
 			if (!applied) this.#recoverDroppedIndexWrite(entity_type, server_entity);
 			this.#notifySubscribers([entity_type]);
@@ -2623,7 +2724,7 @@ export class DatabaseWorker {
 			results = await engine.list(entity_type, query as SearchQuery);
 		} catch (error) {
 			// A malformed query fails the same way on both drivers (`core/*` throws
-			// the same `DelightError`); make it survive the Comlink boundary rather
+			// the same `DelightError`); make it survive the worker boundary rather
 			// than arriving as a bare `Error` with no status.
 			if (DelightError.is(error)) {
 				throw DelightError.transferable({
@@ -2781,6 +2882,11 @@ export class DatabaseWorker {
 	 * `callback` echoes the token of the query it answered, so the client can
 	 * discard a slow result that a newer push has already overtaken. A failed
 	 * search is delivered as `{ error }` rather than silently as empty results.
+	 *
+	 * `client_id` names the Web Lock the client holds for its lifetime: the
+	 * dead-tab sweep drops the subscription once that lock is gone. Without
+	 * one, the sweep calls `ping` and drops the subscription when the ping
+	 * rejects or has gone unanswered for five sweeps in a row.
 	 */
 	async subscribe(
 		entity_type: string,
@@ -2788,10 +2894,11 @@ export class DatabaseWorker {
 		callback: (result: WorkerSearchResult) => void,
 		token = 0,
 		ping?: () => unknown,
+		client_id?: string,
 	): Promise<string> {
 		const id = `sub_${++this.#subscriber_counter}`;
-		// A subscribe that lands after a sign-out wipe (an in-flight Comlink
-		// message) must neither register nor call back — the tab is signing out.
+		// A subscribe that lands after a sign-out wipe (an in-flight message)
+		// must neither register nor call back — the tab is signing out.
 		if (this.#wiped) return id;
 		this.#search_subscribers.push({
 			id,
@@ -2800,6 +2907,7 @@ export class DatabaseWorker {
 			query_token: token,
 			callback,
 			ping,
+			client_id,
 		});
 		this.#startLivenessSweep();
 
@@ -2827,14 +2935,18 @@ export class DatabaseWorker {
 		return id;
 	}
 
-	/** Update the query for an existing subscription. */
+	/**
+	 * Update the query for an existing subscription. Resolves `false` when the
+	 * id is unknown (the dead-tab sweep dropped it, or a scope switch did): the
+	 * client then subscribes again.
+	 */
 	async updateSubscription(
 		subscriber_id: string,
 		query: SearchQueryInput,
 		token?: number,
-	): Promise<void> {
+	): Promise<boolean> {
 		const sub = this.#search_subscribers.find((s) => s.id === subscriber_id);
-		if (!sub) return;
+		if (!sub) return false;
 		sub.query = query;
 		if (token !== undefined) sub.query_token = token;
 		const echo = sub.query_token;
@@ -2851,12 +2963,13 @@ export class DatabaseWorker {
 				error: searchErrorPayload(error),
 			};
 		}
-		if (!this.#search_subscribers.includes(sub)) return;
+		if (!this.#search_subscribers.includes(sub)) return true;
 		try {
 			sub.callback(result);
 		} catch {
 			// ignore
 		}
+		return true;
 	}
 
 	/** Unsubscribe from search updates. */
@@ -2867,15 +2980,7 @@ export class DatabaseWorker {
 		if (!this.#hasPortListeners()) this.#stopLivenessSweep();
 	}
 
-	/**
-	 * Start the dead-tab sweep. A tab that crashes or navigates without
-	 * `unsubscribe()` leaves a subscriber whose Comlink callback posts into a
-	 * closed MessagePort forever — its query keeps executing on every
-	 * notification and the entry never goes away (SharedWorker ports have no
-	 * close event). The sweep pings each subscriber's dedicated ping proxy; a
-	 * ping into a dead port never settles, so a timeout means the tab is gone.
-	 */
-	/** Whether anything registered over a port is left for the sweep to probe. */
+	/** Whether anything registered over a port is left for the sweep to check. */
 	#hasPortListeners(): boolean {
 		return (
 			this.#search_subscribers.length > 0 ||
@@ -2884,6 +2989,12 @@ export class DatabaseWorker {
 		);
 	}
 
+	/**
+	 * Start the dead-tab sweep. A tab that crashes or navigates without
+	 * `unsubscribe()` leaves listeners whose callbacks post into a closed port
+	 * forever — a subscriber's query keeps executing on every notification and
+	 * the entry never goes away (SharedWorker ports have no close event).
+	 */
 	#startLivenessSweep(): void {
 		if (this.#liveness_timer !== null || !this.#hasPortListeners()) return;
 		const timer = setInterval(() => {
@@ -2900,35 +3011,62 @@ export class DatabaseWorker {
 		this.#liveness_timer = null;
 	}
 
+	/**
+	 * Drop the listeners of tabs that are gone. A client holds a Web Lock
+	 * named `client_id` for its lifetime, and the lock goes away with the tab
+	 * (closed, crashed, navigated away), so a listener whose lock is neither
+	 * held nor pending belongs to nobody. Timing cannot tell that apart from a
+	 * tab whose main thread is paused (an open `confirm()`, a debugger, a
+	 * frozen background tab), which would never be told and never resubscribe.
+	 *
+	 * Without a lock to check, the listener's `ping` is called. One that
+	 * rejects drops it. One that never answers may be a paused tab, or a
+	 * closed one whose port will never answer: it is dropped only after
+	 * {@link SUBSCRIBER_MISSED_PINGS_MAX} sweeps in a row without an answer.
+	 */
 	async #sweepDeadSubscribers(): Promise<void> {
 		if (this.#wiped || !this.#hasPortListeners()) {
 			this.#stopLivenessSweep();
 			return;
 		}
-		// Subscribers without a ping proxy (older clients) cannot be probed and
-		// are never dropped — the pre-sweep behavior for them, no worse.
-		const probed: { id: string; ping?: () => unknown }[] = [
+		const listeners: {
+			id: string;
+			client_id?: string;
+			ping?: () => unknown;
+			missed_pings?: number;
+		}[] = [
 			...this.#search_subscribers,
 			...this.#outbox_listeners,
 			...this.#entity_listeners,
-		].filter((sub) => sub.ping);
+		];
+		const held = await heldLockNames();
 		const dead = new Set<string>();
 		await Promise.all(
-			probed.map(async (sub) => {
-				// Settling AT ALL (even rejecting) proves the port is alive; only a
-				// ping that never comes back marks the subscriber dead.
-				const alive = await Promise.race([
+			listeners.map(async (listener) => {
+				if (held && listener.client_id !== undefined) {
+					if (!held.has(listener.client_id)) dead.add(listener.id);
+					return;
+				}
+				if (!listener.ping) return;
+				const outcome = await Promise.race([
 					Promise.resolve()
-						.then(() => sub.ping!())
+						.then(() => listener.ping!())
 						.then(
-							() => true,
-							() => true,
+							() => 'answered' as const,
+							() => 'rejected' as const,
 						),
-					new Promise<boolean>((resolve) => {
-						setTimeout(() => resolve(false), SUBSCRIBER_PING_TIMEOUT_MS);
+					new Promise<'unanswered'>((resolve) => {
+						setTimeout(() => resolve('unanswered'), SUBSCRIBER_PING_TIMEOUT_MS);
 					}),
 				]);
-				if (!alive) dead.add(sub.id);
+				if (outcome === 'answered') {
+					listener.missed_pings = 0;
+				} else if (outcome === 'rejected') {
+					dead.add(listener.id);
+				} else {
+					listener.missed_pings = (listener.missed_pings ?? 0) + 1;
+					if (listener.missed_pings >= SUBSCRIBER_MISSED_PINGS_MAX) dead.add(listener.id);
+				}
 			}),
 		);
 		if (dead.size > 0) {
@@ -3069,7 +3207,7 @@ export class DatabaseWorker {
 	 * Server-side search. Always throws on an error response — masking one as
 	 * `{ hits: [], count: 0 }` used to blank live result lists silently. The
 	 * subscription paths catch and deliver the error to their callback; one-shot
-	 * callers let it cross the Comlink boundary with its status intact.
+	 * callers let it cross the worker boundary with its status intact.
 	 */
 	async #serverSearch(
 		entity_type: string,
@@ -3221,22 +3359,55 @@ export class DatabaseWorker {
 	 *
 	 * For documents that came off the wire use {@link #indexDocuments} instead —
 	 * those are already the server's projection and are indexed verbatim (§7.0).
+	 *
+	 * A full entity never carries derived fields (only the server's sparse
+	 * projection does), so the ones it lacks keep their indexed values: the
+	 * document replaces the stored one whole. For a read that is the right
+	 * value, since the row did not change and sync never resends it.
+	 *
+	 * After a write the carried values may be stale (their source fields just
+	 * changed), so pass `resync_derived` for a server's write response: when
+	 * any value was carried, a sync of the type follows, and its page brings
+	 * the server's fresh sparse document.
 	 */
 	async #indexEntity(
 		entity_type: string,
 		entity: Record<string, unknown>,
+		resync_derived = false,
 	): Promise<boolean> {
 		const state = this.#entities[entity_type];
 		if (!state) return false;
 		const id = entity[state.primary_key];
 		if (id === undefined || id === null || id === '') return false;
-		return this.#indexDocuments(entity_type, [
-			{
+		const scope = this.#scope;
+		const sparse_doc = toSparseLike(state.schema, entity, state.carried_fields);
+		const missing = state.derived_fields.filter(
+			(path) => readPath(entity, path) === undefined,
+		);
+		let carried = false;
+		if (missing.length > 0) {
+			const current = await this.#indexedDocument(
 				entity_type,
-				doc_id: String(id),
-				sparse_doc: toSparseLike(state.schema, entity, state.carried_fields),
-			},
+				id as string | number,
+			).catch(() => undefined);
+			// The read straddled a scope switch: this row belongs to the old one.
+			if (scope !== this.#scope) return false;
+			if (current) {
+				for (const path of missing) {
+					const value = readPath(current, path);
+					if (value === undefined || value === null) continue;
+					writePath(sparse_doc, path, value);
+					carried = true;
+				}
+			}
+		}
+		const applied = await this.#indexDocuments(entity_type, [
+			{ entity_type, doc_id: String(id), sparse_doc },
 		]);
+		if (applied && carried && resync_derived && scope === this.#scope) {
+			void this.sync([entity_type]).catch(() => {});
+		}
+		return applied;
 	}
 
 	/** Remove one document from the index. */
@@ -3573,13 +3744,15 @@ export class DatabaseWorker {
 }
 
 // ---------------------------------------------------------------------------
-// Expose via comlink (supports both SharedWorker and Worker)
+// Expose over the worker RPC (SharedWorker and dedicated Worker)
 // ---------------------------------------------------------------------------
 
 const worker = new DatabaseWorker();
-expose(worker);
-
-// SharedWorker support
+// A dedicated Worker talks over its global scope; a SharedWorker's scope has
+// no `postMessage`, and talks over one port per connecting tab instead.
+if (typeof (self as { postMessage?: unknown }).postMessage === 'function') {
+	expose(worker, self as unknown as RpcEndpoint);
+}
 self.addEventListener('connect', (event) => {
 	const port = (event as MessageEvent)?.ports?.[0];
 	if (port) expose(worker, port);

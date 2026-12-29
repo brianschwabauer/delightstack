@@ -256,7 +256,7 @@ export class SqlDatabase<Env = unknown> extends DurableObject<Env> {
 	 */
 	exec<Row extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
 		sql_statement: string,
-		...bindings: any[]
+		...bindings: unknown[]
 	): Row[] {
 		return this.ctx.storage.sql.exec(sql_statement, ...bindings).toArray() as Row[];
 	}
@@ -363,7 +363,7 @@ export class SqlDatabase<Env = unknown> extends DurableObject<Env> {
 		for (let count = 0; count <= MAX_EXPLAIN_BINDINGS; count++) {
 			try {
 				this.ctx.storage.sql
-					.exec(`EXPLAIN ${sql_statement}`, ...new Array(count).fill(null))
+					.exec(`EXPLAIN ${sql_statement}`, ...Array.from({ length: count }, () => null))
 					.toArray();
 				return;
 			} catch (error) {

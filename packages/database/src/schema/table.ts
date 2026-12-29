@@ -34,6 +34,12 @@ import type {
 	StorageType,
 } from './field-types.js';
 import { DatabaseGenerator, type FieldGenerator } from './generators.js';
+import { whereContext } from '../search/server/engine.js';
+import { MAX_TABLE_COLUMNS, planGeneratedColumns } from '../search/server/sql_where.js';
+import {
+	buildServerSearchTable,
+	type SearchTableSource,
+} from '../search/server/table_config.js';
 
 /**
  * TODO:
@@ -180,7 +186,7 @@ function recursivelyBuildSearchSchema(
 	if (subfield.type === 'object') {
 		const child = Object.entries(subfield.properties).reduce(
 			(acc, [childFieldName, childFieldDef]) => {
-				const childField = (childFieldDef as any)?.['_'] as DatabaseField;
+				const childField = childFieldDef?._ as DatabaseField;
 				if (!childField) return acc;
 				const childSchema = recursivelyBuildSearchSchema(
 					childField,
@@ -372,13 +378,13 @@ function recursivelyBuildFormFieldProps(
 	inherited: {
 		optional?: boolean;
 		readonly?: boolean;
-		array?: ArrayField<any>;
+		array?: ArrayField<FieldGenerator>;
 	},
 	form_field: Record<string, GenericFormFieldProps>,
 ): void {
 	if (subfield.type === 'object') {
 		for (const [childFieldName, childFieldDef] of Object.entries(subfield.properties)) {
-			const childField = (childFieldDef as any)?.['_'] as DatabaseField;
+			const childField = childFieldDef?._ as DatabaseField;
 			if (!childField) continue;
 			recursivelyBuildFormFieldProps(
 				childField,
@@ -423,8 +429,8 @@ function recursivelyBuildFormFieldProps(
 	const flag_field: DatabaseField = inherited.array ?? subfield;
 	const is_multiple = !!inherited.array;
 	const label: string =
-		('label' in flag_field && (flag_field as any).label) || humanizeFieldName(path);
-	const has_default = 'has_default' in flag_field && !!(flag_field as any).has_default;
+		('label' in flag_field && (flag_field.label as string)) || humanizeFieldName(path);
+	const has_default = 'has_default' in flag_field && !!flag_field.has_default;
 	const required =
 		!inherited.optional &&
 		!('optional' in flag_field && flag_field.optional) &&
@@ -458,9 +464,9 @@ function recursivelyBuildFormFieldProps(
 		required,
 		label,
 		placeholder:
-			'placeholder' in flag_field ? (flag_field as any).placeholder : undefined,
+			'placeholder' in flag_field ? (flag_field.placeholder as string) : undefined,
 		description:
-			'description' in flag_field ? (flag_field as any).description : undefined,
+			'description' in flag_field ? (flag_field.description as string) : undefined,
 		parse: (value) => {
 			// Treat empty input ('', null, undefined, empty array) as "not provided"
 			const is_empty =
@@ -567,24 +573,23 @@ function recursivelyBuildFormFieldProps(
  */
 function recursivelyParseField(
 	field: DatabaseField,
-	value: any,
+	value: unknown,
 	path: string[],
 	issues: Array<{ path: string[]; message: string }>,
-): any {
+): unknown {
 	// Lazy: only issue messages need the label, so don't compute it per field per row
 	function label(): string {
-		if ('label' in field && (field as any).label) return (field as any).label;
-		if ('placeholder' in field && (field as any).placeholder)
-			return (field as any).placeholder;
+		if ('label' in field && field.label) return field.label as string;
+		if ('placeholder' in field && field.placeholder) return field.placeholder as string;
 		return path.join('.');
 	}
 	if (value === undefined || value === null) {
 		// Apply .default() declared on the field — the validator fills it in for
 		// `undefined` input (an explicit null is an intentional clear and does
 		// NOT receive the default)
-		if (value === undefined && 'schema' in field && (field as any).schema) {
+		if (value === undefined && 'schema' in field && field.schema) {
 			try {
-				const result = (field as any).schema.safeParse(undefined);
+				const result = field.schema.safeParse(undefined);
 				if (result?.success && result.data !== undefined) return result.data;
 			} catch {
 				// fall through to the required-field check
@@ -608,11 +613,11 @@ function recursivelyParseField(
 			});
 			return;
 		}
-		const parsedObject: any = {};
+		const parsedObject: Record<string, unknown> = {};
 		for (const [childFieldName, childFieldDef] of Object.entries(field.properties)) {
-			const childField = (childFieldDef as any)?.['_'] as DatabaseField;
+			const childField = childFieldDef?._ as DatabaseField;
 			if (!childField) continue;
-			const childValue = value[childFieldName];
+			const childValue = (value as Record<string, unknown>)[childFieldName];
 			parsedObject[childFieldName] = recursivelyParseField(
 				childField,
 				childValue,
@@ -821,9 +826,11 @@ export namespace Database {
 		PrimaryKeyColumn extends keyof Table['_'] = {
 			[Key in keyof Table['_']]: IsPrimaryKey<Table['_'][Key]> extends true ? Key : never;
 		}[keyof Table['_']],
-	> = Partial<IndexedDocument<IndexSchemaConfig>> & {
-		[Key in PrimaryKeyColumn]: string;
-	} & (true extends HasPrimaryKeyField<Table['_']> ? {} : { id: string }) & {
+	> = Partial<IndexedDocument<IndexSchemaConfig>> &
+		// For a table typed only as `Table` the key is any `string`, and mapping
+		// that would say every field is a string, which no real table satisfies
+		(string extends PrimaryKeyColumn ? {} : { [Key in PrimaryKeyColumn]: string }) &
+		(true extends HasPrimaryKeyField<Table['_']> ? {} : { id: string }) & {
 			created_at: number;
 			updated_at: number;
 		} & CarriedEntity<Table> &
@@ -1152,7 +1159,7 @@ export namespace Database {
 		 * Parses & validates the given data against the table's shape
 		 * @throws an error if the data is invalid
 		 */
-		parse(data: any): Entity<{ readonly _: TableConfig }>;
+		parse(data: unknown): Entity<{ readonly _: TableConfig }>;
 
 		/** Converts the given entity data to a sparse search entity used by the search index */
 		toSparse(
@@ -1300,8 +1307,8 @@ export namespace Database {
 	export interface Table {
 		readonly _: Record<string, FieldGenerator>;
 		name: string;
-		parse(data: any): Record<string, unknown>;
-		toSparse(data: any): Record<string, unknown>;
+		parse(data: unknown): Record<string, unknown>;
+		toSparse(data: Record<string, unknown>): Record<string, unknown>;
 		form: {
 			field: Record<string, GenericFormFieldProps>;
 			schema: FormStandardSchema;
@@ -1466,10 +1473,10 @@ export namespace Database {
 
 		// Auto-inject 'id' primary key if none is defined
 		const has_explicit_primary_key = Object.values(table_config).some(
-			(f: any) => f?.['_']?.type === 'primary_key',
+			(f: FieldGenerator) => f?._?.type === 'primary_key',
 		);
 		if (!has_explicit_primary_key) {
-			(table_config as any)['id'] = generator.primaryKey();
+			(table_config as Record<string, FieldGenerator>)['id'] = generator.primaryKey();
 		}
 
 		// Collect primary key, indexable fields, etc.
@@ -1505,7 +1512,7 @@ export namespace Database {
 
 			// Derived fields: search-only, skip SQLite column/indexes/form but build the search schema
 			// derived() always marks the field as searchable
-			if ('derived' in field && (field as any).derived) {
+			if ('derived' in field && field.derived) {
 				searchable_fields.push(fieldName);
 				if ('sortable' in field && field.sortable) {
 					sortable_fields.push(fieldName);
@@ -1517,7 +1524,8 @@ export namespace Database {
 				else if (field.type === 'enum') derived_type = 'enum';
 				if (derived_type) index_schema[fieldName] = derived_type as SearchableType;
 				// Store FK dependency metadata for cross-table derived fields
-				const fk_deps = (field as any).derived_foreign_keys;
+				const fk_deps = (field as { derived_foreign_keys?: unknown })
+					.derived_foreign_keys;
 				if (Array.isArray(fk_deps) && fk_deps.length > 0) {
 					derived_fields[fieldName] = { foreign_keys: fk_deps };
 				}
@@ -1771,7 +1779,7 @@ export namespace Database {
 		// Non-derived fields for parse() — derived fields are computed in
 		// toSparse(), not stored
 		const parse_fields: Array<[string, DatabaseField]> = Object.entries(table_config)
-			.filter(([, fieldDef]) => !(fieldDef as any)['_'].derived)
+			.filter(([, fieldDef]) => !fieldDef._.derived)
 			.map(([fieldName, fieldDef]) => [fieldName, fieldDef['_'] as DatabaseField]);
 
 		// Searchable paths, pre-split; FK-derived fields are excluded up front —
@@ -1792,7 +1800,11 @@ export namespace Database {
 		// and are computed in db.server.ts); empty for most tables
 		const same_table_derived: Array<[string, (data: unknown) => unknown]> = [];
 		for (const [fieldName, fieldDef] of Object.entries(table_config)) {
-			const field = (fieldDef as any)['_'];
+			const field: {
+				derived?: boolean;
+				derived_fn?: (data: unknown) => unknown;
+				derived_foreign_keys?: string[];
+			} = fieldDef._;
 			if (!field.derived || typeof field.derived_fn !== 'function') continue;
 			if (
 				Array.isArray(field.derived_foreign_keys) &&
@@ -1807,8 +1819,10 @@ export namespace Database {
 		 * The parse function to validate data against the table schema
 		 * @throws a DelightError (status 400, with an `issues` array) if the data is invalid
 		 */
-		function parse(data: any): InstanceEntity {
-			const parsedData = {} as any;
+		function parse(unsafe_data: unknown): InstanceEntity {
+			// Not narrowed: a non-object input fails here exactly as it always has
+			const data = unsafe_data as Record<string, unknown>;
+			const parsedData: Record<string, unknown> = {};
 			const issues: Array<{ path: string[]; message: string }> = [];
 			for (const [fieldName, field] of parse_fields) {
 				parsedData[fieldName] = recursivelyParseField(
@@ -1838,9 +1852,9 @@ export namespace Database {
 		 * This only includes the fields defined as 'searchable' in the table schema.
 		 */
 		function toSparse(data: InstanceEntity): InstanceSearchEntity {
-			const root = {} as any;
+			const root: Record<string, unknown> = {};
 			for (const field_path of sparse_paths) {
-				let current = data;
+				let current: unknown = data;
 				let sparse_data = root;
 				for (let i = 0; i < field_path.length; i++) {
 					if (current === undefined || current === null) break;
@@ -1849,14 +1863,14 @@ export namespace Database {
 						// Only materialize the key when a real value exists: an explicit
 						// `field: undefined` is absence, not a value, and the index must
 						// not carry a key for it.
-						const value = (current as any)[field];
+						const value = (current as Record<string, unknown>)[field];
 						if (value !== undefined && value !== null) sparse_data[field] = value;
 					} else {
 						if (!(field in sparse_data)) {
 							sparse_data[field] = {};
 						}
-						sparse_data = sparse_data[field];
-						current = (current as any)[field];
+						sparse_data = sparse_data[field] as Record<string, unknown>;
+						current = (current as Record<string, unknown>)[field];
 					}
 				}
 			}
@@ -1877,7 +1891,7 @@ export namespace Database {
 			}
 
 			// Always include timestamps for sorting/filtering, coercing to epoch if needed
-			const entity = data as any;
+			const entity = data as Record<string, unknown>;
 			if (entity.updated_at !== undefined) root.updated_at = toEpoch(entity.updated_at);
 			if (entity.created_at !== undefined) root.created_at = toEpoch(entity.created_at);
 
@@ -1913,7 +1927,7 @@ export namespace Database {
 			},
 		};
 
-		return {
+		const instance = {
 			_: table_config,
 			name: tableName,
 			parse,
@@ -1945,6 +1959,29 @@ export namespace Database {
 				schema: form_schema,
 			},
 		} as unknown as Instance;
+
+		// Durable Object SQLite caps a table at 100 columns. Over it, the table
+		// can't be created or its search columns added, and that fails inside
+		// the Durable Object on every wake instead of here.
+		const generated_columns = planGeneratedColumns(
+			whereContext(
+				buildServerSearchTable(tableName, instance as unknown as SearchTableSource),
+			),
+		).length;
+		// + `json` and the write marker `_w`, which the server adds to every table
+		const real_columns = Object.keys(table_definition).length + 2;
+		if (real_columns + generated_columns > MAX_TABLE_COLUMNS) {
+			throw new DelightError({
+				message:
+					`Table '${tableName}' would need ${real_columns + generated_columns} columns ` +
+					`(${real_columns} real + ${generated_columns} generated search columns), but SQLite ` +
+					`in Durable Objects caps a table at ${MAX_TABLE_COLUMNS}. Reduce the fields, the ` +
+					`searchable/sortable child paths, geopoint fields (2 columns each) or derived fields.`,
+				status: 400,
+				code: 'table_column_limit_exceeded',
+			});
+		}
+		return instance;
 	}
 }
 

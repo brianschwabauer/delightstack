@@ -718,7 +718,9 @@ export class OrgDatabaseServer extends DatabaseServer<typeof tables> {
 }
 ```
 
-`registerAlarm(name, handler)` adds a named handler to the base `alarm()`. Only override `alarm()` when you need full control — the override then owns calling the registered handlers.
+`registerAlarm(name, handler)` adds a named handler to the base `alarm()`. A subclass that overrides `alarm()` must call `super.alarm()`: it runs the registered handlers and tells `armAlarm` that the alarm it armed has fired.
+
+`armAlarm(at)` asks the one alarm a Durable Object has for a wake at `at`. It never moves a pending alarm later, and calls run one at a time, so subsystems sharing the alarm can't push back each other's times. A time the instance armed itself counts as pending until the alarm fires, even once it has passed, so a "now" isn't replaced by a later target a moment after. Every alarm the database and its integrations arm goes through it; a handler of your own should re-arm with `armAlarm` too, never `ctx.storage.setAlarm`.
 
 ### Auto-embedding (`embedFrom`)
 
@@ -817,7 +819,7 @@ const post = await db.get('post', id);
 await db.update('post', id, data, { expected: { rev: post.rev } });
 ```
 
-The trailing `options` is `WriteOptions` — currently just `{ actor }`, threaded into the [change log](#change-log--history). `transaction()`, `batch()` and `revert()` take the same trailing argument. See [Actor attribution](#actor-attribution).
+The trailing `options` is `WriteOptions`: `actor` and `operation`, threaded into the [change log](#change-log--history) (see [Actor attribution](#actor-attribution)), and `op_id`, which makes the write idempotent (see [Idempotent writes](#idempotent-writes-op_id)). `create()` also takes `preserve_id` (keep a string primary key supplied in the data, as an offline create needs) and `update()` takes `expected` (above). `transaction()`, `batch()` and `revert()` take the same trailing argument.
 
 ### Search & List
 
@@ -1093,7 +1095,7 @@ const report = await stub.schemaReport();
 //   pending_changes: 0, failed_changes: [], json_columns_pending: [], database_size: 3350528 }
 ```
 
-Drift kinds: `missing_table`, `missing_column`, `extra_column`, `nullability`, `type`, `unique`, `missing_index`, `index_failed` (with the error). Each says which migration step fixes it. Cheap; call it on every tenant after a deploy.
+Drift kinds: `missing_table`, `missing_column`, `extra_column`, `nullability`, `type`, `unique`, `missing_index`, `index_failed` (with the error), `search_columns_failed` (the generated search columns could not be added, with the error; filters and sorts on those paths fail until it is fixed). Each says which migration step fixes it. Cheap; call it on every tenant after a deploy.
 
 ### SqlDatabase (no declared schema)
 
@@ -1334,7 +1336,7 @@ An operation of more than 5,000 changes throws `413` / `operation_too_large`: th
 
 A `change_log_retention` handler is registered on the Durable Object's alarm at boot and re-arms itself daily. Each invocation deletes up to 1,000 rows per history-enabled table older than that table's `history_retention_days`; when a sweep fills its batch the alarm re-arms immediately rather than waiting a day, so a large backlog drains without ever exceeding the DO's CPU limit. A table with `history_retention_days: 0` is skipped entirely.
 
-The sweeper never pushes an existing earlier alarm later — alarms are a single slot shared by every registered handler, so it reads the current alarm first and leaves it alone when it already fires sooner.
+The sweeper never pushes an existing earlier alarm later — alarms are a single slot shared by every registered handler, so it arms through `armAlarm()`, which leaves the alarm alone when it already fires sooner.
 
 ### Actor attribution
 
@@ -1458,7 +1460,7 @@ Options:
 - **`tables`** — the table map; a CRUD route is generated at `/api/${entity}` for each key.
 - **`hooks`** — per-entity lifecycle hooks, keyed by entity name.
 - **`version_fields`** — the field that says which version of a row this is, per entity: `{ document: 'rev' }`. See [Refusing a stale update](#refusing-a-stale-update).
-- **`requireAuth`** — defaults to **`true`**: create/update/delete (and the sync endpoint) are rejected with a **401** unless `event.locals.session` is set. If you are not using `@delightstack/auth` (or your session lives elsewhere), pass `requireAuth: false` or you will get surprise 401s on every write. Read operations are unaffected — guard them via `beforeGet`/`beforeList`.
+- **`requireAuth`** — defaults to **`true`**: every route (list, get, create, update, delete) and the sync endpoint answers a **401** unless `event.locals.session` is set, before any hook runs. A list with `?sparse=false` returns whole rows, so reads are not public by default. If you are not using `@delightstack/auth` (or your session lives elsewhere), pass `requireAuth: false` or you will get surprise 401s on every request; with it off, reads are public and writes need their own checks in `beforeCreate`/`beforeUpdate`/`beforeDelete`.
 - **`sync`** — **defaults to `true`**, exposing `POST /api/sync` (the client's sync, backfill, and local search depend on it). Pass `false` to disable, or `{ path?, beforeSync? }` to customize the path / add per-user authorization. **Security note:** the sync endpoint returns the sparse (searchable) fields of ALL entities — row-level restrictions in `beforeList` hooks do NOT apply to it. `requireAuth` gates it behind a session; for entities with per-user visibility use `beforeSync` or opt them out of syncing with `search_mode: 'server'`.
 
 ### Route Mapping
@@ -1476,7 +1478,7 @@ Any other method returns `405`. URLs that don't match any route pass through to 
 
 ### Lifecycle Hooks
 
-All hooks receive the SvelteKit `RequestEvent` as `event`. **Before hooks** can throw to reject and can return modified data; **after hooks** are for side effects.
+All hooks receive the SvelteKit `RequestEvent` as `event`. **Before hooks** can throw to reject and can return modified data; **after hooks** are for side effects. An after hook runs once the write is committed, so an error it throws is logged with `console.error` and the client still gets the committed result: otherwise its outbox would retry a write that already happened.
 
 | Hook           | Context Properties                | Notes                                                                        |
 | -------------- | --------------------------------- | ---------------------------------------------------------------------------- |
@@ -1588,7 +1590,7 @@ The client package provides a reactive, type-safe API client for the browser. It
 │  ├─ list(type, query) → ListHandle     (reactive list)    │
 │  └─ create/update/delete/applyLocalPatch/uploadImage      │
 │           │                                               │
-│           │ comlink proxy                                 │
+│           │ worker RPC (MessagePort)                      │
 │           ▼                                               │
 │  SharedWorker (prod) / Worker (dev)                       │
 │  ┌────────────────────────────────────────────────────┐   │
@@ -1646,7 +1648,8 @@ export const load = async ({ fetch }) => {
 		dev: import.meta.env.DEV,
 
 		// Hooks for external integration — @delightstack/websocket supplies all
-		// three (onEntityChange, onSubscribe, isLive) via ws.databaseHooks()
+		// four (onEntityChange, onSubscribe, isLive, onReconnect) via
+		// ws.databaseHooks()
 		hooks: ws.databaseHooks(),
 	});
 
@@ -1837,6 +1840,14 @@ const posts = db.list('post', { term: 'hello', limit: 20 });
 // One handle per call site (never shared).
 const results = $derived(db.list('place', () => ({ term, limit: 20 })));
 ```
+
+A third argument takes options. `debounce` is how long, in ms, a changed query waits for its inputs to settle before it re-runs: the default (150) coalesces typing into one search, and `0` answers every change at once — right for a query keyed by an id the user steps through (a thread or record viewer):
+
+```typescript
+const thread = db.list('message', () => ({ where: { thread_id } }), { debounce: 0 });
+```
+
+A static query's handle is shared, so the options of the call that created it apply.
 
 > **Sparse results.** Search documents only contain fields declared `searchable` (typed `Database.SearchEntity<T>`, not `Database.Entity<T>`), and synced documents never include vector fields. When you need the full entity, use `db.get(type, hit.id)` — or query with `sparse: false`, which routes to the server automatically (only the server has the full rows; combining it with `source: 'client'` is an error, same as `vector`).
 
@@ -2054,8 +2065,8 @@ await ws.connect(org_id, { query: { org: org_id } });
 | --------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
 | `status`  | `DatabaseStatus` | Lifecycle: `'idle'` (SSR / before `init()`) → `'initializing'` → `'ready'` (or `'error'` when `init()` failed) → `'signed_out'` |
 | `error`   | `unknown`        | Why the last `init()` failed, while `status === 'error'`                                              |
-| `syncing` | `boolean`        | Whether the initial background sync is in progress (the client is already usable while it runs)       |
-| `synced`  | `boolean`        | Whether the initial sync has completed (local search answers from a fully mirrored index)             |
+| `syncing` | `boolean`        | Whether a background sync is running: the boot sync, or a catch-up on reconnect, on coming back online or to the foreground (the client is usable while it runs) |
+| `synced`  | `boolean`        | Turns `true` once a background sync has caught every client-mode entity up with the server (a table deferred by `max_synced_docs` counts once the server has answered its probe). A sync that failed, stopped at its page cap, or was skipped because another tab was syncing leaves it unchanged; the boot sync of `init()` is then retried once, 5 seconds later. `setScope()`, `signOut()` and `destroy()` reset it to `false` |
 | `pending_count` | `number`   | Queued mutations not yet accepted by the server (`offline: true` only)                                |
 | `failed`  | `FailedOperation[]` | Mutations the server rejected, awaiting `retryFailed` / `discardFailed`                          |
 | `sync_state` | `SyncState`   | `'synced'` \| `'syncing'` \| `'offline'` \| `'unauthorized'` \| `'error'` — the whole sync UI in one value |
@@ -2175,35 +2186,52 @@ The root entry never drags server code into a client or worker bundle: the Svelt
 | Export                                        | Description                                                                 |
 | --------------------------------------------- | --------------------------------------------------------------------------- |
 | `createDatabaseHandle`                        | SvelteKit Handle factory for auto-generated CRUD + sync routes              |
-| `DatabaseHandleOptions`, `DatabaseRouteHooks` | Types for the handler config and per-entity hooks                           |
-| `DatabaseServer`, `DatabaseStub`, sync/transaction types *(types)* | Same type-only exports as the root entry             |
+| `OP_ID_HEADER`                                | `'Operation-ID'`, the request header that makes a mutation idempotent (see [Idempotent writes](#idempotent-writes-op_id)) |
+| `DatabaseHandleOptions`, `DatabaseRouteHooks` *(types)* | The handler config and per-entity hooks                           |
+| `BeforeCreateContext`, `BeforeUpdateContext`, `BeforeDeleteContext`, `BeforeGetContext`, `BeforeListContext`, `BeforeSyncContext`, `AfterWriteContext`, `AfterDeleteContext` *(types)* | What each [lifecycle hook](#lifecycle-hooks) receives |
+| `schemaSql`                                   | The exact DDL the server creates for a table map (see [Raw SQL](#raw-sql))  |
+| `DatabaseBroadcast`, `DatabaseBroadcastChange`, `DatabaseClientHooks`, `DatabaseEntityChange` *(types)* | The database ↔ websocket contract |
+| `DatabaseServer`, `DatabaseStub`, `DatabaseSyncRequest`, `DatabaseSyncResponse`, `DatabaseServerTransaction`, `DatabaseServerTransactionResult`, `DatabaseEmbedder`, `DatabaseServerOptions` *(types)* | The DO class type and its shapes; the value is in `/worker` |
+| `SchemaReport`, `SchemaDrift`, `SearchReport`, `SearchFieldReport` *(types)* | What `schemaReport()` and `searchReport()` return |
+| `SqlDatabase`, `ExecStatement`, `Migration`, `MigrationContext`, `MigrationStatus`, `MigrationCheck` *(types)* | The schema-less SQL class type and the [migration](#migrations) shapes |
 
 ### `@delightstack/database/worker`
 
 | Export                                        | Description                                                                    |
 | --------------------------------------------- | ------------------------------------------------------------------------------ |
 | `DatabaseServer`                              | The Durable Object class (value). Imports `cloudflare:workers` — only import this from your Worker entry point. |
+| `SqlDatabase`                                 | A Durable Object base class for raw SQL with migrations and no declared schema (see [SqlDatabase](#sqldatabase-no-declared-schema)) |
 | `scoped`                                      | `scoped(db, actor, operation?)` → an actor-attributed (and optionally grouped) write handle (see [Actor attribution](#actor-attribution)) |
 | `DEFAULT_ACTOR`                               | The actor recorded for an unattributed write — `'system'`                      |
-| `ScopedDatabase`, `WriteOptions` *(types)*    | The scoped write surface and the trailing `{ actor, operation }` option            |
-| `UpdateOptions` *(type)*                      | `WriteOptions` plus `expected`, for `update()`                                      |
+| `schemaSql`                                   | The exact DDL the server creates for a table map (see [Raw SQL](#raw-sql))     |
+| `ScopedDatabase`, `WriteOptions` *(types)*    | The scoped write surface and the trailing `{ actor, operation, op_id }` option |
+| `CreateOptions`, `UpdateOptions` *(types)*    | `WriteOptions` plus `preserve_id` for `create()`, plus `expected` for `update()` |
+| `OperationKind`, `AppliedOperation` *(types)* | What `appliedOperation(op_id)` returns for a recorded [idempotent write](#idempotent-writes-op_id) |
 | `ChangeLogEntry`, `HistoryOptions`, `ChangesSinceOptions`, `OperationChangesOptions` *(types)* | The [change log](#change-log--history) read API's shapes |
 | `PendingFileDeletion`, `PendingFileDeletionsOptions` *(types)* | The [file deletion queue](#file-deletion-queue)'s shapes       |
 | `DatabaseSyncRequest`, `DatabaseSyncResponse`, `DatabaseServerTransaction`, `DatabaseServerTransactionResult` *(types)* | Sync and transaction shapes |
+| `DatabaseEmbedder`, `DatabaseServerOptions` *(types)* | The [auto-embedding](#auto-embedding-embedfrom) embedder and the constructor options |
+| `SchemaReport`, `SchemaDrift`, `SearchReport`, `SearchFieldReport` *(types)* | What `schemaReport()` and `searchReport()` return |
+| `ExecStatement`, `Migration`, `MigrationContext`, `MigrationStatus`, `MigrationCheck`, `SqlDatabaseOptions` *(types)* | Raw SQL and [migration](#migrations) shapes |
 
 ### `@delightstack/database/client` (Svelte 5 only)
 
-| Export                 | Description                                                            |
-| ---------------------- | ---------------------------------------------------------------------- |
-| `DatabaseClient`       | Main client class — handles, CRUD, sync, routing, lifecycle            |
-| `EntityHandle`         | Reactive single-entity read handle (returned by `db.get`)              |
-| `EntityState`          | Reactive per-entity edit wrapper (returned by `db.entity`)             |
-| `ListHandle`           | Reactive list/search handle (returned by `db.list`)                    |
-| `DatabaseClientConfig` | Type for the `DatabaseClient` constructor config                       |
-| `SearchHit`            | Type for a single search result hit                                    |
-| `SearchResult`         | Type for a one-shot `.load()` result (`hits`, `items`, `count`, `mode`) |
-| `CreateInput`, `UpdatePatch` | Types of `db.create()` data (defaulted fields optional) and `db.update()` patches (deep partial, no managed or readonly fields) |
-| `ListQueryInit`        | Type for the `db.list` query argument (object or reactive function)    |
-| `HandleStatus`         | `'loading' \| 'refreshing' \| 'ready' \| 'error'`                      |
-| `SearchQueryInput`, `ValidSearchQuery`, `encodeSearchQuery`, `decodeSearchQuery` | Query codec re-exports         |
-| `WorkerSearchResult`   | Type for raw search results from the worker                            |
+| Export | Description |
+| ------ | ----------- |
+| `DatabaseClient` | Main client class: handles, CRUD, sync, routing, lifecycle |
+| `EntityState` | Reactive per-entity edit wrapper (returned by `db.entity`) |
+| `EntityHandle` | Reactive single-entity read handle (returned by `db.get`) |
+| `ListHandle` | Reactive list/search handle (returned by `db.list`) |
+| `DatabaseClientConfig` *(type)* | The `DatabaseClient` constructor config |
+| `SearchHit` *(type)* | A single search result hit |
+| `SearchResult` *(type)* | A one-shot `.load()` result (`hits`, `items`, `count`, `mode`) |
+| `ListQueryInit` *(type)* | The `db.list` query argument (object or reactive function) |
+| `ListDocument` *(type)* | The document shape a query yields: the full entity for a literal `sparse: false`, the sparse projection otherwise |
+| `HandleStatus` *(type)* | `'loading' \| 'refreshing' \| 'ready' \| 'error'` |
+| `DatabaseStatus` *(type)* | `db.status`: `'idle' \| 'initializing' \| 'ready' \| 'error' \| 'signed_out'` |
+| `ListOptions` *(type)* | The third `db.list` argument (`{ debounce }`) |
+| `CreateInput`, `UpdatePatch` *(types)* | `db.create()` data (defaulted fields optional) and `db.update()` patches (deep partial, no managed or readonly fields) |
+| `WorkerSearchResult` *(type)* | Raw search results from the worker |
+| `FailedOperation`, `FailureReason`, `OutboxOperation`, `OutboxSnapshot`, `SyncState` *(types)* | The [offline outbox](#offline-writes-the-durable-outbox)'s shapes |
+| `DatabaseClientHooks`, `DatabaseEntityChange` *(types)* | The `hooks` config and the change event it carries |
+| `SearchQueryInput`, `ValidSearchQuery` *(types)*, `encodeSearchQuery`, `decodeSearchQuery` | Query codec re-exports |

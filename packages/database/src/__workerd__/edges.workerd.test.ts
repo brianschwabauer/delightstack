@@ -435,7 +435,7 @@ describe('the raw-write catch-up', () => {
 			} finally {
 				(sql as { exec: unknown }).exec = original;
 			}
-			expect(statements.some((q) => /^UPDATE "person"/.test(q))).toBe(false);
+			expect(statements.some((q) => q.startsWith('UPDATE "person"'))).toBe(false);
 			expect(server.get('person', person.id as string)!.name).toBe('Anne');
 		});
 	});

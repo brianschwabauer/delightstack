@@ -21,8 +21,6 @@ vi.mock('cloudflare:workers', () => {
 	return { DurableObject };
 });
 
-vi.mock('comlink', () => ({ expose: vi.fn() }));
-
 // ── Reading the worker's IndexedDB from the outside ─────────────────────────
 
 /** Unique database names, so no two tests can ever share state. */
@@ -314,6 +312,110 @@ describe('DatabaseWorker.sync() against a real DatabaseServer', () => {
 		expect((await worker.list('item', { limit: 1 })).mode).toBe('client');
 	});
 
+	it('sync() reports caught_up only for a run that finished every entity', async () => {
+		const server = await createTestServer();
+		for (let i = 0; i < 52; i++) {
+			vi.setSystemTime(T0 + i * 1000);
+			server.create('item', { name: `item ${i}` });
+		}
+		let mode: 'network' | 'status' | 'ok' = 'network';
+		const bridge = bridgeFetchToServer(server, { page_limit: 1 });
+		vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+			if (mode === 'network') throw new TypeError('Failed to fetch');
+			if (mode === 'status') return new Response('{}', { status: 500 });
+			return bridge(input, init);
+		});
+		const worker = await createWorker();
+
+		expect(await worker.sync()).toEqual({ caught_up: false });
+		mode = 'status';
+		expect(await worker.sync()).toEqual({ caught_up: false });
+
+		// One row per page: 52 pages are past the 50-page cap of one run.
+		mode = 'ok';
+		expect(await worker.sync()).toEqual({ caught_up: false });
+		// Another tab holds the sync: this run is skipped.
+		let release_lock: () => void = () => {};
+		const held = new Promise<void>((resolve) => {
+			release_lock = resolve;
+		});
+		let lock_released: Promise<unknown> = Promise.resolve();
+		await new Promise<void>((resolve) => {
+			lock_released = navigator.locks.request(`delight-db-sync-${db_name}`, () => {
+				resolve();
+				return held;
+			});
+		});
+		expect(await worker.sync()).toEqual({ caught_up: false });
+		release_lock();
+		await lock_released;
+
+		expect(await worker.sync()).toEqual({ caught_up: true });
+		expect(await indexedIds('item')).toHaveLength(52);
+	});
+
+	it('a sync() asking for more than the run in flight runs after it, and answers for itself', async () => {
+		const tagTable = Database.table('tag', (s) => ({
+			id: s.primaryKey(),
+			name: s.string().searchable(),
+		}));
+		const { DatabaseServer } = await import('../server/db.server.js');
+		const state = createDurableObjectState();
+		open_states.push(state);
+		const server = new DatabaseServer(
+			{
+				item: itemTable as unknown as Database.Table,
+				tag: tagTable as unknown as Database.Table,
+			},
+			() => undefined,
+			state.ctx as any,
+			{ DEV: true } as any,
+		);
+		server.create('item', { name: 'an item' });
+		server.create('tag', { name: 'a tag' });
+		const bridge = bridgeFetchToServer(server);
+		let open: () => void = () => {};
+		const first_request = new Promise<void>((resolve) => {
+			open = resolve;
+		});
+		const requested: string[][] = [];
+		vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+			const body = init?.body ? JSON.parse(String(init.body)) : {};
+			requested.push(Object.keys(body.entity ?? {}).sort());
+			if (requested.length === 1) await first_request;
+			return bridge(input, init);
+		});
+		(globalThis as any).self = { addEventListener: vi.fn() };
+		const { DatabaseWorker } = await import('./database.worker.js');
+		const worker = new DatabaseWorker();
+		await worker.init({
+			tables: {
+				item: { index_schema: itemTable.config.index_schema as never, primary_key: 'id' },
+				tag: { index_schema: tagTable.config.index_schema as never, primary_key: 'id' },
+			},
+			db_name,
+		});
+
+		// A one-type run (a dropped index write's recovery) is in flight...
+		const narrow = worker.sync(['item']);
+		await vi.waitFor(() => expect(requested).toHaveLength(1));
+		// ...when the client asks for everything.
+		const full = worker.sync();
+		open();
+		expect(await narrow).toEqual({ caught_up: true });
+		expect(await full).toEqual({ caught_up: true });
+		expect(requested[0]).toEqual(['item']);
+		expect(requested.some((types) => types.includes('tag'))).toBe(true);
+		expect(await indexedIds('tag')).toHaveLength(1);
+
+		// One that asks for no more than the run in flight shares it.
+		const before = requested.length;
+		const [a, b] = await Promise.all([worker.sync(), worker.sync(['tag'])]);
+		expect(a).toEqual({ caught_up: true });
+		expect(b).toEqual({ caught_up: true });
+		expect(requested.length - before).toBe(1);
+	});
+
 	it('a sync interrupted mid-backfill survives a worker reload without losing documents', async () => {
 		const server = await createTestServer();
 		const ids: string[] = [];
@@ -407,5 +509,124 @@ describe('DatabaseWorker.sync() against a real DatabaseServer', () => {
 		const result = await worker.list('item', { limit: 100 });
 		expect(result.count).toBe(10); // 9 originals + the late arrival
 		expect(result.mode).toBe('client'); // backfill reported complete
+	});
+});
+
+describe('the dead-tab sweep', () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		vi.setSystemTime(T0);
+		database_counter += 1;
+		db_name = `worker-test-${database_counter}`;
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	});
+
+	/** A synced worker, and a way to run its sweep now instead of in 60s. */
+	async function sweepableWorker() {
+		const server = await createTestServer();
+		server.create('item', { name: 'only item' });
+		vi.stubGlobal('fetch', bridgeFetchToServer(server));
+		const intervals = vi.spyOn(globalThis, 'setInterval');
+		const worker = await createWorker();
+		await worker.sync();
+		const subscribe = (ping: () => unknown, client_id?: string) =>
+			worker.subscribe('item', { limit: 10 }, () => {}, 0, ping, client_id);
+		const sweep = () => {
+			const tick = intervals.mock.calls.at(-1)?.[0] as () => void;
+			tick();
+		};
+		/** Whether the worker still knows the subscription (asks with an update). */
+		const known = (id: string) => worker.updateSubscription(id, { limit: 10 });
+		return { worker, subscribe, sweep, known };
+	}
+
+	const never = () => new Promise<never>(() => {});
+
+	it('keeps a paused tab whose lock is held, and drops one whose lock is gone', async () => {
+		const { subscribe, sweep, known } = await sweepableWorker();
+		const alive = `client-alive-${database_counter}`;
+		let release: () => void = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await new Promise<void>((resolve) => {
+			void navigator.locks.request(alive, () => {
+				resolve();
+				return held;
+			});
+		});
+
+		// Its ping never settles (an open `confirm()`), but its lock is held.
+		const paused = await subscribe(never, alive);
+		// It answers pings, but the lock it named is gone (the tab closed).
+		const closed = await subscribe(async () => true, `client-gone-${database_counter}`);
+
+		sweep();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(await known(paused)).toBe(true);
+		expect(await known(closed)).toBe(false);
+		release();
+	});
+
+	it('without Web Locks, one sweep drops only a listener whose ping rejects', async () => {
+		vi.stubGlobal('navigator', {});
+		const { subscribe, sweep, known } = await sweepableWorker();
+		const paused = await subscribe(never);
+		const answering = await subscribe(async () => true);
+		const released = await subscribe(async () => {
+			throw new Error('The callback was released');
+		});
+
+		vi.useRealTimers();
+		vi.useFakeTimers({ toFake: ['Date', 'setTimeout'] });
+		sweep();
+		// Past the ping wait: an unanswered ping is not a reason to drop.
+		await vi.advanceTimersByTimeAsync(6_000);
+		vi.useRealTimers();
+
+		expect(await known(paused)).toBe(true);
+		expect(await known(answering)).toBe(true);
+		expect(await known(released)).toBe(false);
+	});
+
+	it('without Web Locks, drops a listener after five unanswered pings in a row', async () => {
+		vi.stubGlobal('navigator', {});
+		const { subscribe, sweep, known } = await sweepableWorker();
+		// A closed tab's port: its pings never settle.
+		const closed = await subscribe(never);
+		// Silent for three sweeps, answers on the 4th, then silent again: the
+		// answer starts the count over, so four more misses do not drop it.
+		let calls = 0;
+		const recovered = await subscribe(() =>
+			++calls === 4 ? Promise.resolve(true) : never(),
+		);
+
+		const sweepPastPingWait = async (times: number) => {
+			vi.useRealTimers();
+			vi.useFakeTimers({ toFake: ['Date', 'setTimeout'] });
+			for (let index = 0; index < times; index++) {
+				sweep();
+				await vi.advanceTimersByTimeAsync(6_000);
+			}
+			vi.useRealTimers();
+		};
+
+		await sweepPastPingWait(4);
+		expect(await known(closed)).toBe(true);
+		expect(await known(recovered)).toBe(true);
+
+		await sweepPastPingWait(1);
+		expect(await known(closed)).toBe(false);
+		expect(await known(recovered)).toBe(true);
+
+		// Seven unanswered of eight, but never five in a row.
+		await sweepPastPingWait(3);
+		expect(await known(recovered)).toBe(true);
+		expect(calls).toBe(8);
 	});
 });

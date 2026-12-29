@@ -22,8 +22,6 @@ vi.mock('cloudflare:workers', () => {
 	return { DurableObject };
 });
 
-vi.mock('comlink', () => ({ expose: vi.fn() }));
-
 /** Unique database names, so no two tests can ever share state. */
 let database_counter = 0;
 let db_name = 'denied-test-0';

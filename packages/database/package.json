@@ -3,7 +3,7 @@
 	"version": "3.3.0",
 	"type": "module",
 	"license": "MIT",
-	"description": "Reactive SQLite for Cloudflare Durable Objects — typed schema, client/worker sync over Comlink, and a built-in full-text search engine.",
+	"description": "Reactive SQLite for Cloudflare Durable Objects — typed schema, client/worker sync, and a built-in full-text search engine.",
 	"keywords": [
 		"database",
 		"sqlite",
@@ -70,9 +70,7 @@
 		}
 	},
 	"dependencies": {
-		"@delightstack/utilities": "workspace:^",
-		"comlink": "^4.4.2",
-		"fast-equals": "^6.0.0"
+		"@delightstack/utilities": "workspace:^"
 	},
 	"devDependencies": {
 		"@cloudflare/vitest-pool-workers": "^0.12",

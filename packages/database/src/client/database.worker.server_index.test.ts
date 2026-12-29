@@ -20,8 +20,6 @@ beforeAll(async () => {
 // `db.server.server_index.test.ts`; this file owns what the client does with a
 // field it knows about but will never receive.
 
-vi.mock('comlink', () => ({ expose: vi.fn() }));
-
 const noteTable = Database.table('note', (s) => ({
 	id: s.primaryKey(),
 	title: s.string().searchable(),

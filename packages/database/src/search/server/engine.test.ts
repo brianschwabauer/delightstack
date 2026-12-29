@@ -441,7 +441,7 @@ describe('query hardening', () => {
 	it('rejects a wrong-dimension query vector before touching stored vectors', () => {
 		const { sql, engine } = load();
 		sql.log.length = 0;
-		const huge = new Array<number>(1_000_000).fill(1);
+		const huge = Array.from({ length: 1_000_000 }, () => 1);
 		expect(() =>
 			engine.list('article', { vector: { value: huge, field: 'embedding' } }),
 		).toThrowError(

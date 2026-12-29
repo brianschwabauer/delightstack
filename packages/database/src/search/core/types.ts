@@ -67,7 +67,7 @@ export type SearchValueType<Value> = Value extends 'string'
 													// Index signature preserved so consumers can
 													// still read arbitrary keys off an indexed
 													// document.
-													[otherKeys: PropertyKey]: any;
+													[otherKeys: PropertyKey]: unknown;
 												}
 											: never;
 
@@ -78,7 +78,7 @@ export type IndexedDocument<TSchema> = TSchema extends AnySearchSchema
 		} & {
 			-readonly [Key in keyof TSchema]: SearchValueType<TSchema[Key]>;
 		} & {
-			[otherKeys: PropertyKey]: any;
+			[otherKeys: PropertyKey]: unknown;
 		}
 	: never;
 

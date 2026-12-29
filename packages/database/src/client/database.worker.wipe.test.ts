@@ -21,8 +21,6 @@ vi.mock('cloudflare:workers', () => {
 	return { DurableObject };
 });
 
-vi.mock('comlink', () => ({ expose: vi.fn() }));
-
 // ── Reading the worker's IndexedDB from the outside ─────────────────────────
 
 /** Unique database names, so no two tests can ever share state. */

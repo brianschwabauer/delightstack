@@ -5,7 +5,9 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 // that database shares it, and one client's destroy() must not close it under
 // the others. Another name (another org) gets its own connection.
 
-vi.mock('comlink', () => ({ wrap: (endpoint: unknown) => ({ endpoint }) }));
+vi.mock('./database.rpc.js', () => ({
+	wrap: (endpoint: unknown) => ({ remote: { endpoint }, close: () => {} }),
+}));
 
 const terminated: unknown[] = [];
 
@@ -38,7 +40,7 @@ afterEach(async () => {
 	closed.length = 0;
 });
 
-/** The raw worker behind a wrapped one (the comlink mock wraps its endpoint). */
+/** The raw worker behind a wrapped one (the RPC mock wraps its endpoint). */
 function rawOf(wrapped: unknown) {
 	return (wrapped as { endpoint: unknown }).endpoint;
 }

@@ -108,7 +108,7 @@ export interface SearchableOptions {
 }
 
 /** A custom validation function added via `.check()`. Returning a string fails parsing with that message. */
-export type FieldCheck = (value: any) => string | undefined | void;
+export type FieldCheck = (value: unknown) => string | undefined | void;
 
 export interface DatabaseFieldBase {
 	/** The type of the field */
@@ -298,7 +298,7 @@ export interface StringField extends DatabaseFieldBase {
 }
 
 /** Determines the html element input type for the string field */
-export type StringFieldInputType<StringField extends any> = StringField extends {
+export type StringFieldInputType<StringField> = StringField extends {
 	textarea: true;
 }
 	? 'textarea'
@@ -561,8 +561,8 @@ export type DatabaseField =
 	| NumberField
 	| BooleanField
 	| GeopointField
-	| ObjectField<any>
-	| ArrayField<any>
+	| ObjectField<Record<string, FieldGenerator>>
+	| ArrayField<FieldGenerator>
 	| EnumField
 	| VectorField
 	| BlobField
@@ -574,42 +574,52 @@ export type DatabaseField =
 /* Builder flag wrappers                                                      */
 /* -------------------------------------------------------------------------- */
 
-export type Searchable<T extends { _: any }> = T & { _: T['_'] & { searchable: true } };
-export type Keyword<T extends { _: any }> = T & { _: T['_'] & { keyword: true } };
+export type Searchable<T extends { _: unknown }> = T & {
+	_: T['_'] & { searchable: true };
+};
+export type Keyword<T extends { _: unknown }> = T & { _: T['_'] & { keyword: true } };
 /** String formats indexed as exact values (see `.keyword()`). */
 type KeywordFormat = 'datetime' | 'date' | 'time' | 'uuid' | 'url';
-export type Indexable<T extends { _: any }> = T & { _: T['_'] & { indexable: true } };
-export type Unique<T extends { _: any }> = T & { _: T['_'] & { unique: true } };
-export type Sortable<T extends { _: any }> = T & { _: T['_'] & { sortable: true } };
-export type Carried<T extends { _: any }> = T & { _: T['_'] & { carried: true } };
-export type ServerOnly<T extends { _: any }> = T & { _: T['_'] & { server_only: true } };
-export type OptionalValue<T extends { _: any }> = T & { _: T['_'] & { optional: true } };
-export type ReadOnly<T extends { _: any }> = T & { _: T['_'] & { readonly: true } };
-export type DerivedValue<T extends { _: any }> = T & { _: T['_'] & { derived: true } };
-export type IntegerValue<T extends { _: any }> = T & {
+export type Indexable<T extends { _: unknown }> = T & { _: T['_'] & { indexable: true } };
+export type Unique<T extends { _: unknown }> = T & { _: T['_'] & { unique: true } };
+export type Sortable<T extends { _: unknown }> = T & { _: T['_'] & { sortable: true } };
+export type Carried<T extends { _: unknown }> = T & { _: T['_'] & { carried: true } };
+export type ServerOnly<T extends { _: unknown }> = T & {
+	_: T['_'] & { server_only: true };
+};
+export type OptionalValue<T extends { _: unknown }> = T & {
+	_: T['_'] & { optional: true };
+};
+export type ReadOnly<T extends { _: unknown }> = T & { _: T['_'] & { readonly: true } };
+export type DerivedValue<T extends { _: unknown }> = T & {
+	_: T['_'] & { derived: true };
+};
+export type IntegerValue<T extends { _: unknown }> = T & {
 	_: T['_'] & { type: 'number'; integer: true };
 };
 export type FormattedString<
-	T extends { _: any },
+	T extends { _: unknown },
 	Format extends StringFieldFormat,
 > = T & {
 	_: T['_'] & { type: 'string'; format: Format };
 };
-export type TextareaString<T extends { _: any }> = T & { _: T['_'] & { textarea: true } };
-export type Label<T extends { _: any }, LabelText extends string> = T & {
+export type TextareaString<T extends { _: unknown }> = T & {
+	_: T['_'] & { textarea: true };
+};
+export type Label<T extends { _: unknown }, LabelText extends string> = T & {
 	_: T['_'] & { label: LabelText };
 };
-export type Placeholder<T extends { _: any }, PlaceholderText extends string> = T & {
+export type Placeholder<T extends { _: unknown }, PlaceholderText extends string> = T & {
 	_: T['_'] & { placeholder: PlaceholderText };
 };
-export type Description<T extends { _: any }, DescriptionText extends string> = T & {
+export type Description<T extends { _: unknown }, DescriptionText extends string> = T & {
 	_: T['_'] & { description: DescriptionText };
 };
-export type DefaultedValue<T extends { _: any }> = T & {
+export type DefaultedValue<T extends { _: unknown }> = T & {
 	_: T['_'] & { has_default: true };
 };
 export type ForeignKey<
-	T extends { readonly _: any },
+	T extends { readonly _: unknown },
 	KeyType extends 'string' | 'number',
 	TableName extends string,
 	ColumnName extends string,
@@ -997,8 +1007,9 @@ type FlattenFormFieldProps<T> = {
 	[P in FormFieldPaths<T>]: FormFieldPathValue<T, P>;
 };
 
-type ExtractFormFieldProps<T> =
-	T extends Record<string, any> ? { [Key in keyof T]: T[Key]['_'] } : never;
+type ExtractFormFieldProps<T> = T extends object
+	? { [Key in keyof T]: T[Key] extends { _: infer Props } ? Props : never }
+	: never;
 
 export type GenericFormFieldProps = BaseFormFieldProps & {
 	/** The type of value that the input element accepts */
@@ -1185,7 +1196,7 @@ export type FormFieldProps<
 									: never
 			: never
 		: /** FieldName is undefined, so this is the root. We need create an object with all deeply nested keys */
-			T extends Record<string, any>
+			T extends Record<string, unknown>
 			? NeverIfEmptyObject<
 					ExtractFormFieldProps<
 						FlattenFormFieldProps<

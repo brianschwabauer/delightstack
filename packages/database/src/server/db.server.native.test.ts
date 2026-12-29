@@ -1331,6 +1331,8 @@ describe('search driver — a rebuild larger than one slice is chunked across wa
 		// Default slice → rebuilds finish inside the constructor, which then
 		// clears one 3-row teardown chunk. The tables must still be standing.
 		expect(legacyTables(state)).toHaveLength(2);
+		// `armAlarm` runs after the constructor returns
+		await flushMicrotasks();
 		expect(state.alarm()).not.toBeNull();
 		// The alarm ticks clear the remaining 5 rows (3 + 2) and run the DROPs.
 		for (let tick = 0; tick < 3; tick++) await db.alarm();

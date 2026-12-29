@@ -608,7 +608,7 @@ export class SqliteSearchEngine {
 					compiled.params.length <= MAX_IN_VALUES - MIN_ADMIT_CHUNK
 						? this.#admittedIds(table, compiled, matched_ids)
 						: (this.#candidateIds(table, where_node, compiled).ids ?? new Set<string>());
-				for (const doc_id of [...text_scores.keys()]) {
+				for (const doc_id of text_scores.keys()) {
 					if (!admitted.has(doc_id)) text_scores.delete(doc_id);
 				}
 				token_hits.retain((doc_id) => admitted.has(doc_id));

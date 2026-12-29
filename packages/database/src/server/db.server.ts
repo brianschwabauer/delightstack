@@ -13,7 +13,7 @@ import {
 	capturesBeforeImage,
 	changeTriggerStatements,
 } from './schema.sql.js';
-import { deepEqual } from 'fast-equals';
+import { deepEqual } from '../equal.js';
 import type { Database } from '../schema/schema.js';
 import type { CreateInput } from '../schema/table.js';
 import type { FileReference, VectorField } from '../schema/field-types.js';
@@ -782,7 +782,7 @@ export interface ScopedDatabase<DatabaseConfig extends Record<string, Database.T
 	 */
 	exec<Row extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
 		sql_statement: string,
-		...bindings: any[]
+		...bindings: unknown[]
 	): Row[];
 }
 
@@ -827,7 +827,7 @@ export interface ScopedDatabase<DatabaseConfig extends Record<string, Database.T
  */
 export function scoped<
 	DatabaseConfig extends Record<string, Database.Table>,
-	Meta extends Record<string, any> = Record<string, any>,
+	Meta = Record<string, unknown>,
 >(
 	db: DatabaseServer<DatabaseConfig, Meta>,
 	actor: string,
@@ -866,8 +866,8 @@ export type DatabaseServerTransaction<
 			create: {
 				/** The type of entity to create */
 				type: keyof DatabaseConfig & string;
-				/** The data for the new entity */
-				data: any;
+				/** The data for the new entity. `object`, so an interface-typed value fits */
+				data: object;
 				/**
 				 * Reuse the primary key and `created_at` present in `data` instead of
 				 * generating fresh ones. This is what makes `revert()` able to undo a
@@ -885,7 +885,7 @@ export type DatabaseServerTransaction<
 				/** The ID of the entity to update */
 				id: string | number;
 				/** The data to update the entity with */
-				data: any;
+				data: object;
 				/** Refuse the update unless the row still holds these values, see {@link UpdateOptions.expected} */
 				expected?: Record<string, unknown>;
 			};
@@ -905,7 +905,7 @@ export type DatabaseServerTransaction<
 				/** The SQL statement to execute */
 				statement: string;
 				/** Optional bindings for the SQL statement */
-				bindings?: any[];
+				bindings?: unknown[];
 			};
 	  };
 
@@ -948,7 +948,7 @@ export type DatabaseServerTransactionResult<
 				/** The type of entity involved in the operation */
 				type: keyof DatabaseConfig & string;
 				/** The data of the entity after the operation (undefined for deletes) */
-				data?: any | undefined;
+				data?: Record<string, unknown> | undefined;
 				/** The ID of the entity involved in the operation */
 				id: string | number;
 				/**
@@ -970,7 +970,7 @@ export type DatabaseServerTransactionResult<
 	  };
 
 /** A record of changes used to sync entities 'sparse' search data between client & server. */
-export type DatabaseSyncRequest<DatabaseConfig extends Record<string, any>> = {
+export type DatabaseSyncRequest<DatabaseConfig extends Record<string, unknown>> = {
 	/**
 	 * A record of entities to fetch the changes for, each carrying its own
 	 * range/limit — one request syncs any number of entity types at once.
@@ -1019,94 +1019,95 @@ export type DatabaseSyncRequest<DatabaseConfig extends Record<string, any>> = {
 };
 
 /** A record of changes used to sync entities 'sparse' search data between client & server. */
-export type DatabaseSyncResponse<DatabaseConfig extends Record<string, any>> = {
-	/**
-	 * The starting 'updated_at' timestamp of all changes this sync event covers.
-	 * The 'updated_at' timestamp is changed to the current time every time any entity is created/updated/deleted.
-	 * This is used to determine if the client is up to date with the server.
-	 */
-	start_updated_at: number;
-	/**
-	 * The ending 'updated_at' timestamp of all changes this sync event covers.
-	 * The 'updated_at' timestamp is changed to the current time every time any entity is created/updated/deleted.
-	 * This is used to determine if the client is up to date with the server.
-	 */
-	end_updated_at: number;
-	/**
-	 * The epoch timestamp in ms when the first change event occurred.
-	 * This will be 0 when the 'start_updated_at' equals the very first 'updated_at' timestamp in the database.
-	 */
-	first_updated_at: number;
-	/**
-	 * The epoch timestamp in ms when the last change event occurred.
-	 * If this is greater than the end_updated_at timestamp, then there are more changes to be synced.
-	 * To get the next set of changes, use the end_updated_at timestamp from this event as the start_updated_at for the next request
-	 */
-	last_updated_at: number;
-	/** A record of entities that have changed since the last sync event */
-	entity: {
-		[Type in keyof DatabaseConfig & string]?: {
-			/**
-			 * The search schema. This is included only when the schema changes.
-			 * When this changes, the client will completely reindex the data using the new schema.
-			 */
-			config?: Database.Table['config']['index_schema'];
-			/** The version number of the config/schema for the search data. If this changes, the full list needs to be synced */
-			config_version: number;
-			/** The list of IDs of entities that have been deleted */
-			deleted: (string | number)[];
-			/** The list of entities that have been created */
-			created: Database.SearchEntity<DatabaseConfig[Type]>[];
-			/** The list of entities that have been updated */
-			updated: Database.SearchEntity<DatabaseConfig[Type]>[];
-			/**
-			 * The starting timestamp of updates that these deletes/inserts cover for this entity
-			 * This will be 0 when the client hasn't synced anything yet
-			 */
-			start_updated_at: number;
-			/**
-			 * The ending timestamp of updates that these deletes/inserts cover for this entity
-			 * This is used for future sync requests to page the results so a bunch of results don't need to be returned at once.
-			 * Just use the end_updated_at from this event as the start_updated_at for the next request
-			 */
-			end_updated_at: number;
-			/**
-			 * The epoch timestamp in ms when the first change event occurred for this entity.
-			 * This will be 0 when the 'start_updated_at' equals the very first 'updated_at' timestamp in the database for this entity.
-			 */
-			first_updated_at: number;
-			/**
-			 * The epoch timestamp in ms when the last change event occurred for this entity
-			 * If this is greater than the end_updated_at timestamp, then there are more changes to be synced.
-			 * To get the next set of changes, use the end_updated_at timestamp from this event as the start_updated_at for the next request
-			 */
-			last_updated_at: number;
-			/** The total number of rows in this entity's table. */
-			total_count: number;
-			/**
-			 * Set when the request's `defer_over` was exceeded: the page was
-			 * withheld (`created`/`updated`/`deleted` are empty and the window
-			 * fields are 0 — no cursor advances). The client should treat this
-			 * entity as server-answered until the count drops below its ceiling
-			 * or the ceiling is raised.
-			 */
-			deferred?: true;
-			/**
-			 * Set when the server refused to sync this entity type for this
-			 * client at all (a permission decision — e.g. a `beforeSync` hook on
-			 * the entity's route). Nothing shipped and nothing ever will for
-			 * this session: the client must stop backfilling the type and route
-			 * its queries to the server. Unlike `deferred` this is not re-probed,
-			 * because the answer cannot change without a new request context.
-			 */
-			denied?: true;
+export type DatabaseSyncResponse<DatabaseConfig extends Record<string, Database.Table>> =
+	{
+		/**
+		 * The starting 'updated_at' timestamp of all changes this sync event covers.
+		 * The 'updated_at' timestamp is changed to the current time every time any entity is created/updated/deleted.
+		 * This is used to determine if the client is up to date with the server.
+		 */
+		start_updated_at: number;
+		/**
+		 * The ending 'updated_at' timestamp of all changes this sync event covers.
+		 * The 'updated_at' timestamp is changed to the current time every time any entity is created/updated/deleted.
+		 * This is used to determine if the client is up to date with the server.
+		 */
+		end_updated_at: number;
+		/**
+		 * The epoch timestamp in ms when the first change event occurred.
+		 * This will be 0 when the 'start_updated_at' equals the very first 'updated_at' timestamp in the database.
+		 */
+		first_updated_at: number;
+		/**
+		 * The epoch timestamp in ms when the last change event occurred.
+		 * If this is greater than the end_updated_at timestamp, then there are more changes to be synced.
+		 * To get the next set of changes, use the end_updated_at timestamp from this event as the start_updated_at for the next request
+		 */
+		last_updated_at: number;
+		/** A record of entities that have changed since the last sync event */
+		entity: {
+			[Type in keyof DatabaseConfig & string]?: {
+				/**
+				 * The search schema. This is included only when the schema changes.
+				 * When this changes, the client will completely reindex the data using the new schema.
+				 */
+				config?: Database.Table['config']['index_schema'];
+				/** The version number of the config/schema for the search data. If this changes, the full list needs to be synced */
+				config_version: number;
+				/** The list of IDs of entities that have been deleted */
+				deleted: (string | number)[];
+				/** The list of entities that have been created */
+				created: Database.SearchEntity<DatabaseConfig[Type]>[];
+				/** The list of entities that have been updated */
+				updated: Database.SearchEntity<DatabaseConfig[Type]>[];
+				/**
+				 * The starting timestamp of updates that these deletes/inserts cover for this entity
+				 * This will be 0 when the client hasn't synced anything yet
+				 */
+				start_updated_at: number;
+				/**
+				 * The ending timestamp of updates that these deletes/inserts cover for this entity
+				 * This is used for future sync requests to page the results so a bunch of results don't need to be returned at once.
+				 * Just use the end_updated_at from this event as the start_updated_at for the next request
+				 */
+				end_updated_at: number;
+				/**
+				 * The epoch timestamp in ms when the first change event occurred for this entity.
+				 * This will be 0 when the 'start_updated_at' equals the very first 'updated_at' timestamp in the database for this entity.
+				 */
+				first_updated_at: number;
+				/**
+				 * The epoch timestamp in ms when the last change event occurred for this entity
+				 * If this is greater than the end_updated_at timestamp, then there are more changes to be synced.
+				 * To get the next set of changes, use the end_updated_at timestamp from this event as the start_updated_at for the next request
+				 */
+				last_updated_at: number;
+				/** The total number of rows in this entity's table. */
+				total_count: number;
+				/**
+				 * Set when the request's `defer_over` was exceeded: the page was
+				 * withheld (`created`/`updated`/`deleted` are empty and the window
+				 * fields are 0 — no cursor advances). The client should treat this
+				 * entity as server-answered until the count drops below its ceiling
+				 * or the ceiling is raised.
+				 */
+				deferred?: true;
+				/**
+				 * Set when the server refused to sync this entity type for this
+				 * client at all (a permission decision — e.g. a `beforeSync` hook on
+				 * the entity's route). Nothing shipped and nothing ever will for
+				 * this session: the client must stop backfilling the type and route
+				 * its queries to the server. Unlike `deferred` this is not re-probed,
+				 * because the answer cannot change without a new request context.
+				 */
+				denied?: true;
+			};
 		};
 	};
-};
 
 type DatabaseServerState<
 	Database extends Record<string, Database.Table>,
-	Meta = Record<string, any>,
+	Meta = Record<string, unknown>,
 > = {
 	/** Additional metadata attached to this durable object */
 	meta: Meta;
@@ -1241,7 +1242,8 @@ export interface SchemaDrift {
 		| 'type'
 		| 'unique'
 		| 'missing_index'
-		| 'index_failed';
+		| 'index_failed'
+		| 'search_columns_failed';
 	declared?: string;
 	live?: string;
 	/** The migration step that would fix it */
@@ -1323,7 +1325,7 @@ export interface SchemaReport {
  */
 export type DatabaseStub<
 	DatabaseConfig extends Record<string, Database.Table>,
-	Meta = Record<string, any>,
+	Meta = Record<string, unknown>,
 > = {
 	get<
 		Type extends keyof DatabaseConfig & string,
@@ -1332,8 +1334,8 @@ export type DatabaseStub<
 		ExpandedFields extends
 			| Array<keyof Table['config']['foreign_keys'] & string>
 			| undefined,
-		Output extends ExpandedFields extends Array<any>
-			? Entity & { expanded: { [K in ExpandedFields[number]]: any } }
+		Output extends ExpandedFields extends Array<unknown>
+			? Entity & { expanded: { [K in ExpandedFields[number]]: Record<string, unknown> } }
 			: Entity,
 	>(
 		entity_type: Type,
@@ -1384,7 +1386,7 @@ export type DatabaseStub<
 	): Promise<DatabaseServerTransactionResult<DatabaseConfig>[]>;
 	exec<Row extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
 		sql_statement: string,
-		...bindings: any[]
+		...bindings: unknown[]
 	): Promise<Row[]>;
 	execMany<
 		Rows extends readonly Record<string, SqlStorageValue>[] = Record<
@@ -1434,7 +1436,7 @@ export type DatabaseStub<
 /** A Durable Object for handling database requests */
 export class DatabaseServer<
 	DatabaseConfig extends Record<string, Database.Table>,
-	Meta = Record<string, any>,
+	Meta = Record<string, unknown>,
 > extends SqlDatabase<Env> {
 	/** Persistent state of the database server (saved/loaded in sqlite) */
 	#state: DatabaseServerState<DatabaseConfig, Meta>;
@@ -1543,16 +1545,68 @@ export class DatabaseServer<
 	 * Registers a named alarm handler. The base {@link alarm} runs every
 	 * registered handler on each tick with per-handler error isolation, so one
 	 * integration's failure can't starve another's queue. Integrations like
-	 * `imageProcessing()` and `aiProcessing()` register themselves — a subclass
-	 * only overrides `alarm()` when it needs full control (and then owns
-	 * calling the registered handlers itself).
+	 * `imageProcessing()` and `aiEmbeddings()` register themselves — a
+	 * subclass that overrides `alarm()` still calls `super.alarm()`.
 	 */
 	registerAlarm(name: string, handler: () => void | Promise<void>): void {
 		this.#alarm_handlers.set(name, handler);
 	}
 
-	/** Runs every registered alarm handler, isolating failures per handler */
+	/** The last {@link armAlarm} call; the next one waits for it to finish */
+	#alarm_chain: Promise<void> = Promise.resolve();
+
+	/**
+	 * The earliest time this instance has armed that hasn't fired yet. Cleared
+	 * when the alarm fires and in {@link destroy}.
+	 */
+	#armed_at: number | null = null;
+
+	/**
+	 * Asks the Durable Object's one alarm to fire at `at`, without ever moving
+	 * a pending alarm later. The only code that calls `setAlarm`: every
+	 * subsystem (and `imageProcessing()`, `aiEmbeddings()`) shares the slot,
+	 * and each re-arms for its own next due time after the base {@link alarm}
+	 * runs it.
+	 *
+	 * Calls run one at a time, so one's `getAlarm()` read and `setAlarm()`
+	 * write can't interleave with another's (a +24 h sweep reading null and
+	 * then overwriting a rebuild's "now"). A pending time at or before now is
+	 * stale, not due: after workerd abandons a crash-looping alarm,
+	 * `getAlarm()` keeps returning its past time although nothing will fire.
+	 * A time this instance armed itself is trusted over that read, so a "now"
+	 * armed a moment ago isn't mistaken for an abandoned alarm and replaced
+	 * by a later target.
+	 */
+	armAlarm(at: number): Promise<void> {
+		const run = async () => {
+			if (this.#armed_at !== null && this.#armed_at <= at) return;
+			// Test harnesses' storage façades may have no alarm support
+			const storage = this.ctx.storage as unknown as {
+				setAlarm?(time: number): Promise<void> | void;
+				getAlarm?(): Promise<number | null>;
+			};
+			if (typeof storage.setAlarm !== 'function') return;
+			if (typeof storage.getAlarm === 'function') {
+				const pending = await storage.getAlarm();
+				if (typeof pending === 'number' && pending > Date.now() && pending <= at) return;
+			}
+			await storage.setAlarm(at);
+			this.#armed_at = at;
+		};
+		const result = this.#alarm_chain.then(run);
+		// A failed call must not stop the ones queued behind it
+		this.#alarm_chain = result.catch(() => {});
+		return result;
+	}
+
+	/**
+	 * Runs every registered alarm handler, isolating failures per handler. A
+	 * subclass that overrides it must call `super.alarm()`: besides running the
+	 * handlers, it tells {@link armAlarm} that the alarm it armed has fired.
+	 */
 	async alarm(): Promise<void> {
+		// Before any handler runs, so their re-arms take effect
+		this.#armed_at = null;
 		// A raw write made through ctx.storage.sql is otherwise only caught up
 		// by the next call into this class.
 		try {
@@ -1700,14 +1754,26 @@ export class DatabaseServer<
 				const columns = Object.entries(full_definition).map(
 					([column, def]) => `${this.quote(column)} ${def}`,
 				);
-				this.ctx.storage.transactionSync(() => {
-					console.log(`Creating table ${table_name} (${columns.join(', ')})`);
-					(this.#state.table_config as any)[table_name] = full_definition;
-					this.ctx.storage.sql.exec(
-						`CREATE TABLE IF NOT EXISTS ${this.quote(table_name)} (${columns.join(', ')});`,
+				try {
+					this.ctx.storage.transactionSync(() => {
+						console.log(`Creating table ${table_name} (${columns.join(', ')})`);
+						this.ctx.storage.sql.exec(
+							`CREATE TABLE IF NOT EXISTS ${this.quote(table_name)} (${columns.join(', ')});`,
+						);
+						(this.#state.table_config as Record<string, Database.SqlTableConfig>)[
+							table_name
+						] = full_definition;
+						this.saveState();
+					});
+				} catch (error) {
+					// Thrown out of the constructor, this would take every request to
+					// the database down, not just the ones for this table. It stays
+					// missing (the transaction rolled back), schemaReport() lists it
+					// as `missing_table`, and it is retried on the next wake.
+					console.error(
+						`Table ${table_name} could not be created: ${DelightError.from(error).message}`,
 					);
-					this.saveState();
-				});
+				}
 				continue;
 			}
 
@@ -1762,7 +1828,9 @@ export class DatabaseServer<
 				!hold_back_schema &&
 				!deepEqual(this.#state.table_config?.[table_name], full_definition)
 			) {
-				(this.#state.table_config as any)[table_name] = full_definition;
+				(this.#state.table_config as Record<string, Database.SqlTableConfig>)[
+					table_name
+				] = full_definition;
 				this.saveState();
 			}
 		}
@@ -1803,8 +1871,8 @@ export class DatabaseServer<
 				);
 				try {
 					this.ctx.storage.transactionSync(() => {
-						(this.#state.sql_indexes as any) = (this.#state.sql_indexes as any).filter(
-							(i: any) => i.name !== index.name,
+						this.#state.sql_indexes = this.#state.sql_indexes.filter(
+							(i) => i.name !== index.name,
 						);
 						this.ctx.storage.sql.exec(
 							`DROP INDEX IF EXISTS ${quoteIdentifier(index_name)};`,
@@ -1819,7 +1887,7 @@ export class DatabaseServer<
 						this.ctx.storage.sql.exec(
 							`CREATE${unique} INDEX IF NOT EXISTS ${quoteIdentifier(index_name)} ON ${this.quote(table_name)} (${columns})${where};`,
 						);
-						(this.#state.sql_indexes as any).push(index);
+						this.#state.sql_indexes.push(index);
 						this.saveState();
 					});
 				} catch (error) {
@@ -1844,14 +1912,14 @@ export class DatabaseServer<
 			// Delete indexes that are no longer in the table config.
 			// Only consider indexes belonging to THIS table — otherwise each table's
 			// pass would drop every other table's indexes.
-			for (const existing_index of [...this.#state.sql_indexes]) {
+			for (const existing_index of this.#state.sql_indexes) {
 				if (existing_index.table !== table_name) continue;
 				if (table_config.config.indexes.some((i) => i.name === existing_index.name))
 					continue;
 				console.log(`Deleting index ${existing_index.name} on table ${table_name}`);
 				this.ctx.storage.transactionSync(() => {
-					(this.#state.sql_indexes as any) = (this.#state.sql_indexes as any).filter(
-						(i: any) => i.name !== existing_index.name,
+					this.#state.sql_indexes = this.#state.sql_indexes.filter(
+						(i) => i.name !== existing_index.name,
 					);
 					this.ctx.storage.sql.exec(
 						`DROP INDEX IF EXISTS ${this.quote(existing_index.name)};`,
@@ -1863,14 +1931,14 @@ export class DatabaseServer<
 
 		// Build reverse FK map for cascading reindex of FK-derived fields
 		for (const [table_name, table] of Object.entries(this.config)) {
-			const derived = (table as any)?.config?.derived_fields as
+			const derived = table?.config?.derived_fields as
 				| Record<string, { foreign_keys?: string[] }>
 				| undefined;
 			if (!derived) continue;
 			for (const [_, meta] of Object.entries(derived)) {
 				if (!meta.foreign_keys?.length) continue;
 				for (const fk_field of meta.foreign_keys) {
-					const fk_meta = (table as any).config.foreign_keys[fk_field];
+					const fk_meta = table.config.foreign_keys[fk_field];
 					if (!fk_meta) continue;
 					const referenced_table = fk_meta.table as string;
 					if (!this.#reverse_fk_map.has(referenced_table)) {
@@ -1953,18 +2021,12 @@ export class DatabaseServer<
 			for (const entity_type of this.pendingJsonColumnTypes()) {
 				this.ensureJsonClearTriggers(entity_type);
 			}
-			void this.ctx.storage
-				.getAlarm()
-				.then((existing) => {
-					const now = Date.now();
-					if (existing === null || existing > now) return this.ctx.storage.setAlarm(now);
-				})
-				.catch((error) =>
-					console.error(
-						'[DatabaseServer] failed to arm the JSON column move alarm:',
-						error,
-					),
-				);
+			void this.armAlarm(Date.now()).catch((error) =>
+				console.error(
+					'[DatabaseServer] failed to arm the JSON column move alarm:',
+					error,
+				),
+			);
 		}
 	}
 
@@ -2100,7 +2162,7 @@ export class DatabaseServer<
 						.exec(`SELECT 1 FROM ${table_name} WHERE rowid > ? LIMIT 1;`, last)
 						.next().done === true);
 			const setCursor = (value: number | undefined) => {
-				const next = { ...(this.#state.json_columns_cursor ?? {}) };
+				const next = { ...this.#state.json_columns_cursor };
 				if (value === undefined) delete next[entity_type];
 				else next[entity_type] = value;
 				this.#state.json_columns_cursor = next;
@@ -2108,7 +2170,7 @@ export class DatabaseServer<
 			const markMoved = () => {
 				// Every row seen: this type is done for good.
 				this.#state.json_columns_moved = {
-					...(this.#state.json_columns_moved ?? {}),
+					...this.#state.json_columns_moved,
 					[entity_type]: true,
 				};
 				setCursor(undefined);
@@ -2152,7 +2214,7 @@ export class DatabaseServer<
 	private async continueJsonColumns(): Promise<void> {
 		if (!this.pendingJsonColumnTypes().length) return;
 		if (this.moveJsonColumns(this.searchRebuildRowsPerSlice())) {
-			await this.ctx.storage.setAlarm(Date.now());
+			await this.armAlarm(Date.now());
 		}
 	}
 
@@ -2162,6 +2224,9 @@ export class DatabaseServer<
 
 	/** Indexes that could not be created on this wake (see the constructor). */
 	#index_failures: { table: string; index: string; error: string }[] = [];
+
+	/** Tables whose generated search columns could not be migrated on this wake. */
+	#search_column_failures: { table: string; error: string }[] = [];
 
 	/**
 	 * Every column a table should have: the declared ones plus the internal
@@ -2433,6 +2498,16 @@ export class DatabaseServer<
 					index: name,
 					kind: failure ? 'index_failed' : 'missing_index',
 					...(failure ? { live: failure.error } : {}),
+				});
+			}
+			const search_column_failure = this.#search_column_failures.find(
+				(failure) => failure.table === table_name,
+			);
+			if (search_column_failure) {
+				drift.push({
+					table: table_name,
+					kind: 'search_columns_failed',
+					live: search_column_failure.error,
 				});
 			}
 		}
@@ -2747,20 +2822,11 @@ export class DatabaseServer<
 			this.#draining = false;
 		}
 		// Possibly more left: the alarm carries on (and re-arms itself until
-		// the log is empty). Only ever moves the alarm earlier.
+		// the log is empty).
 		if (more) {
-			void this.ctx.storage
-				.getAlarm()
-				.then((existing) => {
-					const now = Date.now();
-					if (existing === null || existing > now) return this.ctx.storage.setAlarm(now);
-				})
-				.catch((error) =>
-					console.error(
-						'[DatabaseServer] failed to arm the change-capture alarm:',
-						error,
-					),
-				);
+			void this.armAlarm(Date.now()).catch((error) =>
+				console.error('[DatabaseServer] failed to arm the change-capture alarm:', error),
+			);
 		}
 		return caught_up;
 	}
@@ -3066,8 +3132,6 @@ export class DatabaseServer<
 			`CREATE INDEX IF NOT EXISTS "idx__change_log_operation" ON ${quoteIdentifier(CHANGE_LOG_TABLE)} (operation_id, created_at);`,
 		);
 		this.registerAlarm('change_log_retention', () => this.sweepChangeLog());
-		// Armed before `bootstrapSearch()` so a pending rebuild's immediate alarm
-		// still wins: `scheduleChangeLogAlarm` never moves an existing alarm later.
 		void this.scheduleChangeLogAlarm().catch((error) => {
 			console.error('[DatabaseServer] failed to arm the change-log alarm:', error);
 		});
@@ -3538,28 +3602,12 @@ export class DatabaseServer<
 	}
 
 	/**
-	 * Arm the retention sweep, without ever pushing an earlier alarm later.
-	 *
-	 * Alarms are a single slot shared by every registered handler, so a naive
-	 * `setAlarm(now + 24h)` here would postpone a search rebuild that had armed
-	 * itself for *now*. The existing alarm is read first and left alone when it
-	 * already fires sooner — the base `alarm()` runs every handler, so an
-	 * earlier tick sweeps too.
+	 * Arm the retention sweep. An alarm that already fires sooner is left
+	 * alone: the base `alarm()` runs every handler, so an earlier tick sweeps
+	 * too.
 	 */
-	private async scheduleChangeLogAlarm(
-		delay_ms: number = CHANGE_LOG_SWEEP_INTERVAL_MS,
-	): Promise<void> {
-		const storage = this.ctx.storage as unknown as {
-			setAlarm?(time: number): Promise<void> | void;
-			getAlarm?(): Promise<number | null>;
-		};
-		if (typeof storage.setAlarm !== 'function') return;
-		const target = Date.now() + Math.max(0, delay_ms);
-		if (typeof storage.getAlarm === 'function') {
-			const current = await storage.getAlarm();
-			if (typeof current === 'number' && current > 0 && current <= target) return;
-		}
-		await storage.setAlarm(target);
+	private scheduleChangeLogAlarm(delay_ms: number = CHANGE_LOG_SWEEP_INTERVAL_MS) {
+		return this.armAlarm(Date.now() + Math.max(0, delay_ms));
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -3714,7 +3762,7 @@ export class DatabaseServer<
 			)
 			.toArray() as { op_id: string; result_json: string | null }[];
 		if (rows.length !== count) return undefined;
-		const parts = new Array<unknown>(count);
+		const parts = Array.from<unknown>({ length: count });
 		for (const row of rows) {
 			const index = Number(String(row.op_id).slice(low.length));
 			if (!Number.isInteger(index) || index < 0 || index >= count) return undefined;
@@ -3910,20 +3958,8 @@ export class DatabaseServer<
 	}
 
 	/** Arm the op-log sweep without ever pushing an earlier alarm later. */
-	private async scheduleOpLogAlarm(
-		delay_ms: number = OP_LOG_SWEEP_INTERVAL_MS,
-	): Promise<void> {
-		const storage = this.ctx.storage as unknown as {
-			setAlarm?(time: number): Promise<void> | void;
-			getAlarm?(): Promise<number | null>;
-		};
-		if (typeof storage.setAlarm !== 'function') return;
-		const target = Date.now() + Math.max(0, delay_ms);
-		if (typeof storage.getAlarm === 'function') {
-			const current = await storage.getAlarm();
-			if (typeof current === 'number' && current > 0 && current <= target) return;
-		}
-		await storage.setAlarm(target);
+	private scheduleOpLogAlarm(delay_ms: number = OP_LOG_SWEEP_INTERVAL_MS) {
+		return this.armAlarm(Date.now() + Math.max(0, delay_ms));
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -4245,10 +4281,10 @@ export class DatabaseServer<
 
 	/**
 	 * The earliest wake this instance has already asked the alarm for, so a
-	 * burst of writes doesn't issue one `getAlarm()` round trip per row. Reset
-	 * when the drain runs; correctness never depends on it — the alarm slot
-	 * itself is only ever moved *earlier* (the same set-only-if-earlier rule
-	 * every alarm integration here follows).
+	 * burst of writes doesn't issue one `getAlarm()` round trip per row. It
+	 * can't outlive the wake it asked for: whichever alarm fires first runs
+	 * every handler, and the drain clears it before anything else. `armAlarm`
+	 * only ever moves the slot earlier, so the slot is never later than this.
 	 */
 	#embed_alarm_at: number | null = null;
 
@@ -4500,21 +4536,16 @@ export class DatabaseServer<
 	}
 
 	/**
-	 * Ask the shared alarm slot for a wake at `at`, only ever moving it
-	 * earlier — the rule every alarm integration here follows, so none can
-	 * starve another. Fire-and-forget: callers are synchronous write paths.
+	 * Ask the shared alarm slot for a wake at `at` through {@link armAlarm}.
+	 * Fire-and-forget: callers are synchronous write paths.
 	 */
 	private armEmbedAlarm(at: number): void {
-		if (this.#embed_alarm_at !== null && this.#embed_alarm_at <= at) return;
+		const memo = this.#embed_alarm_at;
+		if (memo !== null && memo > Date.now() && memo <= at) return;
 		this.#embed_alarm_at = at;
-		void this.ctx.storage
-			.getAlarm()
-			.then((existing) => {
-				if (existing === null || existing > at) return this.ctx.storage.setAlarm(at);
-			})
-			.catch((error) =>
-				console.error('[DatabaseServer] failed to arm auto-embed alarm:', error),
-			);
+		void this.armAlarm(at).catch((error) =>
+			console.error('[DatabaseServer] failed to arm auto-embed alarm:', error),
+		);
 	}
 
 	/** Arm the alarm for the queue's earliest row, if it has one. */
@@ -4952,7 +4983,19 @@ export class DatabaseServer<
 			// A table the held-back schema pass hasn't created yet (a migration is
 			// pending; see the constructor) has nothing to index or rebuild yet.
 			if (!this.liveTableExists(table.table_name)) continue;
-			this.migrateGeneratedColumns(table);
+			try {
+				this.migrateGeneratedColumns(table);
+			} catch (error) {
+				// Like a failed index: thrown out of the constructor it would take
+				// every request down. Only filters and sorts on the paths these
+				// columns serve fail; schemaReport() lists it and the next wake
+				// retries.
+				const message = DelightError.from(error).message;
+				console.error(
+					`Search columns on ${table.table_name} could not be migrated: ${message}`,
+				);
+				this.#search_column_failures.push({ table: table.table_name, error: message });
+			}
 			this.createUpdatedAtIndex(table);
 			// Read before the migration creates one: a type with no state row and no
 			// legacy row has never been synced by anyone, so the rebuild below has no
@@ -5019,7 +5062,7 @@ export class DatabaseServer<
 		}
 		if (this.hasPendingRebuilds() || this.legacySearchTablesExist()) {
 			// Can't await in the constructor; the alarm write is fire-and-forget.
-			void this.scheduleRebuildAlarm().catch((error) => {
+			void this.armAlarm(Date.now()).catch((error) => {
 				console.error('[DatabaseServer] failed to arm the search rebuild alarm:', error);
 			});
 		}
@@ -5146,7 +5189,7 @@ export class DatabaseServer<
 	 * descriptive `DelightError` instead of an opaque SQLite error mid-migration.
 	 */
 	private migrateGeneratedColumns(table: ServerSearchTable): void {
-		let existing_columns = this.ctx.storage.sql
+		const existing_columns = this.ctx.storage.sql
 			.exec(`PRAGMA table_xinfo(${quoteIdentifier(table.table_name)});`)
 			.toArray()
 			.map((row) => String((row as { name?: unknown }).name ?? ''))
@@ -5174,6 +5217,16 @@ export class DatabaseServer<
 				existing_columns.includes(spec.column) &&
 				!table_sql.includes(normalizeDdl(`GENERATED ALWAYS AS (${spec.expression})`)),
 		);
+		// Planned (and the column budget checked) as if the stale columns were
+		// already gone, before anything is dropped: an over-budget schema must
+		// not lose its columns on the way to failing.
+		const dropped = new Set(stale.map((spec) => spec.column));
+		const migration = planGeneratedColumnMigration({
+			table_name: table.table_name,
+			desired,
+			existing_columns: existing_columns.filter((column) => !dropped.has(column)),
+			json_column: table.json_column,
+		});
 		if (stale.length) {
 			this.ctx.storage.transactionSync(() => {
 				for (const spec of stale) {
@@ -5185,15 +5238,7 @@ export class DatabaseServer<
 					);
 				}
 			});
-			const dropped = new Set(stale.map((spec) => spec.column));
-			existing_columns = existing_columns.filter((column) => !dropped.has(column));
 		}
-		const migration = planGeneratedColumnMigration({
-			table_name: table.table_name,
-			desired,
-			existing_columns,
-			json_column: table.json_column,
-		});
 		if (migration.statements.length === 0) return;
 		this.ctx.storage.transactionSync(() => {
 			for (const statement of migration.statements) {
@@ -5399,7 +5444,7 @@ export class DatabaseServer<
 		const BATCH_SIZE = 200;
 		try {
 			// Referenced rows repeat heavily across a rebuild — memoize them.
-			const ref_cache = new Map<string, Record<string, any> | undefined>();
+			const ref_cache = new Map<string, Record<string, unknown> | undefined>();
 			let { after, first_updated_at, last_updated_at } = rebuild;
 			let processed = 0;
 			let complete = false;
@@ -5430,10 +5475,12 @@ export class DatabaseServer<
 				);
 				this.ctx.storage.transactionSync(() => {
 					for (const row of rows) {
-						const entity = this.toEntityValue(entity_type, row) as any;
+						const entity = this.toEntityValue(entity_type, row) as
+							| Record<string, unknown>
+							| undefined;
 						if (!entity) continue;
-						const key = entity[table.primary_key];
-						after = key as string | number;
+						const key = entity[table.primary_key] as string | number;
+						after = key;
 						const sparse = source.toSparse(entity) as Record<string, unknown>;
 						this.computeFkDerivedFields(entity_type, entity, sparse, ref_cache);
 						this.persistDerivedFields(entity_type, key, sparse);
@@ -5536,29 +5583,7 @@ export class DatabaseServer<
 			);
 			if (this.legacySearchTablesExist()) pending = true;
 		}
-		if (pending) await this.scheduleRebuildAlarm();
-	}
-
-	/**
-	 * Arm the Durable Object alarm to continue a deferred rebuild immediately.
-	 *
-	 * Unconditional on purpose. The tempting guard — skip when `getAlarm()`
-	 * already reads at-or-before now — is a wedge: after workerd abandons a
-	 * crash-looping alarm, `getAlarm()` keeps returning that stale PAST
-	 * timestamp even though nothing will ever fire, and the guard then skips
-	 * re-arming forever (this stranded a production rebuild that could only
-	 * advance one constructor slice per cold start). Re-setting is idempotent,
-	 * revives an abandoned alarm, and only ever moves a real future alarm
-	 * earlier — an early fire is benign for well-behaved handlers (they check
-	 * their own queues and re-arm). Guarded for test harnesses whose storage
-	 * façade has no alarm support.
-	 */
-	private async scheduleRebuildAlarm(): Promise<void> {
-		const storage = this.ctx.storage as unknown as {
-			setAlarm?(time: number): Promise<void> | void;
-		};
-		if (typeof storage.setAlarm !== 'function') return;
-		await storage.setAlarm(Date.now());
+		if (pending) await this.armAlarm(Date.now());
 	}
 
 	/**
@@ -5643,7 +5668,11 @@ export class DatabaseServer<
 				// Corrupt json column — `toEntityValue` re-parses and logs it loudly
 			}
 		}
-		const entity = this.toEntityValue(entity_type, row as any, json_fields) as any;
+		const entity = this.toEntityValue(
+			entity_type,
+			row as Record<string, SqlStorageValue>,
+			json_fields,
+		) as Record<string, unknown>;
 		const sparse = this.config[entity_type].toSparse(entity) as Record<string, unknown>;
 		const derived = parseDerivedBlob(json_fields?.$derived);
 		for (const [field, value] of Object.entries(derived)) {
@@ -5671,14 +5700,15 @@ export class DatabaseServer<
 			if (body?.method && body?.args) {
 				// Resolve dotted paths (e.g. 'ai.complete' → this.ai.complete)
 				const parts = body.method.split('.');
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
 				// oxlint-disable-next-line typescript/no-this-alias
-				let target: any = this;
+				let target: unknown = this;
 				for (let i = 0; i < parts.length - 1; i++) {
-					target = target?.[parts[i]];
+					target = (target as Record<string, unknown> | undefined)?.[parts[i]];
 					if (!target) break;
 				}
-				const fn = target?.[parts[parts.length - 1]];
+				const fn = (target as Record<string, unknown> | undefined)?.[
+					parts[parts.length - 1]
+				];
 				if (typeof fn === 'function') {
 					try {
 						const result = await fn.apply(target, body.args);
@@ -5709,8 +5739,8 @@ export class DatabaseServer<
 		ExpandedFields extends
 			| Array<keyof Table['config']['foreign_keys'] & string>
 			| undefined,
-		Output extends ExpandedFields extends Array<any>
-			? Entity & { expanded: { [K in ExpandedFields[number]]: any } }
+		Output extends ExpandedFields extends Array<unknown>
+			? Entity & { expanded: { [K in ExpandedFields[number]]: Record<string, unknown> } }
 			: Entity,
 	>(entity_type: Type, id: string | number, expand?: ExpandedFields): Output {
 		this.#drainPending();
@@ -5743,12 +5773,13 @@ export class DatabaseServer<
 		}
 
 		// Expand the requested fields
-		const expanded: Record<string, any> = {};
+		const expanded: Record<string, Record<string, unknown>> = {};
 		if (expand?.length) {
+			const values = data as Record<string, unknown>;
 			expand.forEach((field) => {
 				if (!field || !(field in data)) return;
-				if (!(data as any)[field] && (data as any)[field] !== 0) return;
-				if (typeof (data as any)[field] === 'object') return;
+				if (!values[field] && values[field] !== 0) return;
+				if (typeof values[field] === 'object') return;
 				const foreign_key =
 					table.config.foreign_keys[field as keyof typeof table.config.foreign_keys];
 				if (!foreign_key) return;
@@ -5757,7 +5788,7 @@ export class DatabaseServer<
 					const foreign_key_column = this.sanitize(foreign_key.column);
 					const foreign_key_result = this.ctx.storage.sql.exec(
 						`SELECT * FROM ${quoteIdentifier(foreign_key_table)} WHERE ${quoteIdentifier(foreign_key_column)} = ? LIMIT 1`,
-						(data as any)[field],
+						values[field],
 					);
 					const row = foreign_key_result.next()?.value;
 					if (!row) return;
@@ -6118,7 +6149,10 @@ export class DatabaseServer<
 		 * number the last row has, an offset otherwise.
 		 */
 		const primary_key = table.config.primary_key || 'id';
-		const generateCursor = (last_item: any, offset?: number) => {
+		const generateCursor = (
+			last_item: Record<string, unknown> | undefined,
+			offset?: number,
+		) => {
 			if (!last_item) return;
 			const last_id = last_item[primary_key];
 			const use_offset =
@@ -6225,7 +6259,7 @@ export class DatabaseServer<
 			cursor:
 				hits.length >= query.limit
 					? generateCursor(
-							hits[hits.length - 1]?.document,
+							hits[hits.length - 1]?.document as Record<string, unknown> | undefined,
 							// Cumulative: a cursor-decoded query already carries the offset
 							// that produced this page, so the next page starts after both.
 							((query as { offset?: number }).offset ?? 0) + hits.length,
@@ -6445,6 +6479,7 @@ export class DatabaseServer<
 	/** Deletes all the database tables and data. @dangerous */
 	async destroy(): Promise<void> {
 		await this.ctx.storage.deleteAlarm();
+		this.#armed_at = null;
 		// Drops every table too. Dropping them by hand fails once an alarm has
 		// been set: Cloudflare keeps it in a `_cf_*` table nobody else may touch.
 		await this.ctx.storage.deleteAll();
@@ -6491,11 +6526,11 @@ export class DatabaseServer<
 	 */
 	exec<Row extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
 		sql_statement: string,
-		...bindings: any[]
+		...bindings: unknown[]
 	): Row[];
 	exec(
 		sql_statement_or_query_function: string | SqlQueryFn,
-		...bindings: any[]
+		...bindings: unknown[]
 	): Record<string, SqlStorageValue>[] {
 		if (typeof sql_statement_or_query_function === 'string') {
 			const rows = this.ctx.storage.sql
@@ -6515,7 +6550,10 @@ export class DatabaseServer<
 				status: 400,
 			});
 		}
-		if (!(parsed as any)?.__safelyInterpretedSql__) {
+		if (
+			!(parsed as typeof parsed & { __safelyInterpretedSql__?: boolean })
+				?.__safelyInterpretedSql__
+		) {
 			throw new DelightError({
 				message: `Must use the 'sql' tagged template literal to build SQL queries`,
 				status: 400,
@@ -6627,7 +6665,8 @@ export class DatabaseServer<
 				}
 
 				if ('create' in op) {
-					const { type: entity_type, data: unsafe_data, preserve_id } = op.create;
+					const { type: entity_type, preserve_id } = op.create;
+					const unsafe_data = op.create.data as Record<string, unknown>;
 					const table = this.config[entity_type];
 					if (!table || !this.isSearchIndexed(entity_type)) {
 						throw new DelightError({
@@ -6681,7 +6720,7 @@ export class DatabaseServer<
 								? restored_created_at
 								: now.getTime(),
 						updated_at: now.getTime(),
-					}) as any;
+					}) as Record<string, unknown>;
 
 					// For numeric primary keys, we let the database auto-increment the ID
 					if (table.config.primary_key_type === 'number' && restored_id === undefined) {
@@ -6697,13 +6736,18 @@ export class DatabaseServer<
 					const values = updates.map(() => '?').join(', ');
 					const query_sql = `INSERT INTO ${quoteIdentifier(sanitized_table)} (${columns}) VALUES (${values}) RETURNING *;`;
 					const result = this.ctx.storage.sql.exec(query_sql, ...bindings);
-					const output_data = this.toEntityValue(entity_type, result.one()) as any;
+					const output_data = this.toEntityValue(entity_type, result.one()) as Record<
+						string,
+						unknown
+					>;
 					const sparse_entity = table.toSparse(output_data);
-					this.computeFkDerivedFields(entity_type, output_data, sparse_entity as any);
-					const created_id = output_data[primary_key] ?? output_data.id;
+					this.computeFkDerivedFields(entity_type, output_data, sparse_entity);
+					const created_id = (output_data[primary_key] ?? output_data.id) as
+						| string
+						| number;
 					// Derived values first: `indexDocument` and every later read of the
 					// row expect them to be in `$derived` already.
-					this.persistDerivedFields(entity_type, created_id, sparse_entity as any);
+					this.persistDerivedFields(entity_type, created_id, sparse_entity);
 					// Marked touched BEFORE the index write: if `indexDocument` throws
 					// mid-way, the transaction rolls back but the in-memory dictionary
 					// cache was already mutated — the rollback handler must still drop it.
@@ -6717,7 +6761,7 @@ export class DatabaseServer<
 					);
 					this.cascadeReindexReferencing(
 						entity_type,
-						output_data[primary_key] || output_data.id,
+						(output_data[primary_key] || output_data.id) as string | number,
 						touched,
 						now,
 					);
@@ -6747,7 +6791,7 @@ export class DatabaseServer<
 						entity: {
 							type: entity_type,
 							data: output_data,
-							id: output_data[primary_key] || output_data.id,
+							id: (output_data[primary_key] || output_data.id) as string | number,
 							sparse: sparse_entity as Record<string, unknown>,
 						},
 					});
@@ -6756,13 +6800,8 @@ export class DatabaseServer<
 				}
 
 				if ('update' in op) {
-					const {
-						type: entity_type,
-						id,
-						data: unsafe_data,
-						allow_readonly,
-						expected,
-					} = op.update;
+					const { type: entity_type, id, allow_readonly, expected } = op.update;
+					const unsafe_data = op.update.data as Record<string, unknown>;
 					const table = this.config[entity_type];
 					if (!table || !this.isSearchIndexed(entity_type)) {
 						throw new DelightError({
@@ -6823,13 +6862,16 @@ export class DatabaseServer<
 					// persisted, never a recomputation: a cascade may have changed the
 					// referenced rows since, and a wrong "previous" corrupts the statistics.
 					const previous_sparse = {
-						...(table.toSparse(current_data as any) as Record<string, unknown>),
+						...(table.toSparse(current_data as Record<string, unknown>) as Record<
+							string,
+							unknown
+						>),
 						...(this.searchTable(entity_type).derived_fields?.size
 							? parseDerivedBlob(readJsonDerived(current_row as Record<string, unknown>))
 							: {}),
 					};
 					let input_data = structuredClone(current_data);
-					const deepMerge = (current: any, next: any) => {
+					const deepMerge = (current: unknown, next: unknown): unknown => {
 						if (next === undefined) return current;
 						if (
 							typeof current !== 'object' ||
@@ -6852,17 +6894,20 @@ export class DatabaseServer<
 							// assigning it through `current[key]` would write into
 							// Object.prototype for every object in the isolate.
 							if (UNSAFE_MERGE_KEYS.has(key)) continue;
-							current[key] = deepMerge(current[key], next[key]);
+							(current as Record<string, unknown>)[key] = deepMerge(
+								(current as Record<string, unknown>)[key],
+								(next as Record<string, unknown>)[key],
+							);
 						}
 						return current;
 					};
 
 					input_data = table.parse({
-						...deepMerge(input_data, data_copy),
-						[primary_key]: (current_data as any)[primary_key],
+						...(deepMerge(input_data, data_copy) as Record<string, unknown>),
+						[primary_key]: (current_data as Record<string, unknown>)[primary_key],
 						updated_at: now.getTime(),
-						created_at: (current_data as any).created_at,
-					}) as any;
+						created_at: (current_data as Record<string, unknown>).created_at,
+					}) as typeof input_data;
 
 					// SET only the columns whose stored value actually changes (plus
 					// updated_at, which always does). Naming an unchanged column in SET
@@ -6887,7 +6932,9 @@ export class DatabaseServer<
 							entity: {
 								type: entity_type,
 								data: current_data,
-								id: (current_data as any)[primary_key] || (current_data as any).id || id,
+								id: ((current_data as Record<string, unknown>)[primary_key] ||
+									(current_data as Record<string, unknown>).id ||
+									id) as string | number,
 								unchanged: true,
 							},
 						});
@@ -6906,10 +6953,13 @@ export class DatabaseServer<
 					].join(', ');
 					const query_sql = `UPDATE ${quoteIdentifier(sanitized_table)} SET ${updateFields} WHERE ${quoteIdentifier(primary_key)} = ? RETURNING *;`;
 					const result = this.ctx.storage.sql.exec(query_sql, ...bindings);
-					const output_data = this.toEntityValue(entity_type, result.one()) as any;
+					const output_data = this.toEntityValue(entity_type, result.one()) as Record<
+						string,
+						unknown
+					>;
 					const sparse_entity = table.toSparse(output_data);
-					this.computeFkDerivedFields(entity_type, output_data, sparse_entity as any);
-					this.persistDerivedFields(entity_type, id, sparse_entity as any);
+					this.computeFkDerivedFields(entity_type, output_data, sparse_entity);
+					this.persistDerivedFields(entity_type, id, sparse_entity);
 					// Before the index write — see the create branch.
 					touched.wrote = true;
 					this.search.indexDocument(
@@ -6920,7 +6970,7 @@ export class DatabaseServer<
 					);
 					this.cascadeReindexReferencing(
 						entity_type,
-						output_data[primary_key] || output_data.id || id,
+						(output_data[primary_key] || output_data.id || id) as string | number,
 						touched,
 						now,
 					);
@@ -6928,7 +6978,7 @@ export class DatabaseServer<
 					noteEmbedDue(
 						this.queueAutoEmbeds(
 							entity_type,
-							output_data[primary_key] || output_data.id || id,
+							(output_data[primary_key] || output_data.id || id) as string | number,
 							current_data as Record<string, unknown>,
 							output_data as Record<string, unknown>,
 							now.getTime(),
@@ -6944,7 +6994,7 @@ export class DatabaseServer<
 						if (Object.keys(diff.patch).length > 0) {
 							this.recordChange(
 								entity_type,
-								output_data[primary_key] || output_data.id || id,
+								(output_data[primary_key] || output_data.id || id) as string | number,
 								'update',
 								diff.patch,
 								diff.previous,
@@ -6957,7 +7007,7 @@ export class DatabaseServer<
 					// delete an object the row still points at.
 					this.enqueueFileDeletionsForUpdate(
 						entity_type,
-						output_data[primary_key] || output_data.id || id,
+						(output_data[primary_key] || output_data.id || id) as string | number,
 						current_data as Record<string, unknown>,
 						output_data as Record<string, unknown>,
 						now.getTime(),
@@ -6967,7 +7017,7 @@ export class DatabaseServer<
 						entity: {
 							type: entity_type,
 							data: output_data,
-							id: output_data[primary_key] || output_data.id || id,
+							id: (output_data[primary_key] || output_data.id || id) as string | number,
 							sparse: sparse_entity as Record<string, unknown>,
 						},
 					});
@@ -7231,15 +7281,17 @@ export class DatabaseServer<
 	 */
 	private computeFkDerivedFields(
 		entity_type: string,
-		entity_data: Record<string, any>,
-		sparse: Record<string, any>,
-		ref_cache?: Map<string, Record<string, any> | undefined>,
+		entity_data: Record<string, unknown>,
+		sparse: Record<string, unknown>,
+		ref_cache?: Map<string, Record<string, unknown> | undefined>,
 	): void {
-		const table = this.config[entity_type as keyof DatabaseConfig] as any;
+		const table = this.config[entity_type as keyof DatabaseConfig] as
+			| Database.Table
+			| undefined;
 		const derived = table?.config?.derived_fields as
 			| Record<string, { foreign_keys?: string[] }>
 			| undefined;
-		if (!derived) return;
+		if (!table || !derived) return;
 
 		// Collect which FK fields need fetching
 		const fk_fields = new Set<string>();
@@ -7251,14 +7303,14 @@ export class DatabaseServer<
 		if (fk_fields.size === 0) return;
 
 		// Fetch each referenced entity
-		const refs: Record<string, Record<string, any> | undefined> = {};
+		const refs: Record<string, Record<string, unknown> | undefined> = {};
 		for (const fk_field of fk_fields) {
 			const fk_value = entity_data[fk_field];
 			if (fk_value == null) {
 				refs[fk_field] = undefined;
 				continue;
 			}
-			const fk_meta = table.config.foreign_keys[fk_field] as any;
+			const fk_meta = table.config.foreign_keys[fk_field];
 			if (!fk_meta) {
 				refs[fk_field] = undefined;
 				continue;
@@ -7275,7 +7327,9 @@ export class DatabaseServer<
 				);
 				const row = result.one();
 				refs[fk_field] = row
-					? (this.toEntityValue(fk_meta.table, row) as any)
+					? (this.toEntityValue(fk_meta.table as keyof DatabaseConfig & string, row) as
+							| Record<string, unknown>
+							| undefined)
 					: undefined;
 			} catch {
 				refs[fk_field] = undefined;
@@ -7284,10 +7338,17 @@ export class DatabaseServer<
 		}
 
 		// Compute each FK-derived field
-		const table_config = table._ as Record<string, any>;
+		const table_config = table._;
 		for (const [field_name, meta] of Object.entries(derived)) {
 			if (!meta.foreign_keys?.length) continue;
-			const field = table_config[field_name]?._;
+			const field:
+				| {
+						derived_fn?: (
+							data: Record<string, unknown>,
+							refs: Record<string, Record<string, unknown> | undefined>,
+						) => unknown;
+				  }
+				| undefined = table_config[field_name]?._;
 			if (!field?.derived_fn) continue;
 			try {
 				const value = field.derived_fn(entity_data, refs);
@@ -7334,10 +7395,12 @@ export class DatabaseServer<
 		// Every dependent row references the same triggering entity (and usually
 		// the same handful of other rows) — memoize them instead of re-fetching
 		// and re-parsing per dependent row
-		const ref_cache = new Map<string, Record<string, any> | undefined>();
+		const ref_cache = new Map<string, Record<string, unknown> | undefined>();
 
 		for (const dep of dependents) {
-			const dep_table = this.config[dep.table as keyof DatabaseConfig] as any;
+			const dep_table = this.config[dep.table as keyof DatabaseConfig] as
+				| Database.Table
+				| undefined;
 			if (!dep_table || !this.isSearchIndexed(dep.table)) continue;
 
 			// Find all records in dep.table where dep.fk_field = entity_id
@@ -7352,7 +7415,7 @@ export class DatabaseServer<
 				const dep_entity = this.toEntityValue(
 					dep.table as keyof DatabaseConfig & string,
 					row,
-				) as any;
+				) as Record<string, unknown> | undefined;
 				if (!dep_entity) continue;
 
 				const dep_pk = dep_table.config.primary_key || 'id';
@@ -7393,7 +7456,7 @@ export class DatabaseServer<
 				dep_entity.updated_at = ts;
 
 				// Recompute sparse (same-table derived first, then FK-derived)
-				const sparse = dep_table.toSparse(dep_entity) as any;
+				const sparse = dep_table.toSparse(dep_entity);
 				this.computeFkDerivedFields(dep.table, dep_entity, sparse, ref_cache);
 
 				// Timestamp bump and `$derived` persist (persistDerivedFields' blob
@@ -7473,12 +7536,12 @@ export class DatabaseServer<
 		for (const [key, field_value] of Object.entries(json_fields)) {
 			if (temp[key] === undefined || temp[key] === null) temp[key] = field_value;
 		}
-		delete (temp as any).json;
-		delete (temp as any)[WRITE_MARK_COLUMN];
+		delete temp.json;
+		delete temp[WRITE_MARK_COLUMN];
 		// `$derived` is the search engine's reserved sub-object of the `json`
 		// column (§7.0): FK/same-table derived search values with no column of
 		// their own. It is index/sync machinery, never app-visible entity data.
-		delete (temp as any).$derived;
+		delete temp.$derived;
 		for (const key in temp) {
 			// `sv$` columns are the search engine's generated sort/filter columns —
 			// SELECT * returns them, but they are index machinery, not entity data.
@@ -7486,7 +7549,7 @@ export class DatabaseServer<
 		}
 		// Convert BOOLEAN columns back from sqlite's 0/1 to real booleans
 		for (const column of this.columnMeta(entity_type).boolean_columns) {
-			if (typeof temp[column] === 'number') (temp as any)[column] = !!temp[column];
+			if (typeof temp[column] === 'number') temp[column] = !!temp[column];
 		}
 		return temp as Data;
 	}
@@ -7495,11 +7558,10 @@ export class DatabaseServer<
 	 * Converts the given entity to a sqlite record.
 	 * This is necessary because some fields are stored in the 'json' column as a JSON object.
 	 */
-	private toSqliteValue<
-		Type extends keyof DatabaseConfig & string,
-		Table extends DatabaseConfig[Type],
-		Data extends Database.Entity<Table>,
-	>(entity_type: Type, input_data?: Data): Record<string, SqlStorageValue> | undefined {
+	private toSqliteValue<Type extends keyof DatabaseConfig & string>(
+		entity_type: Type,
+		input_data?: Record<string, unknown>,
+	): Record<string, SqlStorageValue> | undefined {
 		const table = this.config[entity_type];
 		if (!table) {
 			throw new DelightError({
@@ -7519,41 +7581,47 @@ export class DatabaseServer<
 		}
 		return {
 			...absent,
-			...Object.entries(input_data).reduce((acc, [key, value]) => {
-				if (column_names.has(key)) {
-					if (value === undefined || value === null) {
-						(acc as any)[key] = null;
-					} else if (value instanceof Date) {
-						// Convert to the column's declared type: string fields get ISO
-						// text in their declared format, everything else gets epoch ms
-						const field = table._[key]?._;
-						if (field?.type === 'string') {
-							const iso = value.toISOString();
-							(acc as any)[key] =
-								field.format === 'date'
-									? iso.slice(0, 10)
-									: field.format === 'time'
-										? iso.slice(11, 19)
-										: iso;
+			...Object.entries(input_data).reduce<Record<string, SqlStorageValue>>(
+				(acc, [key, value]) => {
+					if (column_names.has(key)) {
+						if (value === undefined || value === null) {
+							acc[key] = null;
+						} else if (value instanceof Date) {
+							// Convert to the column's declared type: string fields get ISO
+							// text in their declared format, everything else gets epoch ms
+							const field = table._[key]?._;
+							if (field?.type === 'string') {
+								const iso = value.toISOString();
+								acc[key] =
+									field.format === 'date'
+										? iso.slice(0, 10)
+										: field.format === 'time'
+											? iso.slice(11, 19)
+											: iso;
+							} else {
+								acc[key] = value.getTime();
+							}
+						} else if (typeof value === 'boolean') {
+							// Durable Object SQLite only accepts null/number/string/ArrayBuffer bindings
+							acc[key] = value ? 1 : 0;
+						} else if (typeof value === 'object') {
+							acc[key] = JSON.stringify(value);
 						} else {
-							(acc as any)[key] = value.getTime();
+							acc[key] = value as SqlStorageValue;
 						}
-					} else if (typeof value === 'boolean') {
-						// Durable Object SQLite only accepts null/number/string/ArrayBuffer bindings
-						(acc as any)[key] = value ? 1 : 0;
-					} else if (typeof value === 'object') {
-						(acc as any)[key] = JSON.stringify(value);
-					} else {
-						(acc as any)[key] = value;
 					}
-				}
-				return acc;
-			}, {}),
-			json: JSON.stringify(
-				Object.entries(input_data).reduce((acc, [key, value]) => {
-					if (!column_names.has(key)) (acc as any)[key] = value;
 					return acc;
-				}, {}),
+				},
+				{},
+			),
+			json: JSON.stringify(
+				Object.entries(input_data).reduce<Record<string, unknown>>(
+					(acc, [key, value]) => {
+						if (!column_names.has(key)) acc[key] = value;
+						return acc;
+					},
+					{},
+				),
 			),
 		};
 	}

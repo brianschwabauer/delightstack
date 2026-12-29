@@ -5,7 +5,7 @@ import type {
 	BooleanField,
 	Carried,
 	ServerOnly,
-	DatabaseFieldType,
+	DatabaseFieldBase,
 	DefaultedValue,
 	DerivedValue,
 	Description,
@@ -44,12 +44,16 @@ import type {
 import { FieldValidator } from './validation.js';
 
 /**
- * The loose runtime shape of a field definition that the shared builder
- * methods mutate. Subclasses narrow `_` to their concrete field interface.
+ * The runtime shape of a field definition that the shared builder methods
+ * mutate. Subclasses narrow `_` to their concrete field interface.
  */
-interface AnyFieldState {
-	type: DatabaseFieldType;
-	[key: string]: any;
+interface AnyFieldState extends DatabaseFieldBase {
+	derived?: boolean;
+	derived_foreign_keys?: string[];
+	derived_fn?: (
+		data: Record<string, unknown>,
+		refs: Record<string, Record<string, unknown> | undefined>,
+	) => unknown;
 }
 
 /**
@@ -196,7 +200,9 @@ abstract class ScalarFieldGenerator<Value> extends SearchableFieldGenerator {
 	/** Sets the default value for the field - applied when the value is undefined/omitted */
 	default(def: Exclude<Value, undefined>): Omit<DefaultedValue<this>, 'default'>;
 	default(def: () => Exclude<Value, undefined>): Omit<DefaultedValue<this>, 'default'>;
-	default(def: any): Omit<DefaultedValue<this>, 'default'> {
+	default(
+		def: Exclude<Value, undefined> | (() => Exclude<Value, undefined>),
+	): Omit<DefaultedValue<this>, 'default'> {
 		this._.default_value = def;
 		this._.has_default = true;
 		return this as Omit<DefaultedValue<this>, 'default'>;
@@ -211,6 +217,8 @@ abstract class ScalarFieldGenerator<Value> extends SearchableFieldGenerator {
 		return this;
 	}
 
+	// `data` and `refs` rows stay `any`: a field is built before its table, so
+	// no row type exists yet, and the callback reads fields it knows are there.
 	/**
 	 * Marks this field as derived (computed from other fields).
 	 * Derived fields are search-only: NOT stored in SQLite or included in Entity,
@@ -234,8 +242,8 @@ abstract class ScalarFieldGenerator<Value> extends SearchableFieldGenerator {
 		'derived' | 'searchable' | 'readonly'
 	>;
 	derived(
-		fn_or_fks: any,
-		fn?: any,
+		fn_or_fks: string[] | NonNullable<AnyFieldState['derived_fn']>,
+		fn?: NonNullable<AnyFieldState['derived_fn']>,
 	): Omit<
 		ReadOnly<Searchable<DerivedValue<this>>>,
 		'derived' | 'searchable' | 'readonly'
@@ -901,7 +909,7 @@ export class ArrayFieldGenerator<
 
 /** Helper objects used to generate fields of given types with given properties */
 type _FieldGenerator =
-	| PrimaryKeyGenerator<any>
+	| PrimaryKeyGenerator<'string' | 'number'>
 	| StringFieldGenerator
 	| NumberFieldGenerator
 	| BooleanFieldGenerator
@@ -911,9 +919,12 @@ type _FieldGenerator =
 	| FileFieldGenerator
 	| ForeignKeyFieldGenerator
 	| GeopointFieldGenerator
-	| ObjectFieldGenerator<any>
-	| ArrayFieldGenerator<any>;
+	| ObjectFieldGenerator<Record<string, FieldGenerator>>
+	| ArrayFieldGenerator<FieldGenerator>;
 
+// `_` stays `any`: it is the escape hatch of the recursive field types. Typed as
+// `DatabaseField`, `Database.Entity<Database.Table>` expands into a deeply nested
+// union and every generic table becomes incomparable with its concrete ones.
 export type FieldGenerator = Partial<_FieldGenerator> & { readonly _: any };
 
 /** Resolves a foreignKey `table` option (table object or name string) to the table's name */
@@ -1047,7 +1058,9 @@ export class DatabaseGenerator {
 	enum<const Pairs extends { value: string; label: string }[]>(
 		values: Pairs,
 	): EnumFieldGenerator<{ -readonly [K in keyof Pairs]: Pairs[K]['value'] }>;
-	enum(values: any): any {
+	enum(
+		values: string[] | { value: string; label: string }[],
+	): EnumFieldGenerator<string[]> {
 		return new EnumFieldGenerator(values);
 	}
 

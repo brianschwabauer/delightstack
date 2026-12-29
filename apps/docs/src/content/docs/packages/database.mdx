@@ -110,7 +110,9 @@ const post = await db.get('post', post_id); // Database.Entity<typeof postTable>
 ```
 
 For declarative CRUD routes, mount `createDatabaseHandle()` from
-`@delightstack/database/server` in your SvelteKit `handle`.
+`@delightstack/database/server` in your SvelteKit `handle`. Every route it serves, reads
+included, answers a 401 without `event.locals.session`; pass `requireAuth: false` to make
+reads public.
 
 ## 4. The reactive client
 

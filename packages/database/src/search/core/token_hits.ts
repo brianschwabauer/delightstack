@@ -60,7 +60,7 @@ export class TokenHits {
 	/** Drop every document `keep` rejects (a filter applied after scoring). */
 	retain(keep: (doc_id: string) => boolean): void {
 		const map = this.#sets ?? this.#masks;
-		for (const doc_id of [...map.keys()]) if (!keep(doc_id)) map.delete(doc_id);
+		for (const doc_id of map.keys()) if (!keep(doc_id)) map.delete(doc_id);
 	}
 
 	/** Every document that matched at least one query token, in no order. */

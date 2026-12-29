@@ -732,10 +732,10 @@ export class SqliteSearchStore {
 			`UPDATE search_state SET doc_count = 0 WHERE entity_type = ?;`,
 			entity_type,
 		);
-		for (const key of [...this.#dictionaries.keys()]) {
+		for (const key of this.#dictionaries.keys()) {
 			if (key.startsWith(`${entity_type}\u0000`)) this.#dictionaries.delete(key);
 		}
-		for (const key of [...this.#field_ids.keys()]) {
+		for (const key of this.#field_ids.keys()) {
 			if (key.startsWith(`${entity_type}\u0000`)) this.#field_ids.delete(key);
 		}
 	}
