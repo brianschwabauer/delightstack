@@ -434,6 +434,12 @@
 					padding: 0;
 					position: sticky;
 					margin: -1.5rem -1rem 0.5rem -1.25rem;
+					/* An action at the end sits as far from the panel's side as from
+					   its top: half a rem plus what the bar leaves above a control. */
+					margin-inline-end: calc(
+						-2rem +
+							(4rem - var(--control-font-1, 1rem) * var(--control-height-ratio, 3)) / 2
+					);
 					height: 4rem;
 					top: calc(-2rem - 1px);
 					bottom: unset;
@@ -446,6 +452,11 @@
 						padding-inline-start: 1.25rem;
 						/*padding-block-start: 0.5rem;*/
 						margin-block-start: -1rem;
+						/* The bar starts half a rem lower here, so its end does too */
+						margin-inline-end: calc(
+							-1.5rem +
+								(4rem - var(--control-font-1, 1rem) * var(--control-height-ratio, 3)) / 2
+						);
 					}
 				}
 			}
