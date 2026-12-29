@@ -56,7 +56,12 @@ import {
 	type CrdtHandle,
 	type CrdtStorage,
 } from '../client/index.js';
-import { LoopbackNetwork, tick, waitFor } from './client_harness.js';
+import {
+	LoopbackNetwork,
+	tick,
+	waitFor,
+	type LoopbackTransport,
+} from './client_harness.js';
 
 const NODE_ID = 'node-1';
 
@@ -553,7 +558,10 @@ describe('eviction and quota', () => {
 		);
 		transport.setConnected(false);
 		client.close('unacked');
+		// Refused: unsent work stays resident. The sweep below runs in another
+		// client, so this one's residency is not what protects it there.
 		await client.evict('unacked');
+		expect(client.listOpen()).toEqual(['unacked']);
 
 		expect((await storage.list()).map((meta) => meta.node_id).sort()).toEqual([
 			'cold',
@@ -564,10 +572,18 @@ describe('eviction and quota', () => {
 		).toBe(true);
 
 		// A quota small enough that everything is over it. The sweeper still
-		// refuses to touch the document holding unsynced work.
+		// refuses to touch the document holding unsynced work. The storage claims
+		// to be unavailable so this client does not load `unacked` at startup:
+		// residency would protect it too, and this is about `has_unacked`.
 		const squeezed = new CrdtClient({
 			transport: network.transport('device-b'),
-			storage,
+			storage: {
+				available: false,
+				open: (node_id) => storage.open(node_id),
+				list: () => storage.list(),
+				remove: (node_id) => storage.remove(node_id),
+				usage: () => storage.usage(),
+			},
 			actor: 'user:a',
 			quota_bytes: 32,
 		});
@@ -869,5 +885,370 @@ describe('sync state', () => {
 		});
 		expect(handle.pending_count).toBe(0);
 		expect(client.last_error).toBeNull();
+	});
+});
+
+describe('unsent work stays resident', () => {
+	let network: LoopbackNetwork;
+
+	beforeEach(() => {
+		network = new LoopbackNetwork();
+		return () => network.close();
+	});
+
+	/**
+	 * Leave `text` on disk as one unacked commit, the way a tab that wrote
+	 * offline and then closed leaves it.
+	 */
+	async function storeUnsent(storage: MemoryCrdtStorage, text: string): Promise<void> {
+		const transport = network.transport('device-a');
+		transport.connected = false;
+		const writer = new CrdtClient({
+			transport,
+			storage,
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+		});
+		const handle = await writer.open(NODE_ID);
+		await handle.ready();
+		write(handle, 0, text);
+		await writer.destroy();
+		network.transports.delete(transport);
+		expect(
+			(await storage.list()).find((meta) => meta.node_id === NODE_ID)?.has_unacked,
+		).toBe(true);
+	}
+
+	function updatesFor(transport: LoopbackTransport): number {
+		return transport.sent.filter(
+			(message) => message.type === 'update' && message.node_id === NODE_ID,
+		).length;
+	}
+
+	function subscribesFor(transport: LoopbackTransport): number {
+		return transport.sent.filter(
+			(message) => message.type === 'subscribe' && message.node_id === NODE_ID,
+		).length;
+	}
+
+	it('is not evicted offline, is sent and acked on reconnect, and is evicted after', async () => {
+		const served = network.doc(NODE_ID);
+		const storage = new MemoryCrdtStorage();
+		const transport = network.transport('device-a');
+		transport.connected = false;
+		const client = new CrdtClient({
+			transport,
+			storage,
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+			send_debounce_ms: 0,
+			idle_evict_ms: 5,
+		});
+		const handle = await client.open(NODE_ID);
+		await handle.ready();
+		write(handle, 0, 'written offline');
+		client.close(NODE_ID);
+
+		// Several idle windows pass with the connection down.
+		await tick(40);
+		expect(client.listOpen()).toEqual([NODE_ID]);
+		expect(client.pending_count).toBe(1);
+
+		transport.setConnected(true);
+		await waitFor(() => client.pending_count === 0, { label: 'the commit to be acked' });
+		expect(textOf(served.server.document)).toBe('written offline');
+
+		await waitFor(() => client.listOpen().length === 0, {
+			label: 'the eviction after the ack',
+		});
+		expect(storage.docs.get(NODE_ID)?.snapshot).toBeTruthy();
+		expect((await storage.list())[0]?.has_unacked).toBe(false);
+	});
+
+	it('a fresh client sends stored unsent commits once connected, without an open()', async () => {
+		const served = network.doc(NODE_ID);
+		const storage = new MemoryCrdtStorage();
+		await storeUnsent(storage, 'left on disk');
+
+		network.ack_enabled = false;
+		const transport = network.transport('device-a');
+		transport.connected = false;
+		const client = new CrdtClient({
+			transport,
+			storage,
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+			send_debounce_ms: 0,
+			idle_evict_ms: 5,
+		});
+
+		await waitFor(() => client.pending_count === 1, {
+			label: 'startup to load the stored document',
+		});
+		expect(client.listOpen()).toEqual([NODE_ID]);
+		expect(client.sync_state).toBe('offline');
+		// Offline, and past several idle windows: still resident.
+		await tick(20);
+		expect(client.listOpen()).toEqual([NODE_ID]);
+		expect(served.received).toHaveLength(0);
+
+		// Connected, but the server is not acking yet: sent, still pending.
+		transport.setConnected(true);
+		await waitFor(() => served.received.length >= 1, {
+			label: 'the stored commit to be sent',
+		});
+		expect(client.pending_count).toBe(1);
+		expect(client.sync_state).toBe('syncing');
+		expect(textOf(served.server.document)).toBe('left on disk');
+
+		network.ack_enabled = true;
+		transport.setConnected(false);
+		transport.setConnected(true);
+		await waitFor(() => client.pending_count === 0, { label: 'the ack' });
+		expect(client.sync_state).toBe('synced');
+		// One op_id however many times it went out, so the server holds it once.
+		expect(new Set(served.received).size).toBe(1);
+		expect(served.server.listUpdates({})).toHaveLength(1);
+
+		await waitFor(() => client.listOpen().length === 0, {
+			label: 'the eviction after the ack',
+		});
+		expect((await storage.list())[0]?.has_unacked).toBe(false);
+	});
+
+	it('syncs stored unsent commits over a transport that is connected from the start', async () => {
+		const served = network.doc(NODE_ID);
+		const storage = new MemoryCrdtStorage();
+		await storeUnsent(storage, 'no connection event');
+
+		// Connected at construction and never toggled, like a transport that
+		// starts optimistic: no `onConnectionChange` ever fires.
+		const client = new CrdtClient({
+			transport: network.transport('device-a'),
+			storage,
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+			send_debounce_ms: 0,
+		});
+		await waitFor(() => textOf(served.server.document) === 'no connection event', {
+			label: 'the stored commit to reach the server',
+		});
+		await waitFor(() => client.pending_count === 0, { label: 'the ack' });
+		expect(client.sync_state).toBe('synced');
+	});
+
+	it('an open() while startup is loading the document gets the same handle and a reference', async () => {
+		network.doc(NODE_ID);
+		const storage = new MemoryCrdtStorage();
+		await storeUnsent(storage, 'joined');
+
+		// Hold startup's load of the store until the caller's open() is waiting.
+		let release_open!: () => void;
+		const open_gate = new Promise<void>((resolve) => {
+			release_open = resolve;
+		});
+		let store_opens = 0;
+		const gated: CrdtStorage = {
+			available: true,
+			list: () => storage.list(),
+			remove: (node_id) => storage.remove(node_id),
+			usage: () => storage.usage(),
+			async open(node_id) {
+				store_opens += 1;
+				await open_gate;
+				return storage.open(node_id);
+			},
+		};
+		const client = new CrdtClient({
+			transport: network.transport('device-a'),
+			storage: gated,
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+			send_debounce_ms: 0,
+			idle_evict_ms: 5,
+		});
+		await waitFor(() => store_opens === 1, { label: 'startup to open the store' });
+		const opening = client.open(NODE_ID);
+		release_open();
+		const handle = await opening;
+		expect(store_opens).toBe(1);
+		expect(textOf(handle.doc)).toBe('joined');
+
+		await waitFor(() => client.pending_count === 0, { label: 'the ack' });
+		// Acked, and well past the idle window, but the caller still holds it.
+		await tick(20);
+		expect(client.listOpen()).toEqual([NODE_ID]);
+
+		client.close(NODE_ID);
+		await waitFor(() => client.listOpen().length === 0, {
+			label: 'the eviction after the last reader',
+		});
+	});
+
+	it('a stored document whose commit is refused reports it once and sends nothing more', async () => {
+		network.doc(NODE_ID);
+		const storage = new MemoryCrdtStorage();
+		await storeUnsent(storage, 'not yours');
+
+		// The server refuses this document's updates for good, as a 403 would.
+		const route = network.handle.bind(network);
+		network.handle = (from, message) => {
+			if (message.type === 'update' && message.node_id === NODE_ID) {
+				throw new DelightError({ status: 403, code: 'forbidden', message: 'Not yours.' });
+			}
+			route(from, message);
+		};
+
+		const resets: { node_id: string; unacked_ops: number; reason: string }[] = [];
+		const transport = network.transport('device-a');
+		const client = new CrdtClient({
+			transport,
+			storage,
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+			send_debounce_ms: 0,
+			idle_evict_ms: 5,
+			on_reset: (info) => resets.push(info),
+		});
+		await waitFor(() => resets.length > 0, { label: 'the refusal' });
+		expect(resets).toEqual([{ node_id: NODE_ID, unacked_ops: 1, reason: 'refused' }]);
+		expect(client.sync_state).toBe('error');
+		expect(client.last_error).toMatchObject({ code: 'forbidden', node_id: NODE_ID });
+		const updates = updatesFor(transport);
+		const subscribes = subscribesFor(transport);
+		expect(updates).toBe(1);
+
+		// Idle windows and a reconnect: no resend, no second report.
+		await tick(30);
+		transport.setConnected(false);
+		transport.setConnected(true);
+		await tick(30);
+		expect(updatesFor(transport)).toBe(updates);
+		expect(subscribesFor(transport)).toBe(subscribes);
+		expect(resets).toHaveLength(1);
+		// Kept for the app's recovery: the unsent work is still readable.
+		expect(client.listOpen()).toEqual([NODE_ID]);
+		expect(client.pending_count).toBe(1);
+	});
+
+	it('a stored document whose subscribe is refused reports it with its node_id and does not retry on its own', async () => {
+		network.doc(NODE_ID);
+		const storage = new MemoryCrdtStorage();
+		await storeUnsent(storage, 'gone elsewhere');
+
+		// A transport that answers a refused HTTP sync the way DelightWrite's
+		// does: an error naming the node, and no `op_id`.
+		let refusals = 0;
+		const route = network.handle.bind(network);
+		network.handle = (from, message) => {
+			if (message.type === 'subscribe' && message.node_id === NODE_ID) {
+				refusals += 1;
+				from.deliver({
+					type: 'error',
+					node_id: NODE_ID,
+					code: 'http_404',
+					message: 'The server refused this document (404).',
+				});
+				return;
+			}
+			route(from, message);
+		};
+
+		const transport = network.transport('device-a');
+		const client = new CrdtClient({
+			transport,
+			storage,
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+			send_debounce_ms: 0,
+			idle_evict_ms: 5,
+		});
+		await waitFor(() => refusals === 1, { label: 'the refusal' });
+		expect(client.sync_state).toBe('error');
+		expect(client.last_error).toMatchObject({ code: 'http_404', node_id: NODE_ID });
+
+		// Several idle windows: nothing asks again, and nothing is sent.
+		await tick(40);
+		expect(refusals).toBe(1);
+		expect(subscribesFor(transport)).toBe(1);
+		expect(updatesFor(transport)).toBe(0);
+		expect(client.listOpen()).toEqual([NODE_ID]);
+		expect(client.pending_count).toBe(1);
+	});
+
+	it('open() after destroy() rejects, including for a caller waiting on startup', async () => {
+		network.doc(NODE_ID);
+		const storage = new MemoryCrdtStorage();
+		await storeUnsent(storage, 'never loaded');
+
+		// Startup's load of the stored document is held at the store open.
+		let release_open: () => void = () => {};
+		const gate = new Promise<void>((resolve) => (release_open = resolve));
+		let store_opens = 0;
+		const gated: CrdtStorage = {
+			available: true,
+			list: () => storage.list(),
+			remove: (node_id) => storage.remove(node_id),
+			usage: () => storage.usage(),
+			async open(node_id) {
+				store_opens += 1;
+				await gate;
+				return storage.open(node_id);
+			},
+		};
+		const client = new CrdtClient({
+			transport: network.transport('device-a'),
+			storage: gated,
+			actor: 'user:a',
+			bootstrap_timeout_ms: 5,
+			send_debounce_ms: 0,
+		});
+		await waitFor(() => store_opens === 1, { label: 'startup to open the store' });
+		const waiting = client.open(NODE_ID);
+		const destroyed = client.destroy();
+		release_open();
+		await destroyed;
+
+		await expect(waiting).rejects.toMatchObject({ code: 'client_destroyed' });
+		await expect(client.open('another')).rejects.toMatchObject({
+			code: 'client_destroyed',
+		});
+		// Nothing was loaded into the dead client: one store open, startup's own.
+		expect(store_opens).toBe(1);
+		expect(client.listOpen()).toEqual([]);
+	});
+
+	it('a client with nothing stored, or memory only, starts as before', async () => {
+		// No storage given, and Node has no OPFS: the memory fallback.
+		const transport = network.transport('device-a');
+		const memory_only = new CrdtClient({ transport, actor: 'user:a' });
+		await tick(5);
+		expect(memory_only.listOpen()).toEqual([]);
+		expect(memory_only.pending_count).toBe(0);
+		expect(memory_only.sync_state).toBe('synced');
+		expect(memory_only.last_error).toBeNull();
+		expect(transport.sent).toHaveLength(0);
+
+		// A backend that is not available here is never listed.
+		let lists = 0;
+		const unavailable: CrdtStorage = {
+			available: false,
+			async list() {
+				lists += 1;
+				throw new DelightError({ status: 500, code: 'no_storage', message: 'none' });
+			},
+			open: (node_id) => new MemoryCrdtStorage().open(node_id),
+			remove: async () => {},
+			usage: async () => 0,
+		};
+		const without = new CrdtClient({
+			transport: network.transport('device-b'),
+			storage: unavailable,
+			actor: 'user:a',
+		});
+		await tick(5);
+		expect(lists).toBe(0);
+		expect(without.last_error).toBeNull();
+		expect(without.listOpen()).toEqual([]);
 	});
 });

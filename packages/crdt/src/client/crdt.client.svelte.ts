@@ -50,7 +50,12 @@ import {
 } from '../loro.client.js';
 import type { Actor, Frontier } from '../types.js';
 import { EMPTY_FRONTIER, encodeFrontier } from './frontier.js';
-import { MemoryCrdtStorage, type CrdtDocStore, type CrdtStorage } from './storage.js';
+import {
+	MemoryCrdtStorage,
+	type CrdtDocStore,
+	type CrdtStorage,
+	type StoredDocMeta,
+} from './storage.js';
 import { IdbCrdtStorage } from './idb.storage.js';
 import { OpfsCrdtStorage } from './opfs.storage.js';
 import type { CrdtInboundMessage, CrdtTransport } from './transport.js';
@@ -632,6 +637,11 @@ export class CrdtClient {
 
 	#residents = new Map<string, Resident>();
 	#opening = new Map<string, Promise<CrdtHandle>>();
+	/** Stored documents with unsent commits that startup is loading right now. */
+	#restoring = new Map<string, Promise<void>>();
+	/** Settles once startup has loaded every stored document with unsent commits. */
+	#restored: Promise<void>;
+	#destroyed = false;
 	#unsubscribers: Array<() => void> = [];
 
 	#connected = $state(false);
@@ -676,6 +686,8 @@ export class CrdtClient {
 				for (const resident of this.#residents.values()) resident.handle.requestSync();
 			}),
 		);
+
+		this.#restored = this.#restoreUnacked();
 	}
 
 	/** Reactive. The unified indicator from `03-sync-and-offline.md`. */
@@ -692,7 +704,10 @@ export class CrdtClient {
 		return this.#last_error;
 	}
 
-	/** Reactive. Local commits across all open documents that are unacked. */
+	/**
+	 * Reactive. Local commits across all resident documents that are unacked,
+	 * including the ones startup loaded because they held unsent commits.
+	 */
 	get pending_count(): number {
 		return this.#pending_count;
 	}
@@ -704,8 +719,26 @@ export class CrdtClient {
 	 * so it is fast and works offline. The returned handle is still `loading`:
 	 * **await `handle.ready()` before mounting an editor.** See the module
 	 * comment for why that ordering is not a nicety.
+	 *
+	 * Rejects with `client_destroyed` once {@link destroy} has been called,
+	 * including for a caller that was waiting on startup's load of that
+	 * document.
 	 */
 	open(node_id: string): Promise<CrdtHandle> {
+		// A destroyed client has stopped listening to its transport and closed
+		// its stores, so a document loaded into it now would never sync and
+		// never be closed. This is also what a caller waiting on startup's load
+		// gets when the client is destroyed under it.
+		if (this.#destroyed) {
+			return Promise.reject(
+				new DelightError({
+					message: 'This document client has been destroyed.',
+					status: 409,
+					code: 'client_destroyed',
+					detail: `open(${node_id}) after destroy()`,
+				}),
+			);
+		}
 		const resident = this.#residents.get(node_id);
 		if (resident) {
 			resident.refs += 1;
@@ -715,6 +748,10 @@ export class CrdtClient {
 			}
 			return Promise.resolve(resident.handle);
 		}
+		// Startup is loading this one. Once it is resident, opening it is the
+		// resident path above, which is what takes this caller's reference.
+		const restoring = this.#restoring.get(node_id);
+		if (restoring) return restoring.then(() => this.open(node_id));
 		const in_flight = this.#opening.get(node_id);
 		if (in_flight) return in_flight;
 
@@ -744,15 +781,19 @@ export class CrdtClient {
 	 * Write the document's snapshot and drop the Loro instance from memory.
 	 *
 	 * Memory only — the local copy stays on disk and a later {@link open}
-	 * restores from it. A document with unacked local commits is **not** evicted:
-	 * dropping it would leave nothing in memory to resend from until something
-	 * reopened it.
+	 * restores from it. A document with unacked local commits is **not** evicted,
+	 * online or offline: a reconnect resends only what is resident, so dropping it
+	 * would strand those commits until something reopened it. It is tried again
+	 * after another `idle_evict_ms`, and goes once its commits are acked.
 	 */
 	async evict(node_id: string): Promise<void> {
 		const resident = this.#residents.get(node_id);
 		if (!resident) return;
-		if (resident.handle.has_unacked && this.transport.connected) {
+		if (resident.handle.has_unacked) {
 			// Try again after another idle window rather than stranding the ops.
+			// One timer per document: a caller's evict() can land while the idle
+			// timer is still armed.
+			if (resident.evict_timer) clearTimeout(resident.evict_timer);
 			resident.evict_timer = setTimeout(() => {
 				void this.evict(node_id);
 			}, this.#idle_evict_ms);
@@ -775,6 +816,9 @@ export class CrdtClient {
 	 * why the client never does this on its own.
 	 */
 	async purge(node_id: string): Promise<void> {
+		// A document startup is still loading has an open store; let it land so
+		// the copy is removed with nothing left holding it.
+		await this.#restoring.get(node_id);
 		const resident = this.#residents.get(node_id);
 		if (resident) {
 			if (resident.evict_timer) clearTimeout(resident.evict_timer);
@@ -801,8 +845,12 @@ export class CrdtClient {
 
 	/** Snapshot and drop everything, then stop listening to the transport. */
 	async destroy(): Promise<void> {
+		this.#destroyed = true;
 		for (const unsubscribe of this.#unsubscribers) unsubscribe();
 		this.#unsubscribers = [];
+		// Startup stops after the document it is loading and closes that one
+		// itself, so nothing it opened outlives this.
+		await this.#restored;
 		// oxlint-disable-next-line no-useless-spread -- the loop deletes from #residents and awaits, so it walks a copy
 		for (const node_id of [...this.#residents.keys()]) {
 			const resident = this.#residents.get(node_id);
@@ -896,6 +944,77 @@ export class CrdtClient {
 		return handle;
 	}
 
+	/**
+	 * Make every stored document that holds unsent commits resident.
+	 *
+	 * A reconnect resends only what is resident, so without this a document
+	 * written offline and then evicted, or left on disk when the last tab
+	 * closed, would sync only when something happened to open it again. Loading
+	 * rebuilds its outbox from the pending log, the `subscribe` sent here is
+	 * answered like any other, and the post-handshake resend does the rest.
+	 * Each one is held with no readers and the idle timer armed: {@link evict}
+	 * keeps it until its commits are acked and drops it after that.
+	 *
+	 * One at a time, so a large backlog is never many loads at once.
+	 */
+	async #restoreUnacked(): Promise<void> {
+		if (!this.storage.available) return;
+		let stored: StoredDocMeta[];
+		try {
+			stored = await this.storage.list();
+		} catch (cause) {
+			this.reportError({
+				code: errorCode(cause, 'storage_list_failed'),
+				message: errorMessage(cause, 'Local storage could not be read.'),
+			});
+			return;
+		}
+		for (const meta of stored) {
+			if (this.#destroyed) return;
+			if (!meta.has_unacked) continue;
+			const node_id = meta.node_id;
+			// Opened by a caller in the meantime, so it is resident through them.
+			if (this.#residents.has(node_id) || this.#opening.has(node_id)) continue;
+			const loading = this.#restore(node_id);
+			this.#restoring.set(node_id, loading);
+			await loading;
+			this.#restoring.delete(node_id);
+		}
+	}
+
+	/** Load one stored document and hold it with no readers. Never throws. */
+	async #restore(node_id: string): Promise<void> {
+		let handle: Handle | null = null;
+		try {
+			await loroReady();
+			const store = await this.storage.open(node_id);
+			handle = new Handle(this, node_id, store);
+			await handle.hydrate(this.#bootstrap_timeout_ms);
+		} catch (cause) {
+			await handle?.releaseStore().catch(() => {});
+			this.reportError({
+				code: errorCode(cause, 'storage_load_failed'),
+				message: errorMessage(
+					cause,
+					'A document with unsent changes could not be loaded.',
+				),
+				node_id,
+			});
+			return;
+		}
+		if (this.#destroyed) {
+			await handle.close();
+			return;
+		}
+		const resident: Resident = { handle, refs: 0, evict_timer: null };
+		this.#residents.set(node_id, resident);
+		resident.evict_timer = setTimeout(() => {
+			void this.evict(node_id);
+		}, this.#idle_evict_ms);
+		this.recount();
+		handle.requestSync();
+	}
+
 	#receive(message: CrdtInboundMessage): void {
 		if (message.type === 'error') {
 			// An `op_id` is a permanent refusal of that update. Without dropping
@@ -922,6 +1041,14 @@ export class CrdtClient {
 		else if (message.type === 'broadcast') resident.handle.applyRemote(message.blob);
 		else if (message.type === 'ack') resident.handle.applyAck(message.op_id);
 	}
+}
+
+function errorCode(cause: unknown, fallback: string): string {
+	return cause instanceof DelightError && cause.code ? cause.code : fallback;
+}
+
+function errorMessage(cause: unknown, fallback: string): string {
+	return cause instanceof Error && cause.message ? cause.message : fallback;
 }
 
 function resolveStorage(storage: CrdtClientConfig['storage']): CrdtStorage {

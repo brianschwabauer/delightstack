@@ -98,9 +98,11 @@ export interface CrdtTransport {
 	/**
 	 * Subscribe to connection transitions. Returns an unsubscribe function.
 	 *
-	 * The client re-subscribes every open document and resends every unacked
+	 * The client re-subscribes every resident document and resends every unacked
 	 * blob on each `true`, so a transport that reconnects silently (without
-	 * firing this) will leave documents stuck at their last known version.
+	 * firing this) will leave documents stuck at their last known version. A
+	 * document with unacked commits is always resident: the client loads every
+	 * stored one at startup and subscribes it itself, with no reader asking.
 	 */
 	onConnectionChange(handler: (connected: boolean) => void): () => void;
 }
