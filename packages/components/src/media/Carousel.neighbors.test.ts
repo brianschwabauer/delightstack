@@ -12,12 +12,15 @@
  * the page. happy-dom also has no Web Animations API: the stub below keeps
  * each animation running until the test finishes it.
  */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { compile } from 'svelte/compiler';
 import Carousel from './Carousel.svelte';
-// Read through Vite: under happy-dom, import.meta.url isn't a file: address
-import source from './Carousel.svelte?raw';
+
+// Under happy-dom, import.meta.url isn't a file: address
+const source = readFileSync(join(import.meta.dirname, 'Carousel.svelte'), 'utf8');
 
 type FakeAnimation = {
 	id: string;
