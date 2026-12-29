@@ -1,5 +1,15 @@
 # @delightstack/docs
 
+## 0.0.61
+
+### Patch Changes
+
+- Updated dependencies [7903c81]
+- Updated dependencies [7903c81]
+- Updated dependencies [7903c81]
+- Updated dependencies [471eafd]
+  - @delightstack/components@3.0.1
+
 ## 0.0.60
 
 ### Patch Changes
