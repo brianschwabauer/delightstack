@@ -1,4 +1,4 @@
-import { thumbHashToDataURL } from 'thumbhash';
+import { thumbHashToDataURL } from '@delightstack/utilities';
 
 // const BACK_OUT_EASTING = 'cubic-bezier(0.34, 1.56, 0.64, 1)';
 const BACK_OUT_EASTING = 'cubic-bezier(0.34, 1.30, 0.55, 1)';
@@ -191,7 +191,9 @@ export function angle(pointA: Point, pointB: Point) {
 
 /** Creates a new DOMMatrix based on the transform string. If force3d, it will ensure the matrix is 3d */
 export function createMatrix(transform?: string | DOMMatrix, force3d = true) {
-	const Matrix = (window as any).WebKitCSSMatrix || window.DOMMatrix;
+	const Matrix =
+		(window as Window & { WebKitCSSMatrix?: typeof DOMMatrix }).WebKitCSSMatrix ||
+		window.DOMMatrix;
 	if (transform instanceof Matrix) return Matrix.fromMatrix(transform);
 	if (!force3d) return new Matrix(transform || '');
 	if (transform) {

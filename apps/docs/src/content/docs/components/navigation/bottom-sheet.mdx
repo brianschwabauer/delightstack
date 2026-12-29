@@ -198,7 +198,7 @@ ${'  '}</div>
 | `max_width`     | `number`                   | `500`              | Maximum sheet width in pixels (stays centered when wider)                                    |
 | `title`        | `string`                   | `undefined`        | Heading at the top of the sheet, which also names it. Use `header` for anything more         |
 | `aria_label`   | `string`                   | `undefined`        | The sheet's accessible name. Without it, a sheet with a `title` or `header` is named by that |
-| `initial_focus` | `HTMLElement \| string \| false \| (() => HTMLElement \| string \| false)` | `undefined` | Where focus goes when a blocking sheet opens (focus-trap's `initialFocus`); `false` leaves it where it was. By default an element inside that already has focus keeps it, then an `autofocus` element, then the panel |
+| `initial_focus` | `HTMLElement \| string \| false \| (() => HTMLElement \| string \| false)` | `undefined` | Where focus goes when a blocking sheet opens (the focus trap's `initialFocus` option); `false` leaves it where it was. By default an element inside that already has focus keeps it, then an `autofocus` element, then the panel |
 | `id`           | `string`                   | auto               | Element ID                                                                                   |
 | `class`        | `string`                   | `''`               | Additional CSS classes                                                                       |
 | `children`     | `Snippet<[number]>`        | `undefined`        | Scrollable content; receives the current morph percent                                       |

@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 
 /**
- * Closing the palette gives focus back to what had it before, even on the first
- * open of the page, when focus-trap is still loading as the palette appears.
+ * Closing the palette gives focus back to what had it before, even when it
+ * closes straight after opening.
  * The page behind doesn't scroll while it is open.
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -63,9 +63,8 @@ function render() {
 
 const input = () => document.querySelector<HTMLInputElement>('[role="combobox"]');
 
-// Each file's one test is its first open, before focus-trap has ever loaded
 describe('CommandPalette focus', () => {
-	it('returns focus to the opener when closed before focus-trap loaded', async () => {
+	it('returns focus to the opener when closed straight after opening', async () => {
 		const { opener, props } = render();
 		props.open = true;
 		flushSync();

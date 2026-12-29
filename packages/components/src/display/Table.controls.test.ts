@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Table from './Table.svelte';
 
@@ -10,6 +10,7 @@ let component: ReturnType<typeof mount> | undefined;
 afterEach(() => {
 	if (component) unmount(component);
 	component = undefined;
+	vi.restoreAllMocks();
 	document.body.innerHTML = '';
 });
 
@@ -109,13 +110,81 @@ describe('Table export menu', () => {
 	});
 });
 
+describe('Table CSV export', () => {
+	// Cell text went into the file as is, so `=HYPERLINK(...)` typed into a name
+	// field ran as a formula in Excel or Sheets; a value with `\r` went unquoted.
+	it('keeps formula-like text as text and quotes a carriage return', async () => {
+		let blob: Blob | undefined;
+		vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
+			blob = b as Blob;
+			return 'blob:csv';
+		});
+		vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+		const target = mountTable({
+			exportable: true,
+			data: [
+				{ name: '=HYPERLINK("http://x","y")', age: -5 },
+				{ name: '+1', age: 1 },
+				{ name: '-2', age: 2 },
+				{ name: '@SUM(A1)', age: 3 },
+				{ name: '\tTab', age: 4 },
+				{ name: '\rReturn', age: 5 },
+				{ name: 'line\rbreak', age: 6 },
+				{ name: 'Alice', age: 30 },
+			],
+		});
+		target.querySelector<HTMLButtonElement>('.export > button')!.click();
+		flushSync();
+		target.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click();
+		const lines = (await blob!.text()).split('\n');
+		expect(lines).toEqual([
+			'Name,Age',
+			`"'=HYPERLINK(""http://x"",""y"")",-5`,
+			"'+1,1",
+			"'-2,2",
+			"'@SUM(A1),3",
+			"'\tTab,4",
+			`"'\rReturn",5`,
+			'"line\rbreak",6',
+			'Alice,30',
+		]);
+	});
+
+	// Header labels went in raw, so a comma split one header into two columns and
+	// a label starting with `=` ran as a formula.
+	it('quotes and neutralizes header labels like cells', async () => {
+		let blob: Blob | undefined;
+		vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
+			blob = b as Blob;
+			return 'blob:csv';
+		});
+		vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+		const target = mountTable({
+			exportable: true,
+			columns: [
+				{ key: 'name', label: 'Name, first' },
+				{ key: 'age', label: '=Total' },
+				{ key: 'note', label: 'Say "hi"' },
+			],
+			data: [{ name: 'Alice', age: 30, note: 'ok' }],
+		});
+		target.querySelector<HTMLButtonElement>('.export > button')!.click();
+		flushSync();
+		target.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click();
+		const lines = (await blob!.text()).split('\n');
+		expect(lines).toEqual([`"Name, first",'=Total,"Say ""hi"""`, 'Alice,30,ok']);
+	});
+});
+
 describe('Table skeleton', () => {
 	it('marks the grid busy while it shows its skeleton', () => {
 		const target = mountTable({ skeleton: true });
-		expect(target.querySelector('[role="grid"]')!.getAttribute('aria-busy')).toBe('true');
+		expect(target.querySelector('table')!.getAttribute('aria-busy')).toBe('true');
 		unmount(component!);
 		component = undefined;
 		const loaded = mountTable({});
-		expect(loaded.querySelector('[role="grid"]')!.hasAttribute('aria-busy')).toBe(false);
+		expect(loaded.querySelector('table')!.hasAttribute('aria-busy')).toBe(false);
 	});
 });

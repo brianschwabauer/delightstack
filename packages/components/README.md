@@ -23,7 +23,10 @@ Requires Svelte `^5.36.0`. Works with SvelteKit and standalone Vite + Svelte pro
 
 ## Usage
 
-All components are available from a single import — unused ones are tree-shaken:
+Almost every component is available from a single import — unused ones are tree-shaken. The
+exceptions import from their own subpaths: `Code` from `@delightstack/components/display/Code.svelte`,
+`Corkboard` from `@delightstack/components/display/Corkboard.svelte`, and `PDF` and `Panorama` (see
+[Optional peer dependencies](#optional-peer-dependencies)).
 
 ```svelte
 <script>
@@ -59,14 +62,16 @@ All components are available from a single import — unused ones are tree-shake
 
 ## Components
 
-| Category       | Components                                                                                                                                                              |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Actions**    | Button, ButtonGroup, Modal, Alert, Popover, ContextMenu, Portal, CommandPalette, ThemeToggle                                                                              |
-| **Display**    | Accordion, Avatar, AvatarGroup, Calendar, Chart, Code, Comparison, Counter, Expand, List, ListItem, QR, SplitPane, Stat, Table, Timeline, Tree, Typewriter                |
-| **Feedback**   | Callout, Confetti, Progress, Toaster (`toast()`)                                                                                                                          |
-| **Form**       | Checkbox, Fieldset, FileUpload, Form, Input, Radio, RadioGroup, Range, Rating, Select, Toggle                                                                             |
-| **Media**      | Carousel, Gallery, Image, Panorama, PDF, Video                                                                                                                            |
-| **Navigation** | BottomSheet, Breadcrumbs, Pagination, Steps, Tabs                                                                                                                         |
+| Category       | Components                                                                                                                                                                                               |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Actions**    | Button, ButtonGroup, Modal, Alert, Popover, ContextMenu, Portal, CommandPalette, HelpTip, Kbd, ThemeToggle                                                                                               |
+| **Display**    | Accordion (+ AccordionItem), Avatar, AvatarGroup, Badge, Calendar, Chart, Code\*, Comparison, Corkboard\*, Counter, DiffViewer, Expand, List, ListItem, QR, SplitPane, Stat, Table, Timeline (+ TimelineItem), Tree, Typewriter |
+| **Feedback**   | Callout, Confetti, Progress, Toaster (`toast()`)                                                                                                                                                         |
+| **Form**       | Checkbox, DatePicker, Fieldset, FileUpload, Form, Input, Radio, RadioGroup, Range, Rating, Select, Toggle                                                                                                |
+| **Media**      | Carousel, Gallery, Image, Panorama\*, PDF\*, Video                                                                                                                                                       |
+| **Navigation** | BottomSheet, Breadcrumbs, Drawer, Pagination, Steps (+ Step), Tabs                                                                                                                                       |
+
+\* Imported from its own subpath, not the main entry point (see [Usage](#usage)).
 
 Every component has a docs page with live examples and full Props / Events / CSS Variables /
 Accessibility tables: [docs.thedelight.co/components/overview](https://docs.thedelight.co/components/overview/).
@@ -122,24 +127,32 @@ JSDoc descriptions for every prop.
 
 ## Testing
 
-Most of the package's logic lives in **pure modules** exported alongside the components —
-`diff-model.ts`, `selection.ts` — and those carry the bulk of the tests: no runes, no DOM,
-nothing to mount, and rules that can be asserted line by line.
+Tests sit next to the code they cover (`Table.svelte` → `Table.keys.test.ts`) and run with
+`pnpm vitest run`. There are three kinds:
 
-There is no DOM test environment here. When a behaviour genuinely belongs to the *component* and
-not to its model, render it on the server and assert the markup:
+- **Mounted component tests** — most of them. The file opts into happy-dom with a
+  `// @vitest-environment happy-dom` first line, mounts the component, and drives it the way a
+  user would: focus, key presses, clicks, then assertions on the DOM and the callbacks.
 
-```ts
-import { render } from 'svelte/server';
-import DiffViewer from './DiffViewer.svelte';
+  ```ts
+  // @vitest-environment happy-dom
+  import { flushSync, mount } from 'svelte';
+  import Table from './Table.svelte';
 
-const html = render(DiffViewer, { props: { hunks } }).body;
-```
+  mount(Table, { target, props: { data, columns, onrowclick } });
+  flushSync();
+  ```
 
-`DiffViewer.test.ts` is the precedent — it checks which way a move's arrows point, which is a
-question about where two rows sit relative to each other on the page and so has no answer in the
-model. Reach for this only for that kind of case; if the assertion can be made against a pure
-model instead, make it there.
+  happy-dom has no layout, canvas or Web Animations: stub what a test needs
+  (`getBoundingClientRect`, `getContext`, `Element.prototype.getAnimations`) in the test file,
+  and mock optional peer dependencies such as `pdfjs-dist` with `vi.mock`.
+
+- **Pure module tests** — logic that lives in plain modules beside the components
+  (`diff-model.ts`, `selection.ts`, `table-sort.ts`): no runes, no DOM, rules asserted line by
+  line. When a rule can be tested here instead of through a mounted component, test it here.
+
+- **Server-render tests** (`*.ssr.test.ts`) — render with `svelte/server` and assert the markup,
+  for what a component outputs before it hydrates.
 
 ## AI coding agents
 

@@ -145,15 +145,15 @@ Use `mask` to auto-format user input. `#` = digit, `A` = letter, `*` = any chara
 
 ### Autocomplete
 
-Provide `options` for dropdown suggestions. Use `onfilter` for async loading.
+Provide `options` for dropdown suggestions. Picking one puts its `value` in the field, as a native `<datalist>` does; `label` is only the text the list shows. Use `onfilter` for async loading.
 
 <ComponentPreview code={`<script>
 ${'  '}import { Input } from '@delightstack/components';
 
 ${'  '}const cities = [
-${'  '}${'  '}{ value: 'nyc', label: 'New York' },
-${'  '}${'  '}{ value: 'la', label: 'Los Angeles' },
-${'  '}${'  '}{ value: 'chi', label: 'Chicago' },
+${'  '}${'  '}{ value: 'New York, NY', label: 'New York' },
+${'  '}${'  '}{ value: 'Los Angeles, CA', label: 'Los Angeles' },
+${'  '}${'  '}{ value: 'Chicago, IL', label: 'Chicago' },
 ${'  '}];
 
 ${'  '}let selectedCity = $state('');
@@ -166,12 +166,12 @@ ${'  '}let selectedCity = $state('');
 ### Async Autocomplete
 
 <ComponentPreview code={`<Input
-  label="Search users"
+  label="Email"
   onfilter={async (query) => {
     const results = await searchUsers(query);
-    return results.map(u => ({ value: u.id, label: u.name }));
+    return results.map(u => ({ value: u.email, label: u.name }));
   }}
-  bind:value={selectedUser}
+  bind:value={email}
 />`}>
   <InputAsyncAutocompleteDemo client:load />
 </ComponentPreview>
@@ -368,8 +368,8 @@ type InputType =
   | 'color' | 'file';
 
 interface InputOption {
-  value: string;
-  label: string;
+  value: string; // what picking the option puts in the field
+  label: string; // the text the suggestion list shows
   disabled?: boolean;
   description?: string;
 }

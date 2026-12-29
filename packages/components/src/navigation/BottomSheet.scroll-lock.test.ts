@@ -7,10 +7,8 @@
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
-import { preloadFocusTrap } from '@delightstack/utilities';
 import Swap from './BottomSheetSwap.test.svelte';
 
-beforeAll(() => preloadFocusTrap());
 beforeAll(() => {
 	const proto = window.Element.prototype as unknown as Record<string, unknown>;
 	if (typeof proto.getAnimations !== 'function') proto.getAnimations = () => [];

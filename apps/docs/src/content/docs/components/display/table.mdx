@@ -624,8 +624,22 @@ interface PaginationConfig {
 
 - Uses semantic `<table>`, `<thead>`, `<tbody>`, `<th>`, and `<td>` elements
 - `aria-sort` on sortable column headers indicates current sort state
-- Checkbox selection uses proper `<input type="checkbox">` with `aria-label`
+- Each selection checkbox is an element with `role="checkbox"`, `tabindex="0"`, `aria-checked` and `aria-label` ("Select row 3"), toggled by click, Space or Enter; the header one reports `aria-checked="mixed"` while only some rows are selected
 - Row expansion uses `aria-expanded` on toggle buttons
 - Keyboard navigation: Tab through interactive elements, Enter to sort columns
 - Header checkbox has `aria-label="Select all rows"`
 - Respects `prefers-reduced-motion` for skeleton shimmer and chevron animations
+- The table has `role="table"`, or `role="grid"` when `editable` (the only mode with arrow-key cell navigation)
+- With virtual scrolling, `aria-rowcount` on the table and `aria-rowindex` on each rendered row give the full row count and each row's position
+
+### Keyboard
+
+With `onrowclick` set (and `editable` off), body rows take focus. One row is in the Tab order: the last one focused, or the first.
+
+| Key | Action |
+| --- | --- |
+| `ArrowDown` / `ArrowUp` | Move to the next or previous row |
+| `Home` / `End` | Move to the first or last row |
+| `Enter` / `Space` | Activate the row, the same as a click (selects it when `selectable`, expands it when `expandable`, then calls `onrowclick`) |
+
+Keys pressed inside a control in a cell (a button, link, input or the row checkbox) go to that control. Editable tables keep their own cell navigation instead.

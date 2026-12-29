@@ -23,12 +23,11 @@
 <script lang="ts">
 	import { crossfade, fade, scale } from 'svelte/transition';
 	import { quartOut } from 'svelte/easing';
-	import { onMount, type Snippet } from 'svelte';
+	import { type Snippet } from 'svelte';
 	import {
 		focusTrap,
 		generateID,
 		lockBodyScroll,
-		preloadFocusTrap,
 		ripple,
 		type FocusTrapOptions,
 	} from '@delightstack/utilities';
@@ -108,7 +107,7 @@
 
 		/**
 		 * Where focus goes when the dialog opens: an element, a selector, or a function
-		 * returning one (focus-trap's `initialFocus`); `false` leaves focus where it was
+		 * returning one (the focus trap's `initialFocus`); `false` leaves focus where it was
 		 * until the first Tab. By default an element inside that already has focus, or
 		 * one marked `autofocus`, keeps or takes it; otherwise the dialog itself, which
 		 * reads its name without raising a phone keyboard. Focus returns to the opener on
@@ -219,13 +218,6 @@
 			},
 		};
 	}
-
-	// focus-trap loads on first use; warm it while the page is idle so the
-	// first open traps focus in the same frame
-	onMount(() => {
-		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
-		else setTimeout(() => preloadFocusTrap(), 200);
-	});
 </script>
 
 <svelte:window onkeydown={handleEscapeKey} />

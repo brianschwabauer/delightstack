@@ -364,7 +364,7 @@ interface GalleryItemAction {
 
 ## Accessibility
 
-- The modal carousel uses [focus-trap](https://github.com/focus-trap/focus-trap) — `Tab` cycles within the modal, `Escape` closes it, and focus returns to the thumbnail that opened it (or, in `display="lightbox"`, to whatever element triggered `open()`).
+- The modal carousel traps focus — `Tab` and `Shift+Tab` wrap around inside the modal, `Escape` closes it, and focus returns to the thumbnail that opened it (or, in `display="lightbox"`, to whatever element triggered `open()`).
 - Each thumbnail is keyboard-activatable (`Enter` opens the modal) and has a focus ring.
 - Slide changes are announced via a polite live region (`Media Item X of Y`).
 - Arrow buttons and the close button have `aria-label`s and visually-hidden text.

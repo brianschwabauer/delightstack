@@ -7,10 +7,8 @@
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import { preloadFocusTrap } from '@delightstack/utilities';
 import Pagination from './Pagination.svelte';
 
-beforeAll(() => preloadFocusTrap());
 // Button loads Popover on demand: have it ready, as an app has it by the time a user clicks
 beforeAll(() => import('../actions/Popover.svelte'));
 

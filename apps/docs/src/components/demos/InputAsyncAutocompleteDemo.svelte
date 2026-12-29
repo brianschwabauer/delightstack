@@ -23,7 +23,7 @@
 		await new Promise((r) => setTimeout(r, 250));
 		const q = query.toLowerCase();
 		return ALL_USERS.filter((n) => n.toLowerCase().includes(q)).map((n) => ({
-			value: n.toLowerCase().replace(/\s+/g, '-'),
+			value: n,
 			label: n,
 		}));
 	}

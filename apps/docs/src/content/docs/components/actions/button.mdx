@@ -276,4 +276,5 @@ ${'  '}{/snippet}
 - Loading state disables pointer events and sets `tabindex="-1"`; while a promise-returning `onclick` runs the button is `aria-disabled` rather than `disabled`, so keyboard focus, and the focus ring, stay on it
 - An icon button with a `tooltip` and no `aria-label` is named by the tooltip text
 - A split button's dropdown trigger is disabled with the button
+- Server-rendered buttons stay disabled until they hydrate, submit buttons included, so a click can't land before its handler exists; a button with `href` is a link and works from the start
 - Ripple effect respects `prefers-reduced-motion`

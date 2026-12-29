@@ -65,7 +65,6 @@
 		focusTrap,
 		intersectionObserver,
 		lockBodyScroll,
-		preloadFocusTrap,
 		ripple,
 	} from '@delightstack/utilities';
 
@@ -534,13 +533,6 @@
 			document.removeEventListener('mozfullscreenchange', listener);
 			document.removeEventListener('msfullscreenchange', listener);
 		};
-	});
-
-	// focus-trap loads on first use; warm it while the page is idle so the
-	// lightbox's first open traps focus in the same frame
-	onMount(() => {
-		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
-		else setTimeout(() => preloadFocusTrap(), 200);
 	});
 
 	/** Animates the scale of the gallery item on dismiss */

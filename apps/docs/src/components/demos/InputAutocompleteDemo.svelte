@@ -4,14 +4,14 @@
 	let selectedCity = $state('');
 
 	const cities = [
-		{ value: 'nyc', label: 'New York' },
-		{ value: 'la', label: 'Los Angeles' },
-		{ value: 'chi', label: 'Chicago' },
-		{ value: 'hou', label: 'Houston' },
-		{ value: 'phx', label: 'Phoenix' },
-		{ value: 'phi', label: 'Philadelphia' },
-		{ value: 'sa', label: 'San Antonio' },
-		{ value: 'sd', label: 'San Diego' },
+		{ value: 'New York, NY', label: 'New York' },
+		{ value: 'Los Angeles, CA', label: 'Los Angeles' },
+		{ value: 'Chicago, IL', label: 'Chicago' },
+		{ value: 'Houston, TX', label: 'Houston' },
+		{ value: 'Phoenix, AZ', label: 'Phoenix' },
+		{ value: 'Philadelphia, PA', label: 'Philadelphia' },
+		{ value: 'San Antonio, TX', label: 'San Antonio' },
+		{ value: 'San Diego, CA', label: 'San Diego' },
 	];
 </script>
 

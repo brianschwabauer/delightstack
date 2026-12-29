@@ -548,7 +548,7 @@ function moveID(span: {
 	before_index?: number | null;
 	after_index?: number | null;
 }): string {
-	return `${span.before_index ?? ''} ${span.after_index ?? ''}`;
+	return `${span.before_index ?? ''}\u0000${span.after_index ?? ''}`;
 }
 
 /**

@@ -32,6 +32,7 @@
 				</div>
 				<button
 					onclick={remove}
+					aria-label="Remove {file.name}"
 					style="background: none; border: none; cursor: pointer; padding: 0.25rem; color: var(--c-error, hsl(0 70% 55%)); display: flex;">
 					<svg
 						width="16"

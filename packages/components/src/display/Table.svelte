@@ -1370,6 +1370,74 @@
 		collapsedGroups = next;
 	}
 
+	// ---- Row focus ----
+	// A table with `onrowclick` opens rows from the keyboard too: body rows take a
+	// roving tabindex, the arrows move between them and Enter or Space activates
+	// one. Editable tables keep their cell navigation instead.
+	const row_focusable = $derived(!!onrowclick && !editable);
+	// Cells match the table's role: `gridcell` belongs in a grid only
+	const cell_role = $derived(editable ? 'gridcell' : 'cell');
+	let focused_row_key = $state<string | number | null>(null);
+
+	// The one row Tab lands on: the last focused row while it is rendered (a
+	// virtual window may have dropped it), otherwise the first rendered row.
+	const row_tab_stop = $derived.by(() => {
+		if (!row_focusable) return null;
+		const rendered = virtualWindow?.rows ?? navRows;
+		if (
+			focused_row_key !== null &&
+			rendered.some((r) => keyOf(r.row, r.data_index) === focused_row_key)
+		) {
+			return focused_row_key;
+		}
+		const first = rendered[0];
+		return first ? keyOf(first.row, first.data_index) : null;
+	});
+
+	function handleRowKeydown(
+		e: KeyboardEvent,
+		row: T,
+		data_index: number,
+		visual_index: number,
+	) {
+		// Keys pressed in a control inside a cell (a button, link, input, the
+		// checkbox) belong to that control
+		if (e.target !== e.currentTarget) return;
+		if (e.key === 'Enter' || e.key === ' ') {
+			e.preventDefault();
+			activateRow(row, data_index, visual_index, e);
+			return;
+		}
+		const pos = navRows.findIndex((r) => r.data_index === data_index);
+		let next: number;
+		if (e.key === 'ArrowDown') next = pos + 1;
+		else if (e.key === 'ArrowUp') next = pos - 1;
+		else if (e.key === 'Home') next = 0;
+		else if (e.key === 'End') next = navRows.length - 1;
+		else return;
+		e.preventDefault();
+		const target = navRows[clamp(next, 0, navRows.length - 1)];
+		if (target) focusRow(target);
+	}
+
+	async function focusRow(target: RenderRow) {
+		focused_row_key = keyOf(target.row, target.data_index);
+		const find = () =>
+			tableEl?.querySelector<HTMLElement>(
+				`:scope > tbody > tr.row[data-row-index="${target.visual_index}"]`,
+			);
+		if (!find() && virtualActive && resolvedScroller) {
+			// A jump past the virtual window (Home, End): scroll the row's
+			// neighborhood in so it renders, then focus it
+			resolvedScroller.scrollBy({
+				top: target.visual_index * effectiveRowHeight - virtualOffset,
+			});
+			measureViewport();
+		}
+		await tick();
+		find()?.focus();
+	}
+
 	// ---- Row click ----
 	function handleRowClick(
 		row: T,
@@ -1395,7 +1463,16 @@
 		) {
 			return;
 		}
+		activateRow(row, dataIndex, visualIndex, event);
+	}
 
+	/** What a click on a row does, also run by Enter or Space on a focused row */
+	function activateRow(
+		row: T,
+		dataIndex: number,
+		visualIndex: number,
+		event: MouseEvent | KeyboardEvent,
+	) {
 		if (selectable) {
 			toggleSelectRow(dataIndex, visualIndex, event);
 			onrowclick?.({ row, index: dataIndex });
@@ -1410,18 +1487,26 @@
 
 	// ---- Export ----
 	function exportCSV() {
-		const headers = columns.map((c) => c.label);
-		const rows = data.map((row) =>
-			columns.map((col) => {
-				const val = row[col.key];
-				const str = val == null ? '' : String(val);
-				// Escape quotes and wrap in quotes if contains comma/quote/newline
-				if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-					return `"${str.replace(/"/g, '""')}"`;
-				}
-				return str;
-			}),
-		);
+		/** One CSV field, for a header label and a cell alike */
+		function csvField(val: unknown) {
+			let str = val == null ? '' : String(val);
+			// Text that starts like a formula runs as one when the file is opened
+			// in Excel or Sheets (`=HYPERLINK(...)` typed into a name field): a
+			// leading quote keeps it text. A number such as -5 is left alone.
+			if (typeof val === 'string' && /^[=+\-@\t\r]/.test(str)) str = `'${str}`;
+			// Escape quotes and wrap in quotes if contains comma/quote/line break
+			if (
+				str.includes(',') ||
+				str.includes('"') ||
+				str.includes('\n') ||
+				str.includes('\r')
+			) {
+				return `"${str.replace(/"/g, '""')}"`;
+			}
+			return str;
+		}
+		const headers = columns.map((c) => csvField(c.label));
+		const rows = data.map((row) => columns.map((col) => csvField(row[col.key])));
 		const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
 		downloadFile(csv, 'table-export.csv', 'text/csv');
 		showExportMenu = false;
@@ -1533,9 +1618,10 @@
 
 	// Ordered navigable rows for the active render mode. Group-header and expanded
 	// detail rows carry no editable cells, so flattening the data-row lists skips
-	// them automatically (we never navigate by DOM sibling order).
+	// them automatically (we never navigate by DOM sibling order). Also the order
+	// the arrow keys move row focus in (see `row_focusable`).
 	const navRows = $derived.by((): RenderRow[] => {
-		if (!editable) return [];
+		if (!editable && !onrowclick) return [];
 		if (groupedData) {
 			const out: RenderRow[] = [];
 			for (const g of groupedData) {
@@ -2748,10 +2834,12 @@
 		<!-- onmouseover only drives the visual resize-border hover preview; keyboard
 		     users resize via the focusable header separators, so no focus pairing. -->
 		<!-- svelte-ignore a11y_mouse_events_have_key_events -->
+		<!-- A grid promises arrow-key cell navigation, which only editable tables have -->
 		<table
-			role="grid"
+			role={editable ? 'grid' : 'table'}
 			class:editable
 			aria-busy={skeleton || undefined}
+			aria-rowcount={virtualWindow ? flatRows.length + 1 : undefined}
 			bind:this={tableEl}
 			onmouseover={resizable ? onResizeHover : undefined}
 			onkeydown={editable ? tableKeydown : undefined}
@@ -2762,7 +2850,10 @@
 			     ignores below. -->
 			<thead>
 				<!-- svelte-ignore a11y_no_redundant_roles -->
-				<tr role="row" class:sticky={sticky_header}>
+				<tr
+					role="row"
+					class:sticky={sticky_header}
+					aria-rowindex={virtualWindow ? 1 : undefined}>
 					{#if reorderGrip}
 						<th class="grip-cell" role="columnheader" aria-label="Reorder"></th>
 					{/if}
@@ -2913,7 +3004,7 @@
 				{:else if data.length === 0}
 					<!-- svelte-ignore a11y_no_redundant_roles -->
 					<tr class="empty-row" role="row">
-						<td colspan={totalColumns} role="gridcell">
+						<td colspan={totalColumns} role={cell_role}>
 							{#if empty}
 								{@render empty()}
 							{:else}
@@ -2960,7 +3051,7 @@
 					{#each groupedData as group (group.key)}
 						<!-- svelte-ignore a11y_no_redundant_roles -->
 						<tr class="group-row" role="row">
-							<td colspan={totalColumns} role="gridcell">
+							<td colspan={totalColumns} role={cell_role}>
 								<button
 									class="group-toggle"
 									type="button"
@@ -3152,13 +3243,19 @@
 	{@const rowSelected = selectable && isSelectedIndex(dataIndex)}
 	{@const previewing = selectable && isPreviewingVisual(visualIndex) && !rowSelected}
 	{@const dragShift = rowTransforms.get(dataIndex)}
+	{@const row_id = keyOf(row, dataIndex)}
 	<!-- svelte-ignore a11y_no_redundant_roles -->
-	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<tr
 		role="row"
 		class="row"
 		data-row-index={visualIndex}
+		aria-rowindex={virtualWindow ? visualIndex + 2 : undefined}
+		tabindex={row_focusable ? (row_tab_stop === row_id ? 0 : -1) : undefined}
+		onkeydown={row_focusable
+			? (e) => handleRowKeydown(e, row, dataIndex, visualIndex)
+			: undefined}
+		onfocus={row_focusable ? () => (focused_row_key = row_id) : undefined}
 		class:stripe={striped && visualIndex % 2 === 1}
 		class:selected={rowSelected}
 		class:preview={previewing}
@@ -3180,7 +3277,7 @@
 			<td
 				class="grip-cell"
 				class:inactive={!reorderActive}
-				role="gridcell"
+				role={cell_role}
 				aria-label={reorderActive ? `Drag to reorder row ${dataIndex + 1}` : undefined}
 				onpointerdown={(e) => onRowPointerDown(e, dataIndex, visualIndex)}>
 				<svg
@@ -3199,7 +3296,7 @@
 			</td>
 		{/if}
 		{#if selectable}
-			<td class="checkbox-cell" role="gridcell">
+			<td class="checkbox-cell" role={cell_role}>
 				<div
 					class="check-wrap"
 					class:checked={rowSelected}
@@ -3220,7 +3317,7 @@
 			</td>
 		{/if}
 		{#if expandable}
-			<td class="expand-cell" role="gridcell">
+			<td class="expand-cell" role={cell_role}>
 				<button
 					class="expand-btn"
 					type="button"
@@ -3264,7 +3361,7 @@
 			<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 			<td
 				style={getColumnStyle(col)}
-				role="gridcell"
+				role={cell_role}
 				class:col-resizing={resizing?.column_key === col.key}
 				class:col-hover={hoveredResizeKey === col.key}
 				class:editable-cell={editableCell}
@@ -3395,7 +3492,7 @@
 {#snippet expandedRowTr(row: T, index: number)}
 	<!-- svelte-ignore a11y_no_redundant_roles -->
 	<tr class="expanded-row" role="row">
-		<td colspan={totalColumns} role="gridcell">
+		<td colspan={totalColumns} role={cell_role}>
 			<div
 				class="expanded-content"
 				transition:slide={{
@@ -4062,8 +4159,24 @@
 		--row-bg: transparent;
 	}
 
+	/* Nothing inside the frame sits below the last child of tbody (the pager is
+	   outside `.scroll`), so its bottom corners run concentric with the frame's
+	   inner edge (frame radius minus its 1px border). The inset focus ring then
+	   follows the rounded corner instead of being cut off by it, and the tint and
+	   ripple (clipped by a clickable row) end exactly where the frame clips. */
 	tbody tr.row:last-child {
 		border-bottom: none;
+		border-bottom-left-radius: calc(var(--table-radius, 14px) - 1px);
+		border-bottom-right-radius: calc(var(--table-radius, 14px) - 1px);
+		@supports (corner-shape: squircle) {
+			corner-shape: squircle;
+			border-bottom-left-radius: calc(
+				var(--table-radius, 14px) * var(--squircle-ratio, 2) - 1px
+			);
+			border-bottom-right-radius: calc(
+				var(--table-radius, 14px) * var(--squircle-ratio, 2) - 1px
+			);
+		}
 	}
 
 	td {
@@ -4144,6 +4257,12 @@
 		transition:
 			translate 200ms ease,
 			scale 200ms ease;
+
+		/* Inset, so the frame's overflow clip doesn't cut it off at the sides */
+		&:focus-visible {
+			outline: 2px solid var(--focus-ring-color, var(--color-action, #1976d2));
+			outline-offset: -2px;
+		}
 
 		&:active {
 			translate: 0 2px;

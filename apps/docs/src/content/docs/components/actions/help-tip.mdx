@@ -34,3 +34,7 @@ Reach for it when a clear label isn't enough on its own. What someone must know 
 | `placement` | `Placement` | `'bottom-start'` | Where it opens |
 | `id` | `string` | auto | Element ID |
 | `class` | `string` | `''` | Additional CSS classes |
+
+## Accessibility
+
+- The button is named by `label` and described by a hidden copy of the explanation (`aria-describedby`), so a screen reader hears the help text on focus without opening the popover. The copy has the `hidden` attribute, so links in it add no tab stops and browse mode does not read the text twice

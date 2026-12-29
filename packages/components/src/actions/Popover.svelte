@@ -27,8 +27,8 @@
 <script lang="ts">
 	import { scale } from 'svelte/transition';
 	import { backOut, backIn } from 'svelte/easing';
-	import { focusTrap, preloadFocusTrap } from '@delightstack/utilities';
-	import { onMount, tick, untrack, type Snippet } from 'svelte';
+	import { focusTrap } from '@delightstack/utilities';
+	import { tick, untrack, type Snippet } from 'svelte';
 	import Portal from './Portal.svelte';
 	import { hasOpenOverlay } from './overlay-stack.js';
 	import { scrollbar } from './scrollbar.js';
@@ -249,10 +249,10 @@
 	$effect.pre(() => {
 		if (shown && ref_element) {
 			if (anchored_el && anchored_el !== ref_element) {
-				(anchored_el.style as any).anchorName = '';
+				anchored_el.style.removeProperty('anchor-name');
 			}
 			anchored_el = ref_element;
-			(ref_element.style as any).anchorName = `--popover-anchor-${id}`;
+			ref_element.style.setProperty('anchor-name', `--popover-anchor-${id}`);
 		}
 	});
 
@@ -829,7 +829,9 @@
 		}
 	});
 
-	// Close the popover when clicked outside (fallback for when focus-trap doesn't activate)
+	// Close the popover when clicked outside. The focus trap closes it too, but only
+	// while it is on: it is off for hover- and focus-opened popovers, and leaves
+	// click-opened ones to this.
 	$effect(() => {
 		if (!opened || !close_on_outside_click) return;
 		function onDocumentPointerDown(e: PointerEvent) {
@@ -1225,13 +1227,6 @@
 			? document.body
 			: '.portals';
 	}
-
-	// focus-trap loads on first use; warm it while the page is idle so the
-	// first open traps focus in the same frame
-	onMount(() => {
-		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
-		else setTimeout(() => preloadFocusTrap(), 200);
-	});
 </script>
 
 {#snippet popover()}
@@ -1334,7 +1329,7 @@
 				// panel), but only release it if the popover didn't reopen meanwhile
 				// — clearing the live anchor would detach the new panel.
 				if (!shown && anchored_el) {
-					(anchored_el.style as any).anchorName = '';
+					anchored_el.style.removeProperty('anchor-name');
 					anchored_el = null;
 				}
 			}}>

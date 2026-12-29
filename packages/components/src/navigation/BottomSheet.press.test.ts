@@ -10,12 +10,9 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import { preloadFocusTrap } from '@delightstack/utilities';
 import Harness from './BottomSheetHarness.test.svelte';
 
 const PANEL_HEIGHT = 400;
-
-beforeAll(() => preloadFocusTrap());
 
 // happy-dom has no Web Animations API and lays nothing out: give the panel a height
 beforeAll(() => {

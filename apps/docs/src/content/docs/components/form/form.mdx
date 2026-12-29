@@ -166,7 +166,7 @@ Control when fields are validated with `validate_on`. Switch the mode in the dem
 
 ### Reset
 
-A native `<button type="reset">` triggers form reset, clearing all values, errors, and touched states. With `reset_on_submit`, the form also clears itself after a successful submit.
+A native `<button type="reset">` triggers form reset, putting `data` back to what it started as and clearing errors and touched states. A Date comes back as a Date with its original time, and a File as the same File, so a File in the starting data does not make the form dirty. With `reset_on_submit`, the form also clears itself after a successful submit.
 
 <ComponentPreview code={`<Form bind:data={formData} {schema} reset_on_submit>
 ${'  '}<Input name="name" label="Name" />

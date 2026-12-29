@@ -7,6 +7,25 @@
 		/** Arbitrary annotation payload (position, text, etc.) */
 		data: unknown;
 	}
+
+	/** How many pages on each side of the visible ones keep their canvas */
+	const KEPT_PAGE_MARGIN = 3;
+
+	/**
+	 * The 1-based page range that keeps its canvas: the visible pages plus
+	 * `KEPT_PAGE_MARGIN` on each side. A page's backing store is several MB, so
+	 * keeping every page drawn would hold gigabytes over a long document.
+	 */
+	export function keptPageRange(
+		first_visible: number,
+		last_visible: number,
+		total_pages: number,
+	) {
+		return {
+			first: Math.max(1, first_visible - KEPT_PAGE_MARGIN),
+			last: Math.min(total_pages, last_visible + KEPT_PAGE_MARGIN),
+		};
+	}
 </script>
 
 <script lang="ts">
@@ -202,6 +221,11 @@
 	// begun before then is for the old size and is thrown away. Swapped in, it
 	// counted the page as drawn, so a page stayed at the old size.
 	let render_generation = 0;
+	// The pages allowed to hold a canvas (see `keptPageRange`); null until the
+	// visible pages are known
+	let kept_range: { first: number; last: number } | null = null;
+	// Pages the observer currently reports as intersecting (with its margin)
+	const intersecting_pages = new Set<number>();
 
 	// Track the current fit mode for cycling — seeded once from the prop on
 	// purpose; the fit-cycle control owns it afterwards.
@@ -288,6 +312,7 @@
 		page_infos = [];
 		page_texts = [];
 		rendered_pages = new Set();
+		kept_range = null;
 
 		try {
 			const lib = (await loadPdfJs()) as Record<string, unknown>;
@@ -466,10 +491,15 @@
 			return;
 		}
 		if (generation !== render_generation) return;
+		// The page scrolled out of the kept range while it was drawn
+		if (!isKept(page_num)) {
+			releaseCanvas(next_canvas);
+			return;
+		}
 
 		// Swap: remove the old canvas (if any), insert the freshly painted one.
 		const old_canvas = container_el.querySelector('canvas');
-		if (old_canvas) old_canvas.remove();
+		if (old_canvas) releaseCanvas(old_canvas);
 		container_el.insertBefore(next_canvas, container_el.firstChild);
 
 		// Text layer (anchored to display size so its hit targets stay aligned
@@ -517,6 +547,11 @@
 
 		// The pages were dropped while the text was read
 		if (generation !== render_generation) return;
+		// The page scrolled out of the kept range while its text was read
+		if (!isKept(page_num)) {
+			freePage(container_el, page_num);
+			return;
+		}
 
 		// Update container size — skipped in single_page mode where the slot
 		// is sized to fill the slide and the canvas is centered inside it.
@@ -543,6 +578,47 @@
 		// changes while the user is mid-interaction).
 	}
 
+	function isKept(page_num: number) {
+		return !kept_range || (page_num >= kept_range.first && page_num <= kept_range.last);
+	}
+
+	/** Gives the canvas's backing store back now rather than at garbage collection */
+	function releaseCanvas(canvas: HTMLCanvasElement) {
+		// iOS Safari caps total canvas memory and holds a detached canvas's pixels
+		// until it is collected; a zero size frees them at once
+		canvas.width = 0;
+		canvas.height = 0;
+		canvas.remove();
+	}
+
+	/** Drops a page's canvas and text layer so it draws again when it comes back */
+	function freePage(container_el: HTMLElement, page_num: number) {
+		const canvas = container_el.querySelector('canvas');
+		if (canvas) releaseCanvas(canvas);
+		container_el.querySelector('.pdf-text-layer')?.remove();
+		if (rendered_pages.has(page_num)) {
+			const next = new Set(rendered_pages);
+			next.delete(page_num);
+			rendered_pages = next;
+		}
+	}
+
+	/**
+	 * Keeps canvases only for the pages near the visible ones. The page's
+	 * placeholder keeps its size (`getPageStyle`), so the layout does not move.
+	 */
+	function freePagesOutside(first_visible: number, last_visible: number) {
+		kept_range = keptPageRange(first_visible, last_visible, total_pages);
+		for (let i = 0; i < page_elements.length; i++) {
+			const page_num = i + 1;
+			const el = page_elements[i];
+			if (!el || isKept(page_num)) continue;
+			if (rendered_pages.has(page_num) || el.querySelector('canvas, .pdf-text-layer')) {
+				freePage(el, page_num);
+			}
+		}
+	}
+
 	/* ------------------------------------------------------------------ */
 	/*  Virtualized rendering with IntersectionObserver                    */
 	/* ------------------------------------------------------------------ */
@@ -565,20 +641,40 @@
 		// so we skip the observer (it would fight the external `page` prop).
 		if (single_page) return;
 
+		intersecting_pages.clear();
+		kept_range = null;
 		const observer = new IntersectionObserver(
 			(entries) => {
 				for (const entry of entries) {
-					const el = entry.target as HTMLDivElement;
-					const page_num = parseInt(el.dataset.page || '0', 10);
+					const page_num = parseInt(
+						(entry.target as HTMLDivElement).dataset.page || '0',
+						10,
+					);
 					if (!page_num) continue;
+					if (entry.isIntersecting) intersecting_pages.add(page_num);
+					else intersecting_pages.delete(page_num);
+				}
 
-					if (entry.isIntersecting) {
-						renderPage(page_num);
+				// Free the pages that scrolled away before drawing the new ones, so
+				// the kept range is current when their renders finish
+				if (intersecting_pages.size > 0) {
+					freePagesOutside(
+						Math.min(...intersecting_pages),
+						Math.max(...intersecting_pages),
+					);
+				}
 
-						// Also render neighbors
-						if (page_num > 1) renderPage(page_num - 1);
-						if (page_num < total_pages) renderPage(page_num + 1);
-					}
+				for (const entry of entries) {
+					const page_num = parseInt(
+						(entry.target as HTMLDivElement).dataset.page || '0',
+						10,
+					);
+					if (!page_num || !entry.isIntersecting) continue;
+					renderPage(page_num);
+
+					// Also render neighbors
+					if (page_num > 1) renderPage(page_num - 1);
+					if (page_num < total_pages) renderPage(page_num + 1);
 				}
 
 				// Update current page from scroll. The entry that fired is no
@@ -777,22 +873,26 @@
 		// In single_page mode, render the active page plus its immediate
 		// neighbors so that a vertical swipe in the parent Carousel can
 		// reveal the next/prev page mid-gesture without a flash of empty
-		// space. Distant pages stay unrendered to keep memory in check.
+		// space. Distant pages are freed to keep memory in check.
 		if (single_page) {
+			freePagesOutside(page, page);
 			renderPage(page);
 			if (page > 1) renderPage(page - 1);
 			if (page < total_pages) renderPage(page + 1);
 			return;
 		}
 		const rect = pages_container.getBoundingClientRect();
+		const visible: number[] = [];
 		for (let i = 0; i < page_elements.length; i++) {
 			const el = page_elements[i];
 			if (!el) continue;
 			const er = el.getBoundingClientRect();
-			if (er.bottom >= rect.top - 200 && er.top <= rect.bottom + 200) {
-				renderPage(i + 1);
-			}
+			if (er.bottom >= rect.top - 200 && er.top <= rect.bottom + 200) visible.push(i + 1);
 		}
+		// After a zoom the pages outside the kept range still hold canvases at
+		// the old size: free them too
+		if (visible.length > 0) freePagesOutside(visible[0], visible[visible.length - 1]);
+		for (const page_num of visible) renderPage(page_num);
 	}
 
 	/* ------------------------------------------------------------------ */

@@ -39,9 +39,17 @@
 	{id}
 	class={['help-tip', class_name].filter(Boolean).join(' ')}
 	aria-label={label}
+	aria-describedby="{id}-text"
 	bind:this={button_element}>
 	<span aria-hidden="true" {@attach ripple()}>?</span>
 </button>
+<!-- The popover is portaled to the end of the page and focus never moves into
+     it, so a screen reader on the button hears this copy instead. Hidden, so its
+     links add no tab stops and browse mode does not read the text twice:
+     aria-describedby still reads hidden content. -->
+<span id="{id}-text" hidden>
+	{#if children}{@render children()}{:else}{text}{/if}
+</span>
 <Popover
 	ref_element={button_element}
 	open_on_hover
@@ -72,7 +80,7 @@
 		cursor: help;
 		outline: none;
 	}
-	span {
+	button span {
 		position: relative;
 		overflow: hidden;
 		display: grid;

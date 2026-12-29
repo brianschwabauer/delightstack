@@ -1,9 +1,8 @@
 <script lang="ts">
-	import { onMount, type Snippet, tick, untrack } from 'svelte';
+	import { type Snippet, tick, untrack } from 'svelte';
 	import {
 		focusTrap,
 		lockBodyScroll,
-		preloadFocusTrap,
 		type FocusTrapOptions,
 	} from '@delightstack/utilities';
 	import { portal } from '../actions/Portal.svelte';
@@ -83,7 +82,7 @@
 
 		/**
 		 * Where focus goes when a blocking sheet opens: an element, a selector, or a
-		 * function returning one (focus-trap's `initialFocus`); `false` leaves focus where
+		 * function returning one (the focus trap's `initialFocus`); `false` leaves focus where
 		 * it was. By default focus stays on an element inside the sheet that already has
 		 * it, moves to one marked `autofocus`, and otherwise lands on the panel.
 		 */
@@ -667,13 +666,6 @@
 
 	// --- Visibility: keep mounted through the close animation ---
 	const visible = $derived(open || offset > 0);
-
-	// focus-trap loads on first use; warm it while the page is idle so the
-	// first open traps focus in the same frame
-	onMount(() => {
-		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
-		else setTimeout(() => preloadFocusTrap(), 200);
-	});
 </script>
 
 <svelte:window onkeydown={open ? onKeyDown : undefined} />

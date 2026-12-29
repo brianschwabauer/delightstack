@@ -164,8 +164,7 @@
 	},
 	"dependencies": {
 		"@delightstack/diff": "workspace:^",
-		"@delightstack/utilities": "workspace:^",
-		"thumbhash": "^0.1.1"
+		"@delightstack/utilities": "workspace:^"
 	},
 	"peerDependencies": {
 		"@delightstack/styles": "workspace:^",

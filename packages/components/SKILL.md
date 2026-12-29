@@ -60,8 +60,8 @@ import '@delightstack/styles';
   tokens (`--color-action`, `--radius-md`, …) in your own CSS; `--focus-ring-color`
   recolours every focus ring. Dark mode is built in
   via `light-dark()` token values — never hardcode colors next to components.
-- **Optional peer deps:** `three` (Panorama) and `pdfjs-dist` (PDF) must be installed
-  by the consuming app. They are dynamically imported; in Vite dev, add them to
+- **Optional peer deps:** `three` (Panorama), `pdfjs-dist` (PDF) and `hls.js` (Video,
+  HLS sources only) must be installed by the consuming app when it uses them. They are dynamically imported; in Vite dev, add them to
   `optimizeDeps.include` so they are not stubbed as absent.
 - **TypeScript:** prop and data types ship with the package —
   `import type { SelectOption, TableColumn, TreeNode, … } from '@delightstack/components';`
@@ -73,8 +73,9 @@ starting points to change until the page fits its app, not a look to repeat on e
 What needs no work is the controls themselves: don't restyle a component's font, radius,
 padding or shadow unless the design calls for it.
 
-**A page of records.** A title with its actions, one toolbar row, then the table, or what to
-do first when there is nothing in it:
+**A page of records.** A title with its actions, one toolbar row, then the table (an
+`onrowclick` row opens from the keyboard too: arrows move between rows, Enter opens one), or
+what to do first when there is nothing in it:
 
 ```svelte
 <header>

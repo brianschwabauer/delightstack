@@ -17,7 +17,7 @@
 	export interface InputOption {
 		/** The value inserted into the input when this option is chosen */
 		value: string;
-		/** Display text for the option */
+		/** The text shown for this option in the suggestion list */
 		label: string;
 		/** Whether this option cannot be selected */
 		disabled?: boolean;
@@ -869,18 +869,15 @@
 			}
 			return;
 		}
-		// Show the label in the input rather than the value — the value is
-		// for the form payload, but the human-readable label is what the user
-		// just clicked, so the displayed text should match.
 		if (is_number) {
 			const n = Number(opt.value);
 			value = Number.isFinite(n) ? n : null;
 		} else {
-			value = opt.label;
+			value = opt.value;
 		}
 		if (form_ctx && name) form_ctx.setValue(name, value);
 		closeAutocomplete();
-		commitChange({ value: opt.value });
+		commitChange({ value });
 	}
 
 	function scrollAcHighlightedIntoView() {

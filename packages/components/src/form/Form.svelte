@@ -249,8 +249,63 @@
 	/*  Internal state                                                     */
 	/* ------------------------------------------------------------------ */
 
-	/** Snapshot of the initial data for dirty tracking and reset (data-prop mode only) */
-	let initial_snapshot = JSON.stringify(data);
+	/**
+	 * Copies plain objects and arrays all the way down and Dates by their time,
+	 * and keeps everything else (Files, Blobs, functions, class instances) by
+	 * reference. Neither `structuredClone` nor `$state.snapshot` fits: both make
+	 * new File objects, which never equal the originals, and `structuredClone`
+	 * throws on a function.
+	 */
+	function cloneFormValue<T>(value: T): T {
+		if (value instanceof Date) return new Date(value.getTime()) as T;
+		if (Array.isArray(value)) return value.map((item) => cloneFormValue(item)) as T;
+		if (
+			value &&
+			typeof value === 'object' &&
+			Object.getPrototypeOf(value) === Object.prototype
+		) {
+			const copy: Record<string, unknown> = {};
+			for (const [key, item] of Object.entries(value)) copy[key] = cloneFormValue(item);
+			return copy as T;
+		}
+		return value;
+	}
+
+	/**
+	 * Snapshot of the initial data for dirty tracking and reset (data-prop mode
+	 * only). Walks the state itself rather than `$state.snapshot`, so a File in
+	 * the data stays the same File and the form starts clean.
+	 */
+	// svelte-ignore state_referenced_locally
+	const initial_snapshot = cloneFormValue(data);
+
+	/**
+	 * Whether two form values hold the same data: plain objects and arrays by
+	 * their contents, Dates by their time, Files and Blobs by identity, and
+	 * everything else with `Object.is`.
+	 */
+	function isEqual(a: unknown, b: unknown): boolean {
+		if (Object.is(a, b)) return true;
+		if (a instanceof Date || b instanceof Date) {
+			return (
+				a instanceof Date && b instanceof Date && Object.is(a.getTime(), b.getTime())
+			);
+		}
+		if (a instanceof Blob || b instanceof Blob) return false;
+		if (Array.isArray(a) || Array.isArray(b)) {
+			if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+			return a.every((item, i) => isEqual(item, b[i]));
+		}
+		if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+		const a_record = a as Record<string, unknown>;
+		const b_record = b as Record<string, unknown>;
+		// A key set to undefined matches a missing key, as it did in the JSON snapshot
+		const keys = new Set([...Object.keys(a_record), ...Object.keys(b_record)]);
+		for (const key of keys) {
+			if (!isEqual(a_record[key], b_record[key])) return false;
+		}
+		return true;
+	}
 
 	/** Registry of field elements by name */
 	let field_elements = new Map<string, HTMLElement>();
@@ -281,9 +336,7 @@
 
 	/** Whether the form data has changed (entity dirty state, or snapshot diff) */
 	let is_dirty = $derived(
-		entity
-			? (entity.has_changes ?? false)
-			: JSON.stringify(data_state) !== initial_snapshot,
+		entity ? (entity.has_changes ?? false) : !isEqual(data_state, initial_snapshot),
 	);
 
 	/** Whether the form currently has no validation errors */
@@ -468,7 +521,7 @@
 		if (entity) {
 			entity.reset?.();
 		} else {
-			data = JSON.parse(initial_snapshot);
+			data = cloneFormValue(initial_snapshot);
 		}
 		errors = {};
 		touched = {};

@@ -294,14 +294,9 @@
 </script>
 
 <script lang="ts">
-	import { onMount, tick, untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { fade, scale } from 'svelte/transition';
-	import {
-		focusTrap,
-		lockBodyScroll,
-		preloadFocusTrap,
-		ripple,
-	} from '@delightstack/utilities';
+	import { focusTrap, lockBodyScroll, ripple } from '@delightstack/utilities';
 	import { portal } from './Portal.svelte';
 	import { scrollbar } from './scrollbar.js';
 	import Kbd from './Kbd.svelte';
@@ -485,34 +480,18 @@
 
 	/** Where focus was when the palette opened, before its input takes it */
 	let opener: Element | null = null;
-	/** Whether this open's focus trap was made (focus-trap loads on first use) */
-	let trapped = false;
-	// Before the palette renders, so a trap made as it mounts (focus-trap already
-	// loaded) finds `trapped` reset and the opener noted
+	// Before the palette renders, so the opener is noted before anything in it
+	// takes focus
 	$effect.pre(() => {
 		if (!open) return;
 		untrack(() => {
 			opener = document.activeElement;
-			trapped = false;
 		});
 	});
 
-	/** The trap notes the focused element as it activates, which is after the input
-	 * took focus when focus-trap was still loading: focus goes back to the opener */
+	/** Focus goes back to the opener noted before the palette rendered */
 	function returnFocusTarget(noted: HTMLElement | SVGElement) {
 		return opener instanceof HTMLElement && opener !== document.body ? opener : noted;
-	}
-
-	/** A palette closed before focus-trap loaded had no trap to give focus back,
-	 * which would leave it on <body>: it goes back to the opener here */
-	function returnFocusWithoutTrap() {
-		return () => {
-			if (trapped) return;
-			const active = document.activeElement;
-			if (active && active !== document.body) return;
-			if (opener instanceof HTMLElement && opener !== document.body && opener.isConnected)
-				opener.focus();
-		};
 	}
 
 	// Focus input when opened; reset the query when closed (close() covers the
@@ -643,13 +622,6 @@
 	function getSegments(command: CommandOption): TextSegment[] {
 		return segments_map.get(command.id) || [{ text: command.title, highlighted: false }];
 	}
-
-	// focus-trap loads on first use; warm it while the page is idle so the
-	// first open traps focus in the same frame
-	onMount(() => {
-		if ('requestIdleCallback' in window) requestIdleCallback(() => preloadFocusTrap());
-		else setTimeout(() => preloadFocusTrap(), 200);
-	});
 </script>
 
 {#if open}
@@ -679,10 +651,8 @@
 			allowOutsideClick: true,
 			returnFocusOnDeactivate: true,
 			initialFocus: false,
-			oninit: () => (trapped = true),
 			setReturnFocus: returnFocusTarget,
 		})}
-		{@attach returnFocusWithoutTrap}
 		{@attach () => lockBodyScroll()}
 		use:portal>
 		<div class="input-wrapper">

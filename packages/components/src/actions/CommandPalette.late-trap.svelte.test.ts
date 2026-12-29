@@ -1,13 +1,11 @@
 // @vitest-environment happy-dom
 
 /**
- * On the first open of the page focus-trap is still loading, so the input takes
- * focus before the trap notes where focus was: closing still gives focus back to
- * the opener, not to the input that is gone.
+ * The palette's input takes focus as it opens: closing gives focus back to the
+ * opener, not to the input that is gone.
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
-import { preloadFocusTrap } from '@delightstack/utilities';
 import CommandPalette from './CommandPalette.svelte';
 
 // happy-dom has no Web Animations API, which Svelte transitions drive. These
@@ -64,16 +62,13 @@ function render() {
 
 const input = () => document.querySelector<HTMLInputElement>('[role="combobox"]');
 
-// Each file's one test is its first open, before focus-trap has ever loaded
 describe('CommandPalette focus', () => {
-	it('returns focus to the opener, not the input, when the trap came after it', async () => {
+	it('returns focus to the opener, not the input', async () => {
 		const { opener, props } = render();
 		props.open = true;
 		flushSync();
 		await tick();
 		expect(document.activeElement).toBe(input());
-		// focus-trap lands now, with the input already focused
-		await preloadFocusTrap();
 		await settle();
 		props.open = false;
 		await settle();

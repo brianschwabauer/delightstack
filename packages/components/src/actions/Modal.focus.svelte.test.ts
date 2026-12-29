@@ -7,10 +7,7 @@
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
-import { preloadFocusTrap } from '@delightstack/utilities';
 import Modal from './Modal.svelte';
-
-beforeAll(() => preloadFocusTrap());
 
 // happy-dom has no Web Animations API, which Svelte transitions drive. These
 // animations finish on the next task, so a closed dialog really unmounts.
