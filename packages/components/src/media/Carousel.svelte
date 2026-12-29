@@ -2312,7 +2312,7 @@
 		{/each}
 	</ul>
 	<div class="visuallyhidden" aria-live="polite" aria-atomic="true" inert>
-		Media Item {!list.length ? 0 : index + 1} of {list.length}
+		{#if list.length}Media Item {index + 1} of {list.length}{/if}
 	</div>
 </div>
 

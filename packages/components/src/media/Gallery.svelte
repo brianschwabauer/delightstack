@@ -1191,7 +1191,7 @@
 				{@render sliderControls()}
 			{/if}
 			<div class="visuallyhidden" aria-live="polite" aria-atomic="true" inert>
-				Media Item {slide + 1} of {list.length}
+				{#if list.length}Media Item {slide + 1} of {list.length}{/if}
 			</div>
 		</div>
 	{/if}
