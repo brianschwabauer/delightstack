@@ -829,7 +829,7 @@ export namespace Database {
 	> = (string extends keyof Table['_']
 		? // Typed only as `Table` (what `defineImageTable()` returns): the fields
 			// aren't known, so any key may be there and none has a known type
-			Record<string, unknown>
+			{ id?: string | number; [field: string]: unknown }
 		: Partial<IndexedDocument<IndexSchemaConfig>>) &
 		// For a table typed only as `Table` the key is any `string`, and mapping
 		// that would say every field is a string, which no real table satisfies

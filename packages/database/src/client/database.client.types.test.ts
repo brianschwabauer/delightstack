@@ -221,7 +221,8 @@ function assertErasedTableDocumentsAreReadable() {
 	// @ts-expect-error - nothing is known about the field, so it must be checked first
 	const wrong: string = doc.caption;
 	const created: number = doc.created_at;
-	return [person_ids, times, field, wrong, created];
+	const keyed: { id?: unknown } = doc;
+	return [person_ids, times, field, wrong, created, keyed];
 }
 
 /**
