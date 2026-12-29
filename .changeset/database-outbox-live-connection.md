@@ -1,5 +1,0 @@
----
-"@delightstack/database": patch
----
-
-The offline outbox no longer holds an IndexedDB connection across a request. A drain took the connection once and used it after each `send`, so when the worker reopened the database in between (a server `config_version` bump, which a fresh device's first sync brings in while its first create is in flight), removing the sent row threw `InvalidStateError: The database connection is closing`, the drain logged `outbox drain failed`, and the row was sent a second time. Every store access now looks the live connection up in the same tick it starts a transaction, and waits out a reopen in progress. `OutboxOptions.getDatabase` may return a promise to wait on while the connection is being reopened; the worker's returns its reopen, and returns `null` once its scope has moved on. With no connection and nothing reopening it, a drain now fails (logged, its last `pending_count` kept, tried again on the idle tick) instead of reading the queue as empty, and the app hears that the attempt ended. A drain of an outbox that has been `stop()`ped, because the worker moved to another database, writes nothing more and reports nothing more.
