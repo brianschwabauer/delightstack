@@ -58,8 +58,5 @@
 	},
 	"peerDependencies": {
 		"svelte": "^5.36.0"
-	},
-	"dependencies": {
-		"focus-trap": "^7.6.2"
 	}
 }

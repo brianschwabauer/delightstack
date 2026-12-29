@@ -1,84 +1,450 @@
-// Types only: the package itself is loaded on first use (see `loadFocusTrap()`),
-// so focus-trap and tabbable stay out of the startup bundle of every app that
-// imports an overlay component or this package.
-import type { Options, FocusTrap } from 'focus-trap';
 import type { Attachment } from 'svelte/attachments';
 import { noteFocusReturn, type FindFocusReturn } from '../helpers/focus-return.helper.js';
 
-export interface FocusTrapOptions extends Options {
+/** An element, or a selector for one */
+type FocusTarget = HTMLElement | SVGElement | string;
+
+export interface FocusTrapOptions {
 	/** Whether the focus trap should be enabled. @default true */
 	enabled?: boolean;
 
+	/** Called once, when the attachment first runs and creates its trap */
+	oninit?: (trap: FocusTrapHandle) => void;
+
 	/**
-	 * Called when the focus trap is created. The focus-trap package is loaded on
-	 * first use, so on the very first attach this can fire after the load rather
-	 * than during the attach.
+	 * Where focus goes as the trap comes up, a tick after it does: an element, a
+	 * selector, or a function returning either. `false` leaves focus where it is.
+	 * A selector that matches nothing sends focus to the container. Otherwise,
+	 * when the pick can't take focus or there is none, an element inside that
+	 * already has focus keeps it, then the first tabbable element, then the
+	 * container.
 	 */
-	oninit?: (event: FocusTrap) => void;
+	initialFocus?: FocusTarget | false | (() => FocusTarget | false | undefined);
+
+	/**
+	 * Where focus goes back to as the trap comes down. A function gets the element
+	 * that had focus when the trap came up. `false` leaves focus alone. A pick that
+	 * can no longer take focus goes near where the opener was (see
+	 * `noteFocusReturn`). @default the element that had focus when the trap came up
+	 */
+	setReturnFocus?:
+		| FocusTarget
+		| false
+		| ((noted: HTMLElement | SVGElement) => FocusTarget | false);
+
+	/** Whether focus goes back as the trap comes down. @default true */
+	returnFocusOnDeactivate?: boolean;
+
+	/**
+	 * Whether Escape takes the trap down, or a function deciding per keydown. It
+	 * listens on the document in the bubble phase, so a handler on the way can
+	 * cancel it, and this function can stop the event before `window` sees it.
+	 * @default true
+	 */
+	escapeDeactivates?: boolean | ((event: KeyboardEvent) => boolean);
+
+	/**
+	 * Whether a mousedown or touchstart outside the container takes the trap
+	 * down (focus goes back unless `returnFocusOnDeactivate` is `false`), or a
+	 * function deciding per event. @default false
+	 */
+	clickOutsideDeactivates?: boolean | ((event: MouseEvent | TouchEvent) => boolean);
+
+	/**
+	 * Whether a click outside goes through while the trap stays up. When `false`
+	 * (and `clickOutsideDeactivates` doesn't take the trap down), the click is
+	 * cancelled. Focus that the click moves outside is still brought back.
+	 * @default false
+	 */
+	allowOutsideClick?: boolean;
+
+	/** Called as the trap comes down */
+	onDeactivate?: () => void;
+
+	/** Called a tick after the trap comes down, once focus has gone back */
+	onPostDeactivate?: () => void;
+
+	/** Whether moving focus (in, around and back) leaves the scroll position alone. @default false */
+	preventScroll?: boolean;
 }
 
-type FocusTrapModule = typeof import('focus-trap');
-
-/** The loaded focus-trap module, once the first load has resolved */
-let focus_trap_module: FocusTrapModule | undefined;
-/** The one in-flight (or settled) load, shared by every caller */
-let focus_trap_loading: Promise<FocusTrapModule> | undefined;
-
-/** Loads focus-trap once. A failed load is forgotten so the next caller retries. */
-function loadFocusTrap() {
-	focus_trap_loading ??= import('focus-trap').then(
-		(module) => (focus_trap_module = module),
-		(error: unknown) => {
-			focus_trap_loading = undefined;
-			throw error;
-		},
-	);
-	return focus_trap_loading;
+/** What `oninit` hands over: the trap, for taking it down from code */
+export interface FocusTrapHandle {
+	/** Whether the trap is up */
+	readonly active: boolean;
+	/** Takes the trap down, sending focus back as Escape would */
+	deactivate(): void;
 }
 
-/** What `preloadFocusTrap()` hands back in the browser, so repeat calls share it */
-let preload_promise: Promise<void> | undefined;
+/** A trap as the stack sees it */
+interface Trap extends FocusTrapHandle {
+	activate(): void;
+	/** Stops listening while a newer trap is on top */
+	pause(): void;
+	/** Listens again once the trap above it came down */
+	resume(): void;
+}
 
 /**
- * Starts loading the focus-trap package, so a later `focusTrap()` attach can
- * create and activate its trap synchronously. Call it ahead of the first
- * overlay opening (on mount, in an idle callback). Idempotent: every call
- * shares one load, and on the server it does nothing. The returned promise
- * settles when the load does and never rejects; a failed load is logged.
+ * Every trap that is up, the newest last. Only the last one listens: a Popover
+ * opened inside a Modal holds focus, and the Modal takes over when it closes.
  */
-export function preloadFocusTrap(): Promise<void> {
-	if (typeof window === 'undefined') return Promise.resolve();
-	preload_promise ??= loadFocusTrap().then(
-		() => undefined,
-		(error: unknown) => {
-			preload_promise = undefined;
-			console.error('[delightstack] focus-trap could not be loaded', error);
-		},
-	);
-	return preload_promise;
+const trap_stack: Trap[] = [];
+
+/** What takes Tab without a `tabindex` */
+const NATIVE_TABBABLE = [
+	'a[href]',
+	'area[href]',
+	'button',
+	'input:not([type="hidden"])',
+	'select',
+	'textarea',
+	'[contenteditable]:not([contenteditable="false"])',
+	'audio[controls]',
+	'video[controls]',
+	// Only a details element's own summary is a control
+	'details > summary:first-of-type',
+].join(',');
+
+const FOCUSABLE = `${NATIVE_TABBABLE},[tabindex]`;
+
+/** Whether a node has `focus()`: an HTML or SVG element */
+function isFocusTarget(node: unknown): node is HTMLElement | SVGElement {
+	return typeof (node as HTMLElement | null)?.focus === 'function';
 }
 
 /**
- * Simple svelte attachment wrapper around the focus-trap package.
- * This is useful for when you want to use focus-trap in a Svelte component because this handles the lifecycle of the focus trap.
+ * An element's place in the Tab order. Read from the attribute, because
+ * `tabIndex` isn't reliable for the native controls everywhere (it reads -1 for
+ * a contenteditable or a `<video controls>` in some engines).
+ */
+function tabIndexOf(node: Element) {
+	const value = Number.parseInt(node.getAttribute('tabindex') ?? '', 10);
+	if (!Number.isNaN(value)) return value;
+	return node.matches(NATIVE_TABBABLE) ? 0 : -1;
+}
+
+/** Whether an element can take focus: a control or `tabindex`, enabled, not inert, rendered */
+function canFocus(node: Element): node is HTMLElement | SVGElement {
+	if (!node.isConnected || !isFocusTarget(node) || !node.matches(FOCUSABLE)) return false;
+	if (node.matches(':disabled') || node.closest('[inert]')) return false;
+	// Hidden by `display`, `visibility` or `content-visibility`
+	if (typeof node.checkVisibility === 'function')
+		return node.checkVisibility({ visibilityProperty: true });
+	return true;
+}
+
+function isRadio(node: Element): node is HTMLInputElement {
+	return node.localName === 'input' && (node as HTMLInputElement).type === 'radio';
+}
+
+/** What Tab reaches inside `container`, in the order the browser visits it */
+function tabbableNodes(container: Element) {
+	const nodes = Array.from(container.querySelectorAll(FOCUSABLE)).filter(
+		(node): node is HTMLElement | SVGElement => canFocus(node) && tabIndexOf(node) >= 0,
+	);
+	// A radio group is one stop: its checked radio, or every radio while none is
+	const radios = nodes.filter(isRadio);
+	const stops = nodes.filter(
+		(node) =>
+			!isRadio(node) ||
+			node.checked ||
+			!node.name ||
+			!radios.some(
+				(other) => other.checked && other.name === node.name && other.form === node.form,
+			),
+	);
+	// Positive values first, lowest first, then everything else in document order
+	const positive = stops
+		.filter((node) => tabIndexOf(node) > 0)
+		.sort((a, b) => tabIndexOf(a) - tabIndexOf(b));
+	return [...positive, ...stops.filter((node) => tabIndexOf(node) === 0)];
+}
+
+/** An option that is a value or a function of the event */
+function resolve<E extends Event>(
+	value: boolean | ((event: E) => boolean) | undefined,
+	event: E,
+) {
+	return typeof value === 'function' ? value(event) : value;
+}
+
+/** The node an event started at, inside an open shadow root too */
+function targetOf(event: Event) {
+	return (event.composedPath()[0] ?? event.target) as Node | null;
+}
+
+/** One time the trap was up: where focus came from, and the last input since */
+interface Session {
+	opener: Element | null;
+	find_return: FindFocusReturn;
+	/** Whether the last input while the trap was up was a pointer */
+	pointer: boolean;
+	/** Stops watching the input */
+	stop: () => void;
+}
+
+function createTrap(el: HTMLElement, options: FocusTrapOptions | undefined): Trap {
+	const doc = el.ownerDocument;
+	let active = false;
+	let paused = false;
+	/** The last element focused inside, where focus goes when it strays */
+	let last_focused: HTMLElement | SVGElement | undefined;
+	let focus_timer: ReturnType<typeof setTimeout> | undefined;
+	let session: Session | undefined;
+
+	const isInside = (event: Event) => event.composedPath().includes(el);
+
+	function tryFocus(node: HTMLElement | SVGElement | false) {
+		if (node === false || node === doc.activeElement) return;
+		node.focus({ preventScroll: !!options?.preventScroll });
+		last_focused = node;
+		// Text in a field the trap moves to is selected, ready to type over
+		if (node.localName === 'input') (node as HTMLInputElement).select();
+	}
+
+	function initialFocusNode(): HTMLElement | SVGElement | false {
+		const option = options?.initialFocus;
+		const value = typeof option === 'function' ? option() : option;
+		if (value === false) return false;
+		const node = typeof value === 'string' ? doc.querySelector(value) : value;
+		if (typeof value === 'string' && !node) return el;
+		if (node && canFocus(node)) return node;
+		const focused = doc.activeElement;
+		if (focused && el.contains(focused) && isFocusTarget(focused)) return focused;
+		return tabbableNodes(el)[0] ?? el;
+	}
+
+	/** Where focus goes when it strayed: back where it was, or in from the start */
+	function bringBack() {
+		if (last_focused && el.contains(last_focused) && canFocus(last_focused))
+			return tryFocus(last_focused);
+		tryFocus(initialFocusNode() || (tabbableNodes(el)[0] ?? el));
+	}
+
+	// Tab is only taken over where the browser would leave the container: at
+	// either end, from the container itself, and from outside. In between, the
+	// browser moves focus, which also covers what the selector can't see
+	// (iframes, shadow roots). With a positive `tabindex` inside, the browser's
+	// order spans the whole page, so every Tab is moved by hand.
+	function onTabKey(event: KeyboardEvent) {
+		if (event.key !== 'Tab') return;
+		const backward = event.shiftKey;
+		// Read on every press, so children that turned tabbable since are in
+		const nodes = tabbableNodes(el);
+		const target = targetOf(event);
+		const first = nodes[0];
+		const last = nodes[nodes.length - 1];
+		let destination: HTMLElement | SVGElement | undefined;
+		if (!first || !last) {
+			destination = el;
+		} else if (!target || !isInside(event)) {
+			destination = backward ? last : first;
+		} else {
+			const index = nodes.indexOf(target as HTMLElement);
+			if (index === -1) {
+				// The container itself, or something Tab skips that has focus (a
+				// negative tabindex): the browser goes on in document order, unless
+				// nothing tabbable is left that way
+				const direction = backward
+					? Node.DOCUMENT_POSITION_PRECEDING
+					: Node.DOCUMENT_POSITION_FOLLOWING;
+				const onward =
+					target !== el &&
+					nodes.some((node) => target.compareDocumentPosition(node) & direction);
+				if (!onward) destination = backward ? last : first;
+			} else if (nodes.some((node) => tabIndexOf(node) > 0)) {
+				destination = nodes[(index + (backward ? -1 : 1) + nodes.length) % nodes.length];
+			} else if (backward && index === 0) {
+				destination = last;
+			} else if (!backward && index === nodes.length - 1) {
+				destination = first;
+			}
+		}
+		if (!destination) return;
+		event.preventDefault();
+		tryFocus(destination);
+	}
+
+	function onEscapeKey(event: KeyboardEvent) {
+		if (event.key !== 'Escape' && event.key !== 'Esc') return;
+		if (resolve(options?.escapeDeactivates ?? true, event) === false) return;
+		event.preventDefault();
+		trap.deactivate();
+	}
+
+	// On mousedown and touchstart rather than click, so it comes before the focus
+	// the press moves
+	function onPointerDown(event: MouseEvent | TouchEvent) {
+		if (isInside(event)) return;
+		if (resolve(options?.clickOutsideDeactivates, event)) return trap.deactivate();
+		if (options?.allowOutsideClick) return;
+		event.preventDefault();
+	}
+
+	function onClick(event: MouseEvent) {
+		if (isInside(event)) return;
+		if (resolve(options?.clickOutsideDeactivates, event)) return;
+		if (options?.allowOutsideClick) return;
+		event.preventDefault();
+		event.stopImmediatePropagation();
+	}
+
+	function onFocusIn(event: FocusEvent) {
+		if (isInside(event)) {
+			const target = targetOf(event);
+			if (isFocusTarget(target)) last_focused = target;
+			return;
+		}
+		// Firefox focuses the document for a moment when Tab leaves an iframe
+		if (targetOf(event)?.nodeType === Node.DOCUMENT_NODE) return;
+		event.stopImmediatePropagation();
+		bringBack();
+	}
+
+	// The focused element went with a re-render, and focus fell to <body>
+	const observer =
+		typeof MutationObserver === 'undefined'
+			? undefined
+			: new MutationObserver(() => {
+					if (last_focused && !last_focused.isConnected) tryFocus(initialFocusNode());
+				});
+
+	function listen() {
+		doc.addEventListener('focusin', onFocusIn, true);
+		doc.addEventListener('mousedown', onPointerDown, { capture: true, passive: false });
+		doc.addEventListener('touchstart', onPointerDown, { capture: true, passive: false });
+		doc.addEventListener('click', onClick, { capture: true, passive: false });
+		doc.addEventListener('keydown', onTabKey, { capture: true, passive: false });
+		doc.addEventListener('keydown', onEscapeKey);
+		observer?.observe(el, { subtree: true, childList: true });
+	}
+
+	function unlisten() {
+		doc.removeEventListener('focusin', onFocusIn, true);
+		doc.removeEventListener('mousedown', onPointerDown, true);
+		doc.removeEventListener('touchstart', onPointerDown, true);
+		doc.removeEventListener('click', onClick, true);
+		doc.removeEventListener('keydown', onTabKey, true);
+		doc.removeEventListener('keydown', onEscapeKey);
+		observer?.disconnect();
+	}
+
+	/** Notes where focus goes back to, and starts watching the last input */
+	function startSession(): Session {
+		const opener = doc.activeElement;
+		const started: Session = {
+			opener,
+			// Without an opener there is nowhere to go back to: the container is a
+			// layer of its own, so its place in the document says nothing
+			find_return: noteFocusReturn(el, { opener, within: el }),
+			pointer: false,
+			stop: () => {
+				doc.removeEventListener('pointerdown', onPointer, true);
+				doc.removeEventListener('keydown', onKey, true);
+			},
+		};
+		const onPointer = () => (started.pointer = true);
+		const onKey = () => (started.pointer = false);
+		doc.addEventListener('pointerdown', onPointer, true);
+		doc.addEventListener('keydown', onKey, true);
+		return started;
+	}
+
+	function returnFocus(ended: Session) {
+		const noted = isFocusTarget(ended.opener) ? ended.opener : doc.body;
+		const own = options?.setReturnFocus;
+		let pick: Element | string | false | null =
+			typeof own === 'function' ? own(noted) : (own ?? noted);
+		if (pick === false) return;
+		if (typeof pick === 'string') pick = doc.querySelector(pick) ?? noted;
+		// Gone, or no longer focusable (an Alert's opener in the row it deleted):
+		// near where it was
+		const target = ended.find_return(pick);
+		if (!target || target === doc.activeElement) return;
+		const focus_options: FocusOptions & { focusVisible?: boolean } = {
+			preventScroll: !!options?.preventScroll,
+		};
+		if (ended.pointer) focus_options.focusVisible = false;
+		target.focus(focus_options);
+	}
+
+	const trap: Trap = {
+		get active() {
+			return active;
+		},
+		activate() {
+			if (active) return;
+			active = true;
+			paused = false;
+			last_focused = undefined;
+			session = startSession();
+			trap_stack.at(-1)?.pause();
+			trap_stack.push(trap);
+			listen();
+			// A tick later, so the children created in the same flush are there to
+			// take it (a delightstack Button turns tabbable in its own mount effect)
+			focus_timer = setTimeout(() => {
+				focus_timer = undefined;
+				tryFocus(initialFocusNode());
+			}, 0);
+		},
+		deactivate() {
+			if (!active) return;
+			clearTimeout(focus_timer);
+			focus_timer = undefined;
+			if (!paused) unlisten();
+			active = false;
+			paused = false;
+			const ended = session;
+			session = undefined;
+			const return_focus = options?.returnFocusOnDeactivate ?? true;
+			// Scheduled before the trap below resumes, so its check runs after this
+			setTimeout(() => {
+				if (return_focus && ended) returnFocus(ended);
+				ended?.stop();
+				options?.onPostDeactivate?.();
+			}, 0);
+			const index = trap_stack.indexOf(trap);
+			if (index !== -1) trap_stack.splice(index, 1);
+			trap_stack.at(-1)?.resume();
+			options?.onDeactivate?.();
+		},
+		pause() {
+			if (!active || paused) return;
+			paused = true;
+			clearTimeout(focus_timer);
+			focus_timer = undefined;
+			unlisten();
+		},
+		resume() {
+			if (!active || !paused) return;
+			paused = false;
+			listen();
+			// Once the trap that closed has sent focus back, it belongs in here again
+			focus_timer = setTimeout(() => {
+				focus_timer = undefined;
+				if (!el.contains(doc.activeElement)) bringBack();
+			}, 0);
+		},
+	};
+	return trap;
+}
+
+/**
+ * Keeps focus inside the element while `enabled`: Tab and Shift+Tab wrap
+ * around, focus that lands outside is brought back, and focus goes back where
+ * it came from when the trap comes down. Traps stack: one that comes up while
+ * another is up takes over, and hands back when it comes down.
  *
- * The container itself is used as the trap's `fallbackFocus` unless the caller
- * names one, because an attachment runs while the elements it wraps are still
- * arriving: `{@attach focusTrap()}` fires in the same flush that creates the
- * modal's children, and a child that is not tabbable *yet* (a delightstack
- * `Button` renders `disabled tabindex="-1"` until its own mount effect lands)
- * leaves the container momentarily empty of tabbable nodes. focus-trap refuses
- * to activate in that state, and since it throws before setting `active` the
- * trap would otherwise stay off for good — no Escape, no Tab containment, no
- * initial focus. Holding focus on the container bridges that window; the real
- * tabbable children are picked up by the next `updateTabbableNodes()` (any
- * focusin, or the first Tab).
- *
- * The focus-trap package is loaded on first use. Once it has loaded (see
- * `preloadFocusTrap()`), every attach creates and activates its trap in the
- * same run. An attach that arrives before then starts the load and creates the
- * trap when it lands, provided it is still attached at that point, with the
- * `enabled` value current at that moment.
+ * The trap comes up in the attach itself. Initial focus waits a tick, because
+ * an attachment runs while the elements it wraps are still arriving:
+ * `{@attach focusTrap()}` fires in the same flush that creates the modal's
+ * children, and a child that is not tabbable *yet* (a delightstack `Button`
+ * renders `disabled tabindex="-1"` until its own mount effect lands) can leave
+ * the container empty of tabbable nodes even then. The container itself holds
+ * focus in that case, so it is given `tabindex="-1"` when it has none; the
+ * real children are found on the next Tab, which reads them afresh.
  *
  * Focus goes back by delightstack's one rule (see `noteFocusReturn`): to the
  * element `setReturnFocus` picks (the opener by default) while it can take
@@ -88,114 +454,27 @@ export function preloadFocusTrap(): Promise<void> {
  *
  * @example
  * ```svelte
- * <div {@attach focusTrap({ enabled: true })}</div>
+ * <div {@attach focusTrap({ enabled: true })}></div>
  * ```
  */
 export function focusTrap(options?: FocusTrapOptions): Attachment<HTMLElement> {
-	let trap: FocusTrap | undefined;
-	/** Whether the `tabindex` on the container is ours to take back off. */
-	let added_tabindex = false;
-	const own_fallback = options?.fallbackFocus === undefined;
+	let trap: Trap | undefined;
 	return (el: HTMLElement) => {
-		// `fallbackFocus` has to be programmatically focusable to be of any use,
-		// so give the container the `tabindex` it is missing. Re-checked every
-		// run, because a teardown between runs takes it back off again.
-		if (own_fallback && !el.hasAttribute('tabindex')) {
-			el.setAttribute('tabindex', '-1');
-			added_tabindex = true;
+		// The container holds focus while nothing inside can (see above), so it
+		// needs a `tabindex`. Re-checked every run, because a teardown between
+		// runs takes it back off again.
+		const added_tabindex = !el.hasAttribute('tabindex');
+		if (added_tabindex) el.setAttribute('tabindex', '-1');
+		if (!trap) {
+			trap = createTrap(el, options);
+			options?.oninit?.(trap);
 		}
-		/** Cleared by this run's teardown, so a load that lands later leaves it alone */
-		let attached = true;
-		/** Where focus goes back to, noted as the trap activates */
-		let find_return: FindFocusReturn | undefined;
-		/** Whether the last input while the trap was up was a pointer */
-		let last_input_pointer = false;
-		const onInputPointer = () => (last_input_pointer = true);
-		const onInputKey = () => (last_input_pointer = false);
-		const stopInputWatch = () => {
-			el.ownerDocument.removeEventListener('pointerdown', onInputPointer, true);
-			el.ownerDocument.removeEventListener('keydown', onInputKey, true);
-		};
-		const applyTrap = ({ createFocusTrap }: FocusTrapModule) => {
-			if (!trap) {
-				trap = createFocusTrap(el, {
-					...options,
-					fallbackFocus: options?.fallbackFocus ?? el,
-					onActivate: () => {
-						const doc = el.ownerDocument;
-						// Without an opener there is nowhere to go back to: the container is
-						// a layer of its own, so its place in the document says nothing
-						find_return = noteFocusReturn(el, { opener: doc.activeElement, within: el });
-						last_input_pointer = false;
-						stopInputWatch();
-						doc.addEventListener('pointerdown', onInputPointer, true);
-						doc.addEventListener('keydown', onInputKey, true);
-						options?.onActivate?.();
-					},
-					setReturnFocus: (noted) => {
-						const own = options?.setReturnFocus;
-						let pick = typeof own === 'function' ? own(noted) : (own ?? noted);
-						if (pick === false) return false;
-						if (typeof pick === 'string')
-							pick = el.ownerDocument.querySelector<HTMLElement>(pick) ?? noted;
-						// Gone, or no longer focusable (an Alert's opener in the row it deleted):
-						// near where it was
-						const target = find_return ? find_return(pick) : pick;
-						if (target && target !== el.ownerDocument.activeElement) {
-							const focus_options: FocusOptions & { focusVisible?: boolean } = {
-								preventScroll: !!options?.preventScroll,
-							};
-							if (last_input_pointer) focus_options.focusVisible = false;
-							target.focus(focus_options);
-						}
-						// Focused here, with the ring decided above
-						return false;
-					},
-					onPostDeactivate: () => {
-						stopInputWatch();
-						options?.onPostDeactivate?.();
-					},
-				});
-				options?.oninit?.(trap);
-			}
-			const should_enable = options?.enabled ?? true;
-			if (should_enable && !trap.active) {
-				try {
-					trap.activate();
-				} catch (error) {
-					// Never swallow this: activation is all-or-nothing, so a trap
-					// that failed here is a modal the keyboard can walk straight
-					// out of, with nothing else to show for it.
-					console.error('[delightstack] focusTrap could not activate', error, el);
-				}
-			}
-			if (!should_enable && trap.active) trap.deactivate();
-		};
-		if (focus_trap_module) {
-			applyTrap(focus_trap_module);
-		} else {
-			// Read `enabled` now as well, so a reactive `enabled` is still tracked
-			// by this run and a change re-runs the attachment while the load is
-			// in flight. `applyTrap()` reads it again once the module is here.
-			void options?.enabled;
-			loadFocusTrap().then(
-				(module) => {
-					if (attached) applyTrap(module);
-				},
-				(error: unknown) => {
-					if (attached)
-						console.error('[delightstack] focus-trap could not be loaded', error, el);
-				},
-			);
-		}
+		if (options?.enabled ?? true) trap.activate();
+		else trap.deactivate();
 		return () => {
-			attached = false;
-			// Still listening for the trap's return, which comes a tick after this
+			// Focus goes back a tick after this
 			trap?.deactivate();
-			if (added_tabindex) {
-				el.removeAttribute('tabindex');
-				added_tabindex = false;
-			}
+			if (added_tabindex) el.removeAttribute('tabindex');
 		};
 	};
 }

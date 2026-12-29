@@ -65,6 +65,66 @@ describe('DelightError.from', () => {
 		const original = DelightError.notFound('Missing');
 		expect(DelightError.from(original)).toBe(original);
 	});
+
+	it.each([0, 200, 302, 399, 600, 1000, 404.5, NaN, '', 'abc', '1000', true, null])(
+		'turns the status %j into 500',
+		(status) => {
+			const err = DelightError.from({ message: 'Bad', status });
+			expect(err.status).toBe(500);
+			expect(() => err.toResponse()).not.toThrow();
+			expect(DelightError.from(Object.assign(new Error('Bad'), { status })).status).toBe(
+				500,
+			);
+		},
+	);
+
+	it('keeps an error status and converts a numeric string one', () => {
+		expect(DelightError.from({ message: 'Gone', status: 410 }).status).toBe(410);
+		expect(DelightError.from({ message: 'Missing', status: '404' }).status).toBe(404);
+		expect(DelightError.from({ message: 'Down', status: 599 }).status).toBe(599);
+		expect(DelightError.from('{"message":"Missing","status":"404"}').status).toBe(404);
+	});
+
+	it('leaves JSON quoted inside an ordinary error message alone', () => {
+		const err = DelightError.from(new Error('Upstream said {"status":200}'));
+		expect(err.message).toBe('Upstream said {"status":200}');
+		expect(err.status).toBe(500);
+		const unmarked = DelightError.from(new Error('{"message":"Hi","status":404}'));
+		expect(unmarked.message).toBe('{"message":"Hi","status":404}');
+		expect(unmarked.status).toBe(500);
+	});
+
+	it('treats a string as the message unless the whole string is a JSON object', () => {
+		const quoted = DelightError.from('Upstream said {"message":"Hi","status":404}');
+		expect(quoted.message).toBe('Upstream said {"message":"Hi","status":404}');
+		expect(quoted.status).toBe(500);
+		const body = DelightError.from(' {"message":"Missing","status":404,"code":"gone"} ');
+		expect(body.toJSON()).toEqual({ message: 'Missing', status: 404, code: 'gone' });
+	});
+
+	it('unwraps an envelope a runtime put a prefix in front of', () => {
+		const envelope = DelightError.transferable({ message: 'Nope', status: 409 }).message;
+		const err = DelightError.from(new Error(`Error: ${envelope}`));
+		expect(err.message).toBe('Nope');
+		expect(err.status).toBe(409);
+	});
+
+	it('unwraps a transferable() error into the original', () => {
+		const transferable = DelightError.transferable({
+			message: 'Nope',
+			status: 409,
+			code: 'conflict',
+			detail: 'Try again',
+		});
+		const err = DelightError.from(transferable);
+		expect(err.message).toBe('Nope');
+		expect(err.toJSON()).toEqual({
+			message: 'Nope',
+			status: 409,
+			code: 'conflict',
+			detail: 'Try again',
+		});
+	});
 });
 
 /**

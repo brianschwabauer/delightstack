@@ -111,6 +111,34 @@ describe('ripple', () => {
 		expect(el.querySelector('.ripple')).toBeNull();
 		cleanup?.();
 	});
+
+	// happy-dom never fires transitionend, like a browser under
+	// prefers-reduced-motion, where every transition lasts 0s
+	it('removes the ripple after its fade even when transitionend never fires', () => {
+		vi.useFakeTimers();
+		const el = document.createElement('button');
+		document.body.appendChild(el);
+		const cleanup = ripple()(el);
+		el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		expect(el.querySelector('.ripple')).not.toBeNull();
+		// The keyboard ripple is centered: a 0.5s fade
+		vi.advanceTimersByTime(700);
+		expect(el.querySelector('.ripple')).toBeNull();
+		cleanup?.();
+	});
+
+	it('removes a pointer ripple after release even when transitionend never fires', () => {
+		vi.useFakeTimers();
+		const el = document.createElement('button');
+		document.body.appendChild(el);
+		const cleanup = ripple()(el);
+		el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+		el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+		expect(el.querySelector('.ripple')).not.toBeNull();
+		vi.advanceTimersByTime(5000);
+		expect(el.querySelector('.ripple')).toBeNull();
+		cleanup?.();
+	});
 });
 
 describe('fitText', () => {

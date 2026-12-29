@@ -10,7 +10,10 @@ export interface DelightErrorData {
 	status: number;
 	/** Machine-readable error code */
 	code?: string;
-	/** Additional technical information that won't be shown to the user */
+	/**
+	 * Extra information for the client. It is sent along with the message
+	 * (`toJSON()`, `toResponse()`), so it must never hold secrets or server internals.
+	 */
 	detail?: string;
 	/** A list of additional errors (e.g. per-field validation errors) */
 	errors?: DelightErrorData[];
@@ -51,6 +54,60 @@ function isZodError(error: unknown): error is ZodLikeError {
 				typeof (issue as { message?: unknown }).message === 'string',
 		)
 	);
+}
+
+/**
+ * An error status taken from untrusted input: an integer from 400 to 599 (a numeric
+ * string in that range counts), otherwise undefined, which becomes 500. Anything else
+ * would make `toResponse()` throw a RangeError or answer a failure with a success.
+ */
+function errorStatus(value: unknown): number | undefined {
+	const status = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+	if (
+		typeof status === 'number' &&
+		Number.isInteger(status) &&
+		status >= 400 &&
+		status <= 599
+	)
+		return status;
+	return undefined;
+}
+
+/**
+ * The fields `DelightError.transferable()` packed into a message, or undefined when
+ * the message is not such an envelope. A runtime may put a prefix such as `Error: `
+ * in front of the envelope, so parsing starts at the first brace; JSON quoted inside
+ * an ordinary message never carries the `__delight_error__` marker and is left alone.
+ */
+function readEnvelope(message: string): Record<string, unknown> | undefined {
+	const start = message.indexOf('{');
+	if (start === -1) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(message.slice(start));
+		if (
+			typeof parsed === 'object' &&
+			parsed !== null &&
+			(parsed as Record<string, unknown>).__delight_error__ === true
+		)
+			return parsed as Record<string, unknown>;
+	} catch {
+		// not JSON
+	}
+	return undefined;
+}
+
+/** The object a string holds when the whole string is one JSON object, else undefined */
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith('{')) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed))
+			return parsed as Record<string, unknown>;
+	} catch {
+		// not JSON
+	}
+	return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -122,7 +179,9 @@ export class DelightError extends Error {
 
 	/** Normalize any error into a DelightError */
 	static from(error: unknown): DelightError {
-		if (error instanceof DelightError) return error;
+		// A transferable() error is a DelightError whose message is the JSON envelope:
+		// fall through so it is unwrapped like one that crossed a worker boundary.
+		if (error instanceof DelightError && !readEnvelope(error.message)) return error;
 
 		let message: string | undefined;
 		let status: number | undefined;
@@ -149,36 +208,40 @@ export class DelightError extends Error {
 				// trip, but whose prototype did not. Read them off the instance
 				// first; a JSON envelope in the message (transferable()) still wins.
 				const own = error as unknown as Record<string, unknown>;
-				if (typeof own.status === 'number') status = own.status;
+				status = errorStatus(own.status);
 				if (typeof own.code === 'string') code = own.code;
 				if (typeof own.detail === 'string') detail = own.detail;
 				if (Array.isArray(own.errors)) errors = own.errors as DelightErrorData[];
-				try {
-					const parsed = JSON.parse(error.message.replace(/^[^{]+/, ''));
-					if (parsed?.status) status = parsed.status;
-					if (parsed?.message) message = parsed.message;
-					if (parsed?.code) code = parsed.code;
-					if (parsed?.detail) detail = parsed.detail;
-					if (parsed?.errors?.length) errors = parsed.errors;
-				} catch {
+				const envelope = readEnvelope(error.message);
+				if (envelope) {
+					if (envelope.status !== undefined) status = errorStatus(envelope.status);
+					if (typeof envelope.message === 'string') message = envelope.message;
+					if (typeof envelope.code === 'string') code = envelope.code;
+					if (typeof envelope.detail === 'string') detail = envelope.detail;
+					if (Array.isArray(envelope.errors) && envelope.errors.length)
+						errors = envelope.errors as DelightErrorData[];
+				} else {
 					message = error.message;
 				}
 			} else if (typeof error === 'object' && error !== null) {
 				const obj = error as Record<string, unknown>;
-				if (typeof obj.status === 'number') status = obj.status;
+				status = errorStatus(obj.status);
 				if (typeof obj.message === 'string') message = obj.message;
 				if (typeof obj.code === 'string') code = obj.code;
 				if (typeof obj.detail === 'string') detail = obj.detail;
 				if (Array.isArray(obj.errors)) errors = obj.errors;
 			} else if (typeof error === 'string') {
-				try {
-					const parsed = JSON.parse(error.replace(/^[^{]+/, ''));
-					if (parsed?.status) status = parsed.status;
-					if (parsed?.message) message = parsed.message;
-					if (parsed?.code) code = parsed.code;
-					if (parsed?.detail) detail = parsed.detail;
-					if (parsed?.errors?.length) errors = parsed.errors;
-				} catch {
+				// A serialized error (a response body, say) is a JSON object and nothing
+				// else. Any other string is the message, braces and all.
+				const parsed = parseJsonObject(error);
+				if (parsed) {
+					status = errorStatus(parsed.status);
+					if (typeof parsed.message === 'string') message = parsed.message;
+					if (typeof parsed.code === 'string') code = parsed.code;
+					if (typeof parsed.detail === 'string') detail = parsed.detail;
+					if (Array.isArray(parsed.errors) && parsed.errors.length)
+						errors = parsed.errors as DelightErrorData[];
+				} else {
 					message = error;
 				}
 			}
@@ -200,11 +263,13 @@ export class DelightError extends Error {
 
 	/**
 	 * Creates an error that encodes its data in the message string so it
-	 * survives structured-clone transfer (e.g. through comlink workers).
+	 * survives structured-clone transfer (a worker's `postMessage`, a Durable
+	 * Object RPC).
 	 */
 	static transferable(options: DelightErrorOptions): DelightError {
 		const err = new DelightError(options);
-		// Overwrite the inherited `message` with a JSON envelope so comlink preserves it
+		// Overwrite the inherited `message` with a JSON envelope, since a transfer
+		// keeps an Error's message and drops its other fields
 		Object.defineProperty(err, 'message', {
 			value: JSON.stringify({
 				__delight_error__: true,
@@ -222,7 +287,7 @@ export class DelightError extends Error {
 	}
 
 	/**
-	 * Parse an error that was transferred through comlink from a worker.
+	 * Parse an error that was transferred from a worker.
 	 * Returns a DelightError with clean fields, or null if not a transferable error.
 	 */
 	static fromWorker(error: unknown): DelightError | null {

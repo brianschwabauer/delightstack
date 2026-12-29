@@ -1,5 +1,5 @@
 /** Converts a tagged template literal into an SQL query string & list of values */
-export function prepareSql(strings: TemplateStringsArray, ...values: any[]) {
+export function prepareSql(strings: TemplateStringsArray, ...values: unknown[]) {
 	let query = '';
 	strings.forEach((string, i) => {
 		if (i >= strings.length - 1) {
@@ -12,7 +12,7 @@ export function prepareSql(strings: TemplateStringsArray, ...values: any[]) {
 		query,
 		values: values.map((v) => (v === undefined ? null : v)),
 		__safelyInterpretedSql__: true,
-	} as { query: string; values: any[] };
+	} as { query: string; values: unknown[] };
 }
 
 /**

@@ -1,0 +1,133 @@
+---
+title: Utilities
+description: The shared TypeScript helpers every DelightStack package uses. DelightError, sortable IDs, fractional sort keys, formatting, and Svelte 5 attachments.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`@delightstack/utilities` holds the helpers the other DelightStack packages share: the
+`DelightError` class, ID and sort key generation, date and number formatting, Svelte 5 attachments
+and a few DOM helpers. `@delightstack/components` depends on it, so a component project already has
+it installed.
+
+## Install
+
+```bash
+pnpm add @delightstack/utilities
+```
+
+The package has one entry point, and it re-exports the Svelte attachments and reactive helpers, so
+`svelte` 5.36 or later is a required peer dependency.
+
+## Errors
+
+`DelightError` is the one operational error class every DelightStack package throws.
+
+```typescript
+import { DelightError } from '@delightstack/utilities';
+
+throw DelightError.badRequest('Invalid input'); // 400
+throw DelightError.unauthorized('Not authenticated'); // 401
+throw DelightError.forbidden('Not allowed'); // 403
+throw DelightError.notFound('Resource not found'); // 404
+throw DelightError.rateLimit('Slow down'); // 429
+
+throw new DelightError({ message: 'Boom', status: 500, code: 'INTERNAL_ERROR' });
+
+DelightError.is(value); // type guard
+DelightError.from(value).toResponse(); // normalize anything thrown, then serialize
+```
+
+For a route that answers a browser, `publicError(error, context)` returns the error that is safe to
+send. Below 500 it is the error itself. From 500 up, the original is logged under `[context]` and
+the client gets only the status, the code and `SERVER_ERROR_MESSAGE`. `readJson(request)` reads a
+JSON body and throws a 400 (`invalid_json`) when it does not parse.
+
+```typescript
+import { publicError, readJson } from '@delightstack/utilities';
+
+try {
+	const body = await readJson(request);
+	return Response.json(await save(body));
+} catch (error) {
+	return publicError(error, 'my-app').toResponse();
+}
+```
+
+## IDs and sort keys
+
+```typescript
+import { generateID, generateSortKey, generateTimestampID } from '@delightstack/utilities';
+
+generateTimestampID(); // '0VSfwqYWk3PGsGvtC6eW': 8 time characters + 12 random
+generateTimestampID({ length: 14 }); // 8 time + 6 random
+generateID(); // 20 random characters
+
+generateSortKey(); // 'a0': the first item in an empty list
+generateSortKey('a0'); // 'a1': append
+generateSortKey(null, 'a0'); // 'Zz': prepend
+generateSortKey('a0', 'a1'); // 'a0V': insert between
+```
+
+Timestamp IDs sort by creation time, even across different lengths, and never sort before an ID made
+earlier in the same process. The random part comes from `crypto.getRandomValues`.
+
+Sort keys compare with plain string comparison, so an ordered list needs only a text column and
+`ORDER BY sort_key`. Moving one row writes one row. Equal or out-of-order neighbors throw a
+`DelightError` (400, `INVALID_SORT_KEY_RANGE`).
+
+## Formatting
+
+```typescript
+import {
+	formatBytes,
+	formatDate,
+	formatDuration,
+	formatMoney,
+	plural,
+	relativeTime,
+} from '@delightstack/utilities';
+
+formatDate(invoice.due_at); // 'Nov 3, 2026'
+relativeTime(message.sent_at); // 'just now', '5 minutes ago', 'yesterday', then the date
+relativeTime(message.sent_at, { style: 'narrow' }); // '5m ago'
+formatDuration(8_040_000); // '2h 14m', or '2:14:00' with { clock: true }
+formatBytes(1_572_864); // '1.5 MB'
+formatMoney(19.5); // '$19.50'
+plural(3, 'file'); // '3 files'
+```
+
+`nowDate()` returns a reactive date that ticks every 10 seconds. Pass it as
+`relativeTime(at, { now })` to keep the text fresh. `slugify`, `clamp`, `escapeHtml` and `colorHash`
+are here too.
+
+## Attachments
+
+Each is a Svelte 5 attachment, used with `{@attach ...}`:
+
+| Export | Does |
+| --- | --- |
+| `ripple()` | A press ripple from the touch point |
+| `tooltip(message)` | A tooltip on hover and focus |
+| `sortable({ onsort, handle?, items? })` | Drag to reorder lists, tiles and grids |
+| `focusTrap()` | Keeps Tab inside an element |
+| `fitText()`, `truncateText()` | Size text to fit, or truncate it |
+| `intersectionObserver()`, `resizeObserver()`, `mutationObserver()` | Observer callbacks |
+| `onDragDropFile()`, `onFocusWithin()` | File drop and focus-within callbacks |
+
+```svelte
+<ul {@attach sortable({ handle: '.grip', onsort: ({ from, to }) => move(from, to) })}>
+	{#each items as item (item.id)}<li>…</li>{/each}
+</ul>
+```
+
+`sortable` never moves elements itself. Change your data in `onsort`, and style the lifted item with
+`[data-dragging]`.
+
+`useDebounce(callback, wait)` returns a debounced function you can await. `createDevHandle()`
+proxies Durable Object bindings from a separate `wrangler dev` worker during local development.
+
+<Aside>
+The [package README](https://github.com/brianschwabauer/delightstack/tree/main/packages/utilities)
+explains the ID guarantees and the sort key algorithm in full.
+</Aside>

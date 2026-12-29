@@ -7,3 +7,4 @@ export * from './sql.helper.js';
 export * from './dev-proxy.helper.js';
 export * from './focus-return.helper.js';
 export * from './scroll-lock.helper.js';
+export * from './thumbhash.helper.js';

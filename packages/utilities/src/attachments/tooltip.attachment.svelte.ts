@@ -163,7 +163,8 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			el = document.createElement('div');
 			const id = generateID();
 			const anchorName = `--tooltip-anchor-${id}`;
-			(parent.style as any).anchorName = anchorName;
+			(parent.style as CSSStyleDeclaration & { anchorName: string }).anchorName =
+				anchorName;
 			el.id = id;
 			el.setAttribute('role', 'tooltip');
 			el.setAttribute('inert', 'true');
@@ -288,7 +289,7 @@ export function tooltip(tooltipMessage: string): Attachment<HTMLElement> {
 			parent.removeEventListener('keydown', onKeyDown);
 			unlinkDescription();
 			if (namedByTooltip) restoreAttribute('aria-label', oldLabel);
-			(parent.style as any).anchorName = '';
+			(parent.style as CSSStyleDeclaration & { anchorName: string }).anchorName = '';
 			if (el) el.remove();
 			if (el) el = undefined;
 		}

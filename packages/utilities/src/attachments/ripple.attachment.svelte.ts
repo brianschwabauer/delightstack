@@ -71,6 +71,9 @@ export function ripple(_options: Partial<RippleOptions> = {}): Attachment<HTMLEl
 	};
 }
 
+/** How long each ripple container's opacity fade lasts, in milliseconds */
+const fade_ms = new WeakMap<HTMLElement, number>();
+
 function startRipple(
 	e: TouchEvent | PointerEvent | KeyboardEvent,
 	options: RippleOptions,
@@ -150,8 +153,10 @@ function startRipple(
 		rippleStyle.transition = `transform .5s cubic-bezier(.42,.5,.6,1) 0s,opacity .5s ease-in-out 0s`;
 		rippleStyle.top = `${targetRect.height / 2}px`;
 		rippleStyle.left = `${targetRect.width / 2}px`;
+		fade_ms.set(container, 500);
 	} else {
 		const duration = Math.max(0.25, Math.min(2, 0.2 + maxDistance * 0.001));
+		fade_ms.set(container, duration * 1000);
 		const transform = `transform ${duration.toFixed(2)}s`;
 		const opacity = `opacity ${duration.toFixed(2)}s`;
 		const easing = duration < 1 ? 'ease' : `cubic-bezier(.42,.5,.6,1)`;
@@ -185,6 +190,10 @@ function stopRipple(container: HTMLElement | undefined | null) {
 				if (e.propertyName === 'opacity') container.remove();
 			});
 			ripple.style.opacity = `0`;
+			// A zero-length transition (prefers-reduced-motion forces one) never fires
+			// transitionend, so remove the container on a timer too. Removing a node
+			// that is already gone does nothing.
+			setTimeout(() => container.remove(), (fade_ms.get(container) ?? 2000) + 100);
 		},
 		Math.max(0, 250 - shortestRunningAnimation),
 	);
