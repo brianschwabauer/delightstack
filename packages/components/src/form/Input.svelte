@@ -509,6 +509,37 @@
 		return false;
 	});
 
+	let suffix_element = $state<HTMLElement | undefined>(undefined);
+
+	/**
+	 * How far the suffix's leading edge sits from the field's trailing edge, in
+	 * px (the suffix plus the steppers after it). The resting label spans the
+	 * whole field, so without this its text ran under the suffix in a narrow
+	 * field; the label's right shoulder widens by this much to stop it short.
+	 */
+	let suffix_inset = $state<number | undefined>(undefined);
+	$effect(() => {
+		const wrapper = wrapper_element;
+		const suffix_el = suffix_element;
+		const field = textarea_element ?? field_element;
+		if (!label || !wrapper || !suffix_el) {
+			suffix_inset = undefined;
+			return;
+		}
+		/* offsetLeft, not getBoundingClientRect: a scale transform on an ancestor
+		   (a dialog opening) must not skew the distance. Any change on the row
+		   (the wrapper resizing, the suffix, something appearing beside it)
+		   resizes one of these three. */
+		const measure = () => {
+			suffix_inset = wrapper.clientWidth - suffix_el.offsetLeft;
+		};
+		const observer = new ResizeObserver(measure);
+		observer.observe(wrapper);
+		observer.observe(suffix_el);
+		if (field) observer.observe(field);
+		return () => observer.disconnect();
+	});
+
 	/** Whether there is a displayable error */
 	const has_error = $derived(!!resolved_error);
 	const error_message = $derived(
@@ -1915,7 +1946,12 @@
 
 		<!-- Floating label (notched-outline style) -->
 		{#if label}
-			<label class:floated={label_floated} for={id}>
+			<label
+				class:floated={label_floated}
+				for={id}
+				style:--_suffix-inset={suffix_inset === undefined
+					? undefined
+					: `${suffix_inset}px`}>
 				<span class="label-text">
 					{label}{#if required}<span class="required-mark" aria-hidden="true">
 							*
@@ -1926,7 +1962,7 @@
 
 		<!-- Suffix -->
 		{#if suffix}
-			<span class="suffix" aria-hidden="true">{suffix}</span>
+			<span class="suffix" aria-hidden="true" bind:this={suffix_element}>{suffix}</span>
 		{/if}
 
 		<!-- Number steppers -->
@@ -2727,6 +2763,18 @@
 	   corner — even with an icon or prefix. */
 	.input.has-icon label:not(.floated)::before {
 		min-width: calc(1em + var(--_icon-size) + 0.5em);
+	}
+	/* Likewise a suffix widens the right shoulder while resting, so in a narrow
+	   field the label text is cut off the field's gap (0.5em) before the suffix
+	   instead of running under it. The shoulder's own 0.3em margin is part of that
+	   gap. Once floated, the label sits on the top edge, clear of the suffix.
+	   Until the suffix is measured (server render), the shoulder keeps 0.5em.
+	   The width snaps: eased, the text was visibly cut back after each mount and
+	   lagged behind a resize. Floating still eases it (the floated rule's
+	   transition governs that way). */
+	.input.has-suffix label:not(.floated)::after {
+		min-width: calc(var(--_suffix-inset, 0.3em) + 0.2em);
+		transition: border-color var(--_duration) var(--_ease);
 	}
 
 	.label-text {
