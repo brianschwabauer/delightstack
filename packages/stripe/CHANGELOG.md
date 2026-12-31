@@ -1,5 +1,11 @@
 # @delightstack/stripe
 
+## 1.5.0
+
+### Minor Changes
+
+- 8304360: `managed_payments: true` creates checkouts through Stripe Managed Payments (Stripe is the merchant of record), and a plan's `tax_code` is synced to its Stripe product
+
 ## 1.4.4
 
 ### Patch Changes
