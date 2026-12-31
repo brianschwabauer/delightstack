@@ -768,7 +768,12 @@ export async function handleBillingRoute(
 				}
 				if (checkout_ui === 'elements') {
 					return stripe.checkout.sessions.create(
-						{ ...params, ui_mode: 'elements' } as unknown as typeof params,
+						{
+							...params,
+							ui_mode: 'elements',
+							// an account can have it on by default, and it refuses this form
+							managed_payments: { enabled: false },
+						} as unknown as typeof params,
 						{ apiVersion: ELEMENTS_API_VERSION },
 					);
 				}

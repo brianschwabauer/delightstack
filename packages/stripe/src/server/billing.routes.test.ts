@@ -722,6 +722,7 @@ describe('one-time plans (no interval)', () => {
 		expect(args).toMatchObject({
 			ui_mode: 'elements',
 			allowed_payment_method_types: ['card'],
+			managed_payments: { enabled: false },
 			invoice_creation: { enabled: true },
 		});
 		expect(options).toEqual({ apiVersion: '2026-12-16.endive' });
