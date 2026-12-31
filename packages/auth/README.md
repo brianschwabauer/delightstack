@@ -570,7 +570,7 @@ const auth = AuthClient.from(data);
 
 ### Auto-Refresh
 
-`AuthClient` automatically refreshes the session before it expires (based on `refresh_threshold_ms`, default 10 minutes before expiry). A refresh that gets no answer (offline) or a 5xx is tried again after 5 seconds, doubling up to 5 minutes, until it succeeds or the server refuses the session; only a refusal calls `onRefreshFailed`. Call `auth.destroy()` to stop the refresh timer, and any retry, when the client is no longer needed.
+`AuthClient` automatically refreshes the session before it expires (based on `refresh_threshold_ms`, default 10 minutes before expiry). A refresh that gets no answer (offline) or any error but a 401 or 404 is tried again after 5 seconds, doubling up to 5 minutes, until it succeeds or the server refuses the session. Only a refusal (401 or 404) calls `onRefreshFailed`; it also clears the session cookie, so the next page load is signed out. Call `auth.destroy()` to stop the refresh timer, and any retry, when the client is no longer needed.
 
 ## Route Guards
 

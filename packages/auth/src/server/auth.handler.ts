@@ -544,6 +544,15 @@ export function createAuthHandle<Config extends AuthConfig>(
 					}
 				};
 
+				// The token's claims couldn't be read just now (step 5), which says nothing about
+				// the session. Without this the refresh route would answer 401, as if it had ended
+				if (is_refresh_request && keep_cookie) {
+					return new DelightError({
+						message: `Can't refresh the session right now`,
+						status: 503,
+					}).toResponse();
+				}
+
 				let response = await match.handler({
 					event,
 					config,
@@ -604,6 +613,14 @@ export function createAuthHandle<Config extends AuthConfig>(
 					preferences_dirty = false;
 					preferences_persist = false;
 					org_state_dirty = false;
+				}
+
+				// A refused refresh means the session is over (404: it is gone, 401: its account
+				// is), though its token may not have expired yet. Left in place, the cookie
+				// would go on reading as signed in until then, and an app that sends the person
+				// to its sign-in page would be sent straight back
+				if (is_refresh_request && (response.status === 404 || response.status === 401)) {
+					deleteSessionCookie(event.cookies, config);
 				}
 
 				// Flush dirty cookies before returning auth route response.

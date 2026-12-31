@@ -656,6 +656,16 @@ describe('AuthClient', () => {
 			expect(onRefreshFailed).not.toHaveBeenCalled();
 		});
 
+		it.each([403, 429])('retries a %i: the session may be fine', async (status) => {
+			const { fetchMock, onRefreshFailed } = setup([
+				() => serverError(status),
+				refreshed,
+			]);
+			await vi.advanceTimersByTimeAsync(FIRST_REFRESH_MS + 5_000);
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			expect(onRefreshFailed).not.toHaveBeenCalled();
+		});
+
 		it.each([401, 404])('does not retry a %i: the session is over', async (status) => {
 			const { fetchMock, onRefreshFailed } = setup([() => serverError(status)]);
 			await vi.advanceTimersByTimeAsync(FIRST_REFRESH_MS);

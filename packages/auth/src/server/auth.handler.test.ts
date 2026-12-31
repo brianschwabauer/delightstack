@@ -697,6 +697,32 @@ describe('createAuthHandle — rotating an expired session token', () => {
 			]);
 		});
 
+		it.each([401, 404])(
+			'clears the cookie when the refresh route answers %i, though its token is still valid',
+			async (status) => {
+				const ctx = await setup({
+					refresh_error: new DelightError({ message: 'The session ended', status }),
+				});
+				const { response } = await send(ctx, ctx.tokens.fresh.jwt, REFRESH_URL, {
+					method: 'POST',
+				});
+				expect(response.status).toBe(status);
+				expect(sessionCookie(response)).toBe('');
+			},
+		);
+
+		it('keeps the cookie when the refresh route could not reach the session', async () => {
+			for (const token of ['fresh', 'expired'] as const) {
+				const ctx = await setup({ refresh_error: new Error('Network connection lost') });
+				const { tokens } = ctx;
+				const cookie = token === 'fresh' ? tokens.fresh.jwt : tokens.expired;
+				const { response } = await send(ctx, cookie, REFRESH_URL, { method: 'POST' });
+				// Not a 401: the client takes that for the end of the session
+				expect(response.status).toBeGreaterThanOrEqual(500);
+				expect(sessionCookie(response)).toBeUndefined();
+			}
+		});
+
 		it('rotates an expired cookie token on an app route, once', async () => {
 			const ctx = await setup();
 			const { response, locals } = await send(ctx, ctx.tokens.expired);

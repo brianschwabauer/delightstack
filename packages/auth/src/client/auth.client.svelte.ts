@@ -163,9 +163,10 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			refresh_threshold_ms?: number;
 			fetch?: typeof fetch;
 			/**
-			 * Called when the server refuses an auto-refresh (the session ended). Use to redirect
-			 * to login. A refresh that got no answer or a 5xx is retried instead, from 5 seconds
-			 * doubling to 5 minutes, until it succeeds or is refused.
+			 * Called when the server refuses an auto-refresh (a 401 or 404: the session ended).
+			 * Use to redirect to login; the refusal cleared the session cookie, so the next page
+			 * load is signed out. A refresh that got no answer or any other error is retried
+			 * instead, from 5 seconds doubling to 5 minutes, until it succeeds or is refused.
 			 */
 			onRefreshFailed?: (error: AuthClientError) => void;
 		},
@@ -863,10 +864,11 @@ export class AuthClient<P extends string = string, E extends string = string> {
 	}
 
 	/**
-	 * One auto-refresh attempt. A refresh that failed for a passing reason (no answer, as
-	 * when the laptop is offline, or a 5xx) tries again after `retry_delay_ms`, doubling up
-	 * to `AUTO_REFRESH_RETRY_MAX_MS`, so the cookie doesn't run out unrefreshed. Any other
-	 * failure is the server refusing the session, and goes to `onRefreshFailed`.
+	 * One auto-refresh attempt. A 401 or 404 is the server refusing the session, and goes to
+	 * `onRefreshFailed`. A refresh that failed any other way (no answer, as when the laptop
+	 * is offline, a 5xx, a 429 from a rate limit) says nothing about the session: it tries
+	 * again after `retry_delay_ms`, doubling up to `AUTO_REFRESH_RETRY_MAX_MS`, so the
+	 * cookie doesn't run out unrefreshed.
 	 */
 	private async runAutoRefresh(retry_delay_ms: number) {
 		this.refresh_timer = null;
@@ -876,8 +878,7 @@ export class AuthClient<P extends string = string, E extends string = string> {
 			await this.refreshSession();
 		} catch (error) {
 			const status = (error as Partial<AuthClientError> | undefined)?.status;
-			const passing = typeof status !== 'number' || status >= 500;
-			if (!passing) {
+			if (status === 401 || status === 404) {
 				this.onRefreshFailed?.(error as AuthClientError);
 				return;
 			}
