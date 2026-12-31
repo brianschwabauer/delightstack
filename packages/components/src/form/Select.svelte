@@ -1855,7 +1855,9 @@
 		align-items: center;
 		justify-content: center;
 		flex-shrink: 0;
-		margin: 0;
+		/* Its padding is hit area only: counted, it made a dense field taller once
+		   something was picked */
+		margin: -0.35em 0;
 		padding: 0.35em;
 		border: none;
 		background: none;
