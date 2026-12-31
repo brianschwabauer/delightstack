@@ -1,5 +1,11 @@
 # @delightstack/images
 
+## 2.0.2
+
+### Patch Changes
+
+- 84cd4fa: `createImageHandle`: a request for a picture that is still being processed waits for it, for up to a minute, instead of answering "Image not found". A page that shows a photo seconds after its upload no longer keeps that box until it is reloaded.
+
 ## 2.0.1
 
 ### Patch Changes
