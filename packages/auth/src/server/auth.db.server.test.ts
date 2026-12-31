@@ -1881,3 +1881,19 @@ describe('per-address throttles', () => {
 		).rejects.toThrow(limited);
 	});
 });
+
+describe('listSessions', () => {
+	const IPHONE =
+		'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1';
+
+	it('names the browser and device of a session saved with only its user agent', async () => {
+		const me = await signUp('me@example.com');
+		db.prepare('UPDATE user_session SET json = ? WHERE id = ?').run(
+			JSON.stringify({ user_agent: IPHONE }),
+			me.user_session_id,
+		);
+		expect(server.listSessions(me.user_id).list).toMatchObject([
+			{ id: me.user_session_id, browser: 'Safari', os: 'iOS', device: 'iPhone' },
+		]);
+	});
+});

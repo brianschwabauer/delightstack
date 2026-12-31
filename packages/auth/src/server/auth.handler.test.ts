@@ -176,6 +176,22 @@ describe('createAuthHandle meta.ip_address', () => {
 	});
 });
 
+describe('createAuthHandle meta browser and os', () => {
+	it('reads them from the User-Agent header', async () => {
+		const event = makeEvent('https://app.example.test/page');
+		event.request.headers.set(
+			'User-Agent',
+			'Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0',
+		);
+		await makeHandle(false)({
+			event,
+			resolve: () => new Response('ok'),
+		} as unknown as HandleInput);
+		const { meta } = event.locals as unknown as { meta: Record<string, unknown> };
+		expect(meta).toMatchObject({ browser: 'Firefox', os: 'Linux' });
+	});
+});
+
 describe('createAuthHandle locals.is_org_admin', () => {
 	const secret = 'a'.repeat(64);
 	// org:read = 1, org:admin = 2

@@ -277,8 +277,11 @@ export interface UserSessionMeta {
 	region?: string;
 	timezone?: string;
 	user_agent?: string;
+	/** Read from the user agent, like 'Safari' */
 	browser?: string;
+	/** Read from the user agent, like 'macOS' */
 	os?: string;
+	/** Read from the user agent, on phones and tablets only, like 'iPhone' or 'Android tablet' */
 	device?: string;
 }
 

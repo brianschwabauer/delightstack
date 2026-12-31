@@ -47,6 +47,7 @@ import {
 } from '@simplewebauthn/server';
 import { isoBase64URL } from '@simplewebauthn/server/helpers';
 
+import { describeUserAgent } from './user-agent.js';
 import { argon2id, setWASMModules, argon2Verify } from 'argon2-wasm-edge';
 // Typed in argon2-wasm.d.ts: the Workers bundler hands these over as compiled modules
 import argon2WASM from 'argon2-wasm-edge/wasm/argon2.wasm';
@@ -1141,6 +1142,8 @@ export class AuthDatabaseServer extends DurableObject<Env> {
 				: undefined;
 			const meta = JSON.parse(session.json || '{}') as UserSessionMeta;
 			return {
+				// For a session saved before its browser and system were read
+				...describeUserAgent(meta.user_agent),
 				...meta,
 				email: user_auth.email,
 				vendor: oauth_token?.vendor,

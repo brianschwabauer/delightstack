@@ -25,6 +25,7 @@ import {
 	deleteOrgStateCookie,
 } from '../sveltekit/cookies.js';
 import { defineAuthConfig } from './auth.config.js';
+import { describeUserAgent } from './user-agent.js';
 
 /** Generic auth server type — the subset of AuthDatabaseServer used by the handler */
 export type AuthServer = DurableObjectStub<
@@ -158,6 +159,7 @@ function extractMeta(event: RequestEvent): UserSessionMeta {
 		region: cf?.region || cf?.regionCode || undefined,
 		timezone: cf?.timezone || undefined,
 		user_agent,
+		...describeUserAgent(user_agent),
 	};
 }
 
