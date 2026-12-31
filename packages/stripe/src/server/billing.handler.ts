@@ -1,4 +1,4 @@
-import type { Handle, RequestEvent } from '@sveltejs/kit';
+import type { RequestEvent } from '@sveltejs/kit';
 import type {
 	BillingConfig,
 	ResolvedBillingConfig,
@@ -10,6 +10,15 @@ import { defineBillingConfig } from './billing.config.js';
 import { handleBillingRoute } from './billing.routes.js';
 import { handleWebhook } from './billing.webhook.js';
 import { syncAll } from './billing.products.js';
+
+/**
+ * SvelteKit's `Handle`, written out: SvelteKit 2 exports the type from `@sveltejs/kit`
+ * and SvelteKit 3 from `@sveltejs/kit/hooks`, and this package works with both.
+ */
+type Handle = (input: {
+	event: RequestEvent;
+	resolve: (event: RequestEvent) => Response | Promise<Response>;
+}) => Response | Promise<Response>;
 
 /** Options for `createBillingHandle()` */
 export interface BillingHandleOptions<Config extends BillingConfig = BillingConfig> {

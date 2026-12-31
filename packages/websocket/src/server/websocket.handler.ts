@@ -1,5 +1,14 @@
-import type { Handle, RequestEvent } from '@sveltejs/kit';
+import type { RequestEvent } from '@sveltejs/kit';
 import type { WebsocketSessionMeta, AuthSessionMeta } from '../types/index.js';
+
+/**
+ * SvelteKit's `Handle`, written out: SvelteKit 2 exports the type from `@sveltejs/kit`
+ * and SvelteKit 3 from `@sveltejs/kit/hooks`, and this package works with both.
+ */
+type Handle = (input: {
+	event: RequestEvent;
+	resolve: (event: RequestEvent) => Response | Promise<Response>;
+}) => Response | Promise<Response>;
 
 // ---------------------------------------------------------------------------
 // Minimal auth locals shape (used by default authorize behavior)

@@ -1,4 +1,4 @@
-import type { Handle } from '@sveltejs/kit';
+import type { RequestEvent } from '@sveltejs/kit';
 import { createMcpServer, type McpServer, type McpServerOptions } from '../server.js';
 import type { OauthProvider } from '../oauth.js';
 
@@ -9,6 +9,15 @@ import type { OauthProvider } from '../oauth.js';
  * imports `@sveltejs/kit`, and the package is meant to be usable from a bare
  * Durable Object `fetch` with no framework installed at all.
  */
+
+/**
+ * SvelteKit's `Handle`, written out: SvelteKit 2 exports the type from `@sveltejs/kit`
+ * and SvelteKit 3 from `@sveltejs/kit/hooks`, and this package works with both.
+ */
+type Handle = (input: {
+	event: RequestEvent;
+	resolve: (event: RequestEvent) => Response | Promise<Response>;
+}) => Response | Promise<Response>;
 
 export interface McpHandleOptions<Locals = unknown> extends McpServerOptions<Locals> {
 	/** The MCP endpoint. @default '/mcp' */

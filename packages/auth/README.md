@@ -145,6 +145,8 @@ const authHandle = createAuthHandle({
 export const handle = sequence(authHandle);
 ```
 
+Works with SvelteKit 2 and 3. On SvelteKit 3 there is no `event.platform`: read the bindings from `env`, imported from `cloudflare:workers`.
+
 ### 4. Use on the client
 
 ```typescript

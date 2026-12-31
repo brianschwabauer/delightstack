@@ -1,4 +1,4 @@
-import type { Handle, RequestEvent } from '@sveltejs/kit';
+import type { RequestEvent } from '@sveltejs/kit';
 import type { AuthConfig, ResolvedAuthConfig } from './auth.config.js';
 import type { AuthDatabaseServer } from './auth.db.server.js';
 import type { AuthClientData } from '../client/auth.client.svelte.js';
@@ -26,6 +26,15 @@ import {
 } from '../sveltekit/cookies.js';
 import { defineAuthConfig } from './auth.config.js';
 import { describeUserAgent } from './user-agent.js';
+
+/**
+ * SvelteKit's `Handle`, written out: SvelteKit 2 exports the type from `@sveltejs/kit`
+ * and SvelteKit 3 from `@sveltejs/kit/hooks`, and this package works with both.
+ */
+type Handle = (input: {
+	event: RequestEvent;
+	resolve: (event: RequestEvent) => Response | Promise<Response>;
+}) => Response | Promise<Response>;
 
 /** Generic auth server type — the subset of AuthDatabaseServer used by the handler */
 export type AuthServer = DurableObjectStub<
@@ -134,8 +143,10 @@ export interface AuthLocals {
 /** Extract UserSessionMeta from the request */
 function extractMeta(event: RequestEvent): UserSessionMeta {
 	const request = event.request;
-	const platform = event.platform as Record<string, unknown> | undefined;
-	const cf = (platform as Record<string, Record<string, string>> | undefined)?.cf;
+	// Where Cloudflare says the visitor is: on `platform` in SvelteKit 2, on the request itself
+	// in SvelteKit 3, whose Cloudflare adapter has no `platform`.
+	type Located = { cf?: Record<string, string> };
+	const cf = (event.platform as Located | undefined)?.cf ?? (request as Located).cf;
 
 	const user_agent = request.headers.get('User-Agent') || undefined;
 

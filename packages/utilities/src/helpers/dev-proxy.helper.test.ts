@@ -29,6 +29,18 @@ describe('createDevHandle', () => {
 		expect(platform.env.OTHER).toBe(1);
 	});
 
+	it('patches the env it is given, and leaves the event alone', async () => {
+		// SvelteKit 3: `env` from `cloudflare:workers`, and no `event.platform`
+		const env: Record<string, unknown> = { AUTH: { stub: true }, OTHER: 1 };
+		const handle = createDevHandle({ bindings: ['AUTH', 'DB'], env });
+		const event: { platform?: unknown } = {};
+		await handle({ event, resolve: () => new Response('ok') });
+		expect(typeof (env.AUTH as { get: unknown }).get).toBe('function');
+		expect(typeof (env.DB as { get: unknown }).get).toBe('function');
+		expect(env.OTHER).toBe(1);
+		expect(event.platform).toBeUndefined();
+	});
+
 	it("leaves a prerenderable route's getter-only env alone", async () => {
 		// adapter-cloudflare's prerender platform: every binding is a getter that throws
 		const env: Record<string, unknown> = {};

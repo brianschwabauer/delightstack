@@ -1,8 +1,17 @@
-import type { Handle, RequestEvent } from '@sveltejs/kit';
+import type { RequestEvent } from '@sveltejs/kit';
 import type { Database } from '../schema/schema.js';
 import type { DatabaseSyncResponse } from './db.server.js';
 import { DelightError, publicError, readJson } from '@delightstack/utilities';
 import { decodeSearchQuery } from '../search-query.js';
+
+/**
+ * SvelteKit's `Handle`, written out: SvelteKit 2 exports the type from `@sveltejs/kit`
+ * and SvelteKit 3 from `@sveltejs/kit/hooks`, and this package works with both.
+ */
+type Handle = (input: {
+	event: RequestEvent;
+	resolve: (event: RequestEvent) => Response | Promise<Response>;
+}) => Response | Promise<Response>;
 
 /**
  * One entity's member of a sync response. Type-only — `db.server` imports

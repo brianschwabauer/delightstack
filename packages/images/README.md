@@ -170,6 +170,8 @@ const imageHandle = createImageHandle({
 export const handle = sequence(imageHandle, ...otherHandles);
 ```
 
+On SvelteKit 3 there is no `event.platform`: read the bindings from `env`, imported from `cloudflare:workers`.
+
 **6. Display with `<Image>` from `@delightstack/components`:**
 
 ```svelte

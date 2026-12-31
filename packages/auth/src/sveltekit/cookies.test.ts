@@ -280,7 +280,7 @@ describe('cookies.set and the serializers write the same cookie', () => {
 	function captureSet() {
 		const written: { name: string; value: string; attributes: string }[] = [];
 		const cookies = {
-			set: (name: string, value: string, opts: CookieSerializeOptions) => {
+			set: (name: string, value: string, opts: CookieSerializeOptions = {}) => {
 				const parts: string[] = [];
 				if (opts.path) parts.push(`Path=${opts.path}`);
 				if (opts.maxAge) parts.push(`Max-Age=${opts.maxAge}`);

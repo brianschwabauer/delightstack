@@ -134,6 +134,8 @@ const db = platform.env.DB.get(platform.env.DB.idFromName(org_id));
 const ws = platform.env.WS.get(platform.env.WS.idFromName(org_id));
 ```
 
+That is SvelteKit 2. On SvelteKit 3 there is no `event.platform`: read the bindings from `env`, imported from `cloudflare:workers`.
+
 ## Naming Durable Object instances
 
 DO classes are types; instances are addressed by ID. The convention across the packages is one

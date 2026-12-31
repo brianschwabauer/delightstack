@@ -123,6 +123,8 @@ export const handle = createAuthHandle({
 });
 ```
 
+On SvelteKit 3 there is no `event.platform`: read the bindings from `env`, imported from `cloudflare:workers`.
+
 The handle extracts and auto-refreshes the JWT, rotating it on every refresh: any token a refresh
 replaced in the last 60 seconds still gets the current one, and any older token presented again
 ends the session. The handle rotates only where the new cookie is sure to reach the browser, at

@@ -108,6 +108,8 @@ const websocketHandle = createWebsocketHandle({
 export const handle = sequence(authHandle, websocketHandle);
 ```
 
+Works with SvelteKit 2 and 3. On SvelteKit 3 there is no `event.platform`: read the bindings from `env`, imported from `cloudflare:workers`.
+
 ### 4. Connect from the client
 
 ```typescript

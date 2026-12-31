@@ -176,6 +176,30 @@ describe('createAuthHandle meta.ip_address', () => {
 	});
 });
 
+describe('createAuthHandle meta location', () => {
+	const cf = { city: 'Austin', country: 'US', region: 'Texas' };
+
+	async function metaFor(event: RequestEvent) {
+		await makeHandle(false)({
+			event,
+			resolve: () => new Response('ok'),
+		} as unknown as HandleInput);
+		return (event.locals as unknown as { meta: Record<string, unknown> }).meta;
+	}
+
+	it('reads it from the platform (SvelteKit 2)', async () => {
+		const event = makeEvent('https://app.example.test/page');
+		(event as { platform: unknown }).platform = { cf };
+		expect(await metaFor(event)).toMatchObject(cf);
+	});
+
+	it('reads it from the request (SvelteKit 3)', async () => {
+		const event = makeEvent('https://app.example.test/page');
+		Object.assign(event.request, { cf });
+		expect(await metaFor(event)).toMatchObject(cf);
+	});
+});
+
 describe('createAuthHandle meta browser and os', () => {
 	it('reads them from the User-Agent header', async () => {
 		const event = makeEvent('https://app.example.test/page');

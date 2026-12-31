@@ -1,6 +1,12 @@
 import { redirect } from '@sveltejs/kit';
 import type { ServerLoadEvent } from '@sveltejs/kit';
 
+/**
+ * For the addresses the app's own code sets, which may be on another domain. SvelteKit 3
+ * refuses to redirect off the site without it; SvelteKit 2 ignores it.
+ */
+const ANY_ORIGIN = { external: true };
+
 interface BillingGuardOptions {
 	/** URL to redirect unauthenticated users to @default '/signin' */
 	redirect_to?: string;
@@ -40,12 +46,16 @@ export function createBillingGuards<const P extends string>(_options: {
 			if (!locals.session) {
 				const target = guardOptions?.redirect_to ?? '/signin';
 				const return_to = encodeURIComponent(event.url.pathname + event.url.search);
-				throw redirect(302, `${target}?redirect=${return_to}`);
+				throw redirect(302, `${target}?redirect=${return_to}`, ANY_ORIGIN);
 			}
 
 			const org = locals.org as { entitlements?: number } | null;
 			if (!org || org.entitlements == null || org.entitlements === 0) {
-				throw redirect(302, guardOptions?.subscription_redirect ?? '/pricing');
+				throw redirect(
+					302,
+					guardOptions?.subscription_redirect ?? '/pricing',
+					ANY_ORIGIN,
+				);
 			}
 
 			return loadFn(event);
@@ -66,13 +76,17 @@ export function createBillingGuards<const P extends string>(_options: {
 			if (!locals.session) {
 				const target = guardOptions?.redirect_to ?? '/signin';
 				const return_to = encodeURIComponent(event.url.pathname + event.url.search);
-				throw redirect(302, `${target}?redirect=${return_to}`);
+				throw redirect(302, `${target}?redirect=${return_to}`, ANY_ORIGIN);
 			}
 
 			const org_state = locals.org_state as Record<string, unknown> | undefined;
 			const plan_ids = org_state?.billing_plan_ids as string[] | undefined;
 			if (!plan_ids?.includes(plan_id)) {
-				throw redirect(302, guardOptions?.subscription_redirect ?? '/pricing');
+				throw redirect(
+					302,
+					guardOptions?.subscription_redirect ?? '/pricing',
+					ANY_ORIGIN,
+				);
 			}
 
 			return loadFn(event);

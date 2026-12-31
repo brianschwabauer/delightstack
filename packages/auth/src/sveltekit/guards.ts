@@ -3,6 +3,12 @@ import type { ServerLoadEvent } from '@sveltejs/kit';
 import type { AuthLocals } from '../server/auth.handler.js';
 import { decodePermissions } from '../types/index.js';
 
+/**
+ * For the addresses the app's own code sets, which may be on another domain. SvelteKit 3
+ * refuses to redirect off the site without it; SvelteKit 2 ignores it.
+ */
+const ANY_ORIGIN = { external: true };
+
 interface GuardOptions {
 	/** URL to redirect unauthenticated users to @default '/signin' */
 	redirect_to?: string;
@@ -41,7 +47,7 @@ export function createAuthGuards<
 			if (!locals.session) {
 				const target = guardOptions?.redirect_to ?? '/signin';
 				const return_to = encodeURIComponent(event.url.pathname + event.url.search);
-				throw redirect(302, `${target}?redirect=${return_to}`);
+				throw redirect(302, `${target}?redirect=${return_to}`, ANY_ORIGIN);
 			}
 			return loadFn(event as ServerLoadEvent & { locals: AuthLocals });
 		};
@@ -60,7 +66,7 @@ export function createAuthGuards<
 			if (!locals.session) {
 				const target = guardOptions?.redirect_to ?? '/signin';
 				const return_to = encodeURIComponent(event.url.pathname + event.url.search);
-				throw redirect(302, `${target}?redirect=${return_to}`);
+				throw redirect(302, `${target}?redirect=${return_to}`, ANY_ORIGIN);
 			}
 			if (!locals.org_id || !locals.org) {
 				throw redirect(302, '/org/select');
@@ -83,14 +89,14 @@ export function createAuthGuards<
 			if (!locals.session) {
 				const target = guardOptions?.redirect_to ?? '/signin';
 				const return_to = encodeURIComponent(event.url.pathname + event.url.search);
-				throw redirect(302, `${target}?redirect=${return_to}`);
+				throw redirect(302, `${target}?redirect=${return_to}`, ANY_ORIGIN);
 			}
 			if (!locals.org_id || !locals.org) {
 				throw redirect(302, '/org/select');
 			}
 			const decoded = decodePermissions(permissions, locals.org.permissions);
 			if (!decoded.includes(permission)) {
-				throw redirect(302, guardOptions?.forbidden_redirect ?? '/403');
+				throw redirect(302, guardOptions?.forbidden_redirect ?? '/403', ANY_ORIGIN);
 			}
 			return loadFn(event as ServerLoadEvent & { locals: AuthLocals });
 		};
@@ -106,17 +112,17 @@ export function createAuthGuards<
 			if (!locals.session) {
 				const target = guardOptions?.redirect_to ?? '/signin';
 				const return_to = encodeURIComponent(event.url.pathname + event.url.search);
-				throw redirect(302, `${target}?redirect=${return_to}`);
+				throw redirect(302, `${target}?redirect=${return_to}`, ANY_ORIGIN);
 			}
 			if (!locals.org_id || !locals.org) {
 				throw redirect(302, '/org/select');
 			}
 			if (locals.org.entitlements == null) {
-				throw redirect(302, guardOptions?.forbidden_redirect ?? '/403');
+				throw redirect(302, guardOptions?.forbidden_redirect ?? '/403', ANY_ORIGIN);
 			}
 			const decoded = decodePermissions(entitlements, locals.org.entitlements);
 			if (!decoded.includes(entitlement)) {
-				throw redirect(302, guardOptions?.forbidden_redirect ?? '/403');
+				throw redirect(302, guardOptions?.forbidden_redirect ?? '/403', ANY_ORIGIN);
 			}
 			return loadFn(event as ServerLoadEvent & { locals: AuthLocals });
 		};

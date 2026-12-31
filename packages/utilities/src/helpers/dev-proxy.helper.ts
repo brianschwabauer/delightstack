@@ -10,6 +10,12 @@ interface DevHandleOptions {
 	/** DO binding names to proxy @default ['AUTH', 'DB', 'WS', 'RATE_LIMITER'] */
 	bindings?: string[];
 	/**
+	 * The env to patch: `env` from `cloudflare:workers`, where SvelteKit 3's Cloudflare
+	 * adapter keeps the bindings. Leave it out on SvelteKit 2, where they are on
+	 * `event.platform.env`.
+	 */
+	env?: object;
+	/**
 	 * Replace the listed bindings even when `getPlatformProxy()` already
 	 * provides them. On by default. This bridge exists for DO classes that live
 	 * in a SEPARATE worker (cross-script `script_name` bindings), and whenever
@@ -30,9 +36,9 @@ interface DevHandleOptions {
 }
 
 /**
- * SvelteKit handle that patches `event.platform.env` with dev proxy namespaces
- * that reach Durable Objects in a separate wrangler dev worker over HTTP (served
- * there by `createDevRpcHandler`). It replaces the listed bindings even when
+ * SvelteKit handle that patches the worker's `env` with dev proxy namespaces that
+ * reach Durable Objects in a separate wrangler dev worker over HTTP (served there
+ * by `createDevRpcHandler`). It replaces the listed bindings even when
  * `getPlatformProxy()` supplies them; see `override` for why.
  *
  * Place this **first** in your `sequence()` so downstream handles see the proxied bindings.
@@ -40,14 +46,17 @@ interface DevHandleOptions {
  * @example
  * ```ts
  * import { createDevHandle } from '@delightstack/utilities';
- * import { dev } from '$app/environment';
+ * import { env } from 'cloudflare:workers';
+ * import { dev } from '$app/env';
  *
  * export const handle = sequence(
- *   ...(dev ? [createDevHandle()] : []),
+ *   ...(dev ? [createDevHandle({ env })] : []),
  *   authHandle,
  *   appHandle,
  * );
  * ```
+ *
+ * On SvelteKit 2 call it without `env`: it patches `event.platform.env` instead.
  */
 export function createDevHandle(options?: DevHandleOptions) {
 	const url = options?.url ?? 'http://localhost:8787';
@@ -64,17 +73,7 @@ export function createDevHandle(options?: DevHandleOptions) {
 		event: Event;
 		resolve: (event: Event) => Promise<Response> | Response;
 	}) => {
-		// Ensure event.platform exists
-		if (!event.platform) {
-			(event as Record<string, unknown>).platform = {
-				env: {},
-				cf: {},
-				ctx: { waitUntil: () => {}, passThroughOnException: () => {} },
-			};
-		}
-		const platform = event.platform as Record<string, unknown>;
-		if (!platform.env) platform.env = {};
-		const env = platform.env as Record<string, unknown>;
+		const env = (options?.env ?? platformEnv(event)) as Record<string, unknown>;
 
 		// Patch DO bindings with proxy namespaces. With `override` (the
 		// default) the dev registry's RPC-broken cross-session stubs are
@@ -94,6 +93,20 @@ export function createDevHandle(options?: DevHandleOptions) {
 
 		return resolve(event);
 	};
+}
+
+/** SvelteKit 2's `event.platform.env`, made if the adapter didn't supply one */
+function platformEnv(event: { platform?: unknown }): Record<string, unknown> {
+	if (!event.platform) {
+		(event as Record<string, unknown>).platform = {
+			env: {},
+			cf: {},
+			ctx: { waitUntil: () => {}, passThroughOnException: () => {} },
+		};
+	}
+	const platform = event.platform as Record<string, unknown>;
+	if (!platform.env) platform.env = {};
+	return platform.env as Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------

@@ -62,6 +62,8 @@ export const websocketHandle = createWebsocketHandle({
 });
 ```
 
+On SvelteKit 3 there is no `event.platform`: read the bindings from `env`, imported from `cloudflare:workers`.
+
 The handle intercepts `/api/websocket` upgrade requests, authorizes them, and forwards to the DO for
 the authorized room. Pick the DO from `session_meta.room`, never from the request: anyone can edit a
 URL.
