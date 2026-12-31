@@ -1,5 +1,11 @@
 # @delightstack/stripe
 
+## 1.5.1
+
+### Patch Changes
+
+- 8754a75: `secret_key` takes a Stripe restricted key (`rk_...`) as well as a secret key
+
 ## 1.5.0
 
 ### Minor Changes
