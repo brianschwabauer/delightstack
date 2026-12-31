@@ -154,7 +154,8 @@ export interface WebsocketRpc {
  * Pass to `defineBillingConfig()` to fill in defaults.
  */
 export interface BillingConfig<E extends string = string> {
-	/** Stripe secret key (sk_live_... or sk_test_...) */
+	/** Stripe secret key (sk_...), or a restricted one (rk_...) that may write products, prices,
+	 *  customers and checkout sessions, and whatever else the app uses */
 	secret_key: string;
 
 	/** Stripe publishable key (pk_live_... or pk_test_...) */
@@ -397,9 +398,9 @@ export interface ResolvedBillingConfig<
 export function defineBillingConfig<const E extends string>(
 	config: BillingConfig<E>,
 ): ResolvedBillingConfig<E> {
-	if (!config.secret_key?.startsWith('sk_')) {
+	if (!/^[sr]k_/.test(config.secret_key ?? '')) {
 		throw new Error(
-			'Billing config: secret_key must be a valid Stripe secret key (sk_...)',
+			'Billing config: secret_key must be a valid Stripe secret key (sk_...) or restricted key (rk_...)',
 		);
 	}
 	if (!config.publishable_key?.startsWith('pk_')) {

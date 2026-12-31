@@ -203,3 +203,12 @@ describe('stripe_api_url (fake Stripe server)', () => {
 		expect(() => stripeApiOptions('ftp://stripe-mock.test')).toThrow(DelightError);
 	});
 });
+
+describe('defineBillingConfig', () => {
+	it('takes a secret or a restricted key, and nothing else', () => {
+		expect(() => makeConfig({ secret_key: 'sk_live_1' })).not.toThrow();
+		expect(() => makeConfig({ secret_key: 'rk_live_1' })).not.toThrow();
+		expect(() => makeConfig({ secret_key: 'pk_live_1' })).toThrow();
+		expect(() => makeConfig({ secret_key: '' })).toThrow();
+	});
+});
