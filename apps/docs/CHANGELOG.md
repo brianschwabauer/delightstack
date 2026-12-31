@@ -1,5 +1,12 @@
 # @delightstack/docs
 
+## 0.0.65
+
+### Patch Changes
+
+- Updated dependencies [bca6f70]
+  - @delightstack/components@3.0.5
+
 ## 0.0.64
 
 ### Patch Changes
