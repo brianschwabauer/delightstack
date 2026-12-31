@@ -1,5 +1,11 @@
 # @delightstack/stripe
 
+## 1.7.1
+
+### Patch Changes
+
+- bc85dba: `checkout_ui: 'elements'` works on a Stripe account that has Managed Payments on by default
+
 ## 1.7.0
 
 ### Minor Changes
