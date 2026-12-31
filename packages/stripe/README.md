@@ -97,6 +97,24 @@ defineBillingConfig({
 Stripe rejects `terms_of_service: 'required'` until a terms of service URL is set in the
 dashboard's public business details.
 
+## Your own payment form
+
+`checkout_ui: 'elements'` opens sessions for a form on your own page (Stripe's Payment Element)
+instead of Stripe's embedded page. Load Stripe.js from `https://js.stripe.com/endive/stripe.js`,
+the release that matches the session, and mount it with the returned secret:
+
+```ts
+const { client_secret } = await (await fetch('/api/billing/checkout', { method: 'POST', body })).json();
+const checkout = stripe.initCheckoutElementsSdk({ clientSecret: client_secret });
+checkout.createPaymentElement().mount('#payment');
+const loaded = await checkout.loadActions();
+if (loaded.type === 'success') await loaded.actions.confirm({ redirect: 'if_required' });
+```
+
+The response carries `checkout_ui` too, for an app that sells through both forms. To limit the
+payment methods, pass `checkout_options: { allowed_payment_method_types: ['card'] }`. Managed
+Payments has no such form, so the two options together throw.
+
 ## Managed Payments
 
 `managed_payments: true` sells through [Stripe Managed Payments](https://docs.stripe.com/payments/managed-payments):

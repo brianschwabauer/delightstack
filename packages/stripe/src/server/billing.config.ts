@@ -144,6 +144,15 @@ export type BillingAction =
 	/** POST /sync */
 	| 'sync';
 
+/** Checkout Session parameters an app may add (see `BillingConfig.checkout_options`) */
+export type CheckoutOptions = Partial<Stripe.Checkout.SessionCreateParams> & {
+	/**
+	 * The payment methods to offer, e.g. ['card']. For `checkout_ui: 'elements'`, whose
+	 * API version no longer takes `payment_method_types`.
+	 */
+	allowed_payment_method_types?: string[];
+};
+
 /** Minimal RPC interface for the websocket server (avoids hard dependency) */
 export interface WebsocketRpc {
 	broadcast(message: Record<string, unknown>): void;
@@ -243,9 +252,20 @@ export interface BillingConfig<E extends string = string> {
 	 * service URL is set in the Dashboard's public business details.
 	 * @example { consent_collection: { terms_of_service: 'required' } }
 	 */
-	checkout_options?:
-		| Partial<Stripe.Checkout.SessionCreateParams>
-		| ((plan: PlanDefinition) => Partial<Stripe.Checkout.SessionCreateParams>);
+	checkout_options?: CheckoutOptions | ((plan: PlanDefinition) => CheckoutOptions);
+
+	/**
+	 * Who draws the payment form for POST /checkout.
+	 * - 'embedded': Stripe's own page in a frame (`createEmbeddedCheckoutPage`).
+	 * - 'elements': your page, with Stripe's fields in it (`initCheckoutElementsSdk`
+	 *   and the Payment Element). Load Stripe.js from
+	 *   `https://js.stripe.com/endive/stripe.js`: older versions refuse the session.
+	 *   Managed Payments has no such form, so the two can't be combined.
+	 *
+	 * The route answers with the form its `client_secret` is for, as `checkout_ui`.
+	 * @default 'embedded'
+	 */
+	checkout_ui?: 'embedded' | 'elements';
 
 	/**
 	 * Sell through Stripe Managed Payments: Stripe is the merchant of record
@@ -406,6 +426,12 @@ export function defineBillingConfig<const E extends string>(
 	if (!config.publishable_key?.startsWith('pk_')) {
 		throw new Error(
 			'Billing config: publishable_key must be a valid Stripe publishable key (pk_...)',
+		);
+	}
+
+	if (config.managed_payments && config.checkout_ui === 'elements') {
+		throw new Error(
+			"Billing config: managed_payments only sells through Stripe's own form, not checkout_ui: 'elements'",
 		);
 	}
 

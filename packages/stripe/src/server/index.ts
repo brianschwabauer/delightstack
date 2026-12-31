@@ -3,6 +3,7 @@ export {
 	type BillingConfig,
 	type ResolvedBillingConfig,
 	type PlanDefinition,
+	type CheckoutOptions,
 	type MeterDefinition,
 	type AuthServerRpc,
 	type AuthOrgRecord,

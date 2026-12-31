@@ -703,6 +703,41 @@ describe('one-time plans (no interval)', () => {
 		expect(options).toEqual({ apiVersion: '2025-03-31.basil' });
 	});
 
+	it("opens a session for the app's own form, and says which form it is for", async () => {
+		const config = defineBillingConfig({
+			...one_time_config,
+			checkout_ui: 'elements',
+			checkout_options: { allowed_payment_method_types: ['card'] },
+		});
+		const event = makeEvent({
+			method: 'POST',
+			path: '/checkout',
+			body: { plan_id: 'lifetime' },
+			locals: baseLocals(),
+		});
+
+		const res = await handleBillingRoute(event, config, '/checkout', 'POST', {});
+
+		const [args, options] = stripe_mock.checkout.sessions.create.mock.calls[0]!;
+		expect(args).toMatchObject({
+			ui_mode: 'elements',
+			allowed_payment_method_types: ['card'],
+			invoice_creation: { enabled: true },
+		});
+		expect(options).toEqual({ apiVersion: '2026-12-16.endive' });
+		expect(await res.json()).toMatchObject({ checkout_ui: 'elements' });
+	});
+
+	it("refuses the app's own form for Managed Payments, which has none", () => {
+		expect(() =>
+			defineBillingConfig({
+				...one_time_config,
+				managed_payments: true,
+				checkout_ui: 'elements',
+			}),
+		).toThrow('managed_payments');
+	});
+
 	it('merges checkout_options under its own parameters', async () => {
 		const config = defineBillingConfig({
 			...one_time_config,

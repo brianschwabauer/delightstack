@@ -21,6 +21,10 @@ import { syncAndNotify, fetchSubscriptionState, activePlanIds } from './billing.
 /** The oldest Stripe API version that accepts `managed_payments`; the SDK is pinned to an older one */
 const MANAGED_PAYMENTS_API_VERSION = '2025-03-31.basil';
 
+/** The API version `ui_mode: 'elements'` sessions are made with; the page's Stripe.js must be the
+ * same release (`https://js.stripe.com/endive/stripe.js`) */
+const ELEMENTS_API_VERSION = '2026-12-16.endive';
+
 export interface RouteContext {
 	getAuthServer?: (event: RequestEvent) => AuthServerRpc | undefined;
 	getWebsocket?: (event: RequestEvent) => WebsocketRpc | undefined;
@@ -753,20 +757,25 @@ export async function handleBillingRoute(
 						}
 					: {}),
 			};
-			const session = await stripeCall(() =>
-				config.managed_payments
-					? stripe.checkout.sessions.create(
-							// the SDK's types predate the parameter
-							{
-								...params,
-								managed_payments: { enabled: true },
-							} as typeof params,
-							{ apiVersion: MANAGED_PAYMENTS_API_VERSION },
-						)
-					: stripe.checkout.sessions.create(params),
-			);
+			const checkout_ui = config.checkout_ui ?? 'embedded';
+			const session = await stripeCall(() => {
+				// the SDK's types predate both of these
+				if (config.managed_payments) {
+					return stripe.checkout.sessions.create(
+						{ ...params, managed_payments: { enabled: true } } as typeof params,
+						{ apiVersion: MANAGED_PAYMENTS_API_VERSION },
+					);
+				}
+				if (checkout_ui === 'elements') {
+					return stripe.checkout.sessions.create(
+						{ ...params, ui_mode: 'elements' } as unknown as typeof params,
+						{ apiVersion: ELEMENTS_API_VERSION },
+					);
+				}
+				return stripe.checkout.sessions.create(params);
+			});
 
-			return jsonResponse({ client_secret: session.client_secret });
+			return jsonResponse({ client_secret: session.client_secret, checkout_ui });
 		}
 
 		// ── Plans (public info) ────────────────────────────────────────
