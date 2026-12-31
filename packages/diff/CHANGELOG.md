@@ -1,5 +1,11 @@
 # @delightstack/diff
 
+## 1.1.4
+
+### Patch Changes
+
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+
 ## 1.1.3
 
 ### Patch Changes

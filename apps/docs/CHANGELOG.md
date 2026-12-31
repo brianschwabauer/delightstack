@@ -1,5 +1,15 @@
 # @delightstack/docs
 
+## 0.0.64
+
+### Patch Changes
+
+- Updated dependencies [9e06ebd]
+  - @delightstack/components@3.0.4
+  - @delightstack/editor@3.0.1
+  - @delightstack/presence@3.0.1
+  - @delightstack/styles@1.6.2
+
 ## 0.0.63
 
 ### Patch Changes

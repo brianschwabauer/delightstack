@@ -1,5 +1,14 @@
 # @delightstack/auth
 
+## 2.0.1
+
+### Patch Changes
+
+- 8034b1f: `browser`, `os` and `device` on a request's meta and on every session `listSessions` returns are now filled in from the user agent, so a list of signed-in devices can say "Safari on iPhone". They were typed but always empty. Sessions saved before this get them too.
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+- Updated dependencies [9e06ebd]
+  - @delightstack/utilities@2.0.1
+
 ## 2.0.0
 
 ### Major Changes

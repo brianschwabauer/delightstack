@@ -1,5 +1,16 @@
 # @delightstack/ai
 
+## 2.0.1
+
+### Patch Changes
+
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+- Updated dependencies [bf652ef]
+- Updated dependencies [9e06ebd]
+  - @delightstack/database@4.0.1
+  - @delightstack/utilities@2.0.1
+  - @delightstack/websocket@3.0.1
+
 ## 2.0.0
 
 ### Major Changes

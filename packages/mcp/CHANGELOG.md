@@ -1,5 +1,13 @@
 # @delightstack/mcp
 
+## 0.3.1
+
+### Patch Changes
+
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+- Updated dependencies [9e06ebd]
+  - @delightstack/utilities@2.0.1
+
 ## 0.3.0
 
 ### Minor Changes
