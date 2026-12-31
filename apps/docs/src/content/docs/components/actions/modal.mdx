@@ -146,6 +146,7 @@ Animate the modal from a specific trigger element for a connected spatial experi
 | `backdrop_color` | `string` | `''` | Color of the veil behind the modal. Falls back to `--modal-backdrop`, then the text color at 20% |
 | `transition_target` | `HTMLElement \| Element` | `undefined` | Element to animate from when opening |
 | `initial_focus` | `HTMLElement \| string \| false \| (() => HTMLElement \| string \| false)` | `undefined` | Where focus goes when the modal opens (the focus trap's `initialFocus` option); `false` leaves it where it was. By default an element inside that already has focus keeps it, then an `autofocus` element, then the dialog itself |
+| `allow_outside_focus` | `(target: Element) => boolean` | `undefined` | Which elements outside the modal may take focus while it is open, e.g. the bank confirmation a payment script draws over the page. Everything else hands focus back to the modal |
 | `style` | `string` | `''` | Inline CSS styles |
 | `class` | `string` | `''` | Additional CSS classes |
 | `children` | `Snippet` | `undefined` | Main modal content |

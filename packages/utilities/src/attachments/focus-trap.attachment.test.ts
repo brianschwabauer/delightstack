@@ -268,6 +268,21 @@ describe('focusTrap', () => {
 		expect(focused()?.id).toBe('two');
 	});
 
+	it('lets an element outside that allowOutsideFocus names hold focus', async () => {
+		const bank = document.createElement('iframe');
+		const other = document.createElement('button');
+		document.body.append(bank, other);
+		const el = container('<button>One</button><button id="two">Two</button>');
+		attach(el, { allowOutsideFocus: (target) => target === bank });
+		await tick();
+		el.querySelector<HTMLElement>('#two')!.focus();
+		bank.tabIndex = 0;
+		bank.focus();
+		expect(document.activeElement).toBe(bank);
+		other.focus();
+		expect(focused()?.id).toBe('two');
+	});
+
 	it('brings focus back in when the focused element is removed', async () => {
 		const el = container('<button id="one">One</button><button id="two">Two</button>');
 		attach(el);

@@ -115,6 +115,13 @@
 		 */
 		initial_focus = undefined as FocusTrapOptions['initialFocus'],
 
+		/**
+		 * Which elements outside the dialog may take focus while it is open (the focus trap's
+		 * `allowOutsideFocus`): something a third party draws over the page, such as the bank
+		 * confirmation a payment script opens. Everything else hands focus back to the dialog.
+		 */
+		allow_outside_focus = undefined as FocusTrapOptions['allowOutsideFocus'],
+
 		...rest
 	} = $props();
 
@@ -236,6 +243,7 @@
 		{@attach focusTrap({
 			escapeDeactivates: false,
 			allowOutsideClick: true,
+			allowOutsideFocus: (target) => allow_outside_focus?.(target) ?? false,
 			returnFocusOnDeactivate: true,
 			initialFocus: initial_focus === undefined ? defaultInitialFocus : initial_focus,
 		})}

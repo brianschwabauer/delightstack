@@ -58,6 +58,13 @@ export interface FocusTrapOptions {
 	 */
 	allowOutsideClick?: boolean;
 
+	/**
+	 * Which elements outside may hold focus while the trap stays up, asked as focus
+	 * lands on one. For something a third party draws over the page on its own, such
+	 * as a bank's confirmation in a payment script's iframe. @default none
+	 */
+	allowOutsideFocus?: (target: Element) => boolean;
+
 	/** Called as the trap comes down */
 	onDeactivate?: () => void;
 
@@ -297,7 +304,9 @@ function createTrap(el: HTMLElement, options: FocusTrapOptions | undefined): Tra
 			return;
 		}
 		// Firefox focuses the document for a moment when Tab leaves an iframe
-		if (targetOf(event)?.nodeType === Node.DOCUMENT_NODE) return;
+		const outside = targetOf(event);
+		if (outside?.nodeType === Node.DOCUMENT_NODE) return;
+		if (outside && options?.allowOutsideFocus?.(outside as Element)) return;
 		event.stopImmediatePropagation();
 		bringBack();
 	}
