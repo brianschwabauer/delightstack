@@ -18,6 +18,9 @@ import {
 } from './billing.stripe.js';
 import { syncAndNotify, fetchSubscriptionState, activePlanIds } from './billing.sync.js';
 
+/** The oldest Stripe API version that accepts `managed_payments`; the SDK is pinned to an older one */
+const MANAGED_PAYMENTS_API_VERSION = '2025-03-31.basil';
+
 export interface RouteContext {
 	getAuthServer?: (event: RequestEvent) => AuthServerRpc | undefined;
 	getWebsocket?: (event: RequestEvent) => WebsocketRpc | undefined;
@@ -730,25 +733,37 @@ export async function handleBillingRoute(
 				typeof config.checkout_options === 'function'
 					? config.checkout_options(plan)
 					: (config.checkout_options ?? {});
+			const params: Stripe.Checkout.SessionCreateParams = {
+				...extra,
+				mode: one_time ? 'payment' : 'subscription',
+				customer: customer_id,
+				line_items: [{ price: price.id, quantity: 1 }],
+				ui_mode: 'embedded',
+				return_url,
+				metadata: { plan_id: plan.id },
+				// Under Managed Payments Stripe sends its own invoice and refuses this one
+				...(one_time && !config.managed_payments
+					? { invoice_creation: { enabled: true } }
+					: {}),
+				...(trial_days
+					? {
+							subscription_data: {
+								trial_period_days: trial_days,
+							},
+						}
+					: {}),
+			};
 			const session = await stripeCall(() =>
-				stripe.checkout.sessions.create({
-					...extra,
-					mode: one_time ? 'payment' : 'subscription',
-					customer: customer_id,
-					line_items: [{ price: price.id, quantity: 1 }],
-					ui_mode: 'embedded',
-					return_url,
-					metadata: { plan_id: plan.id },
-					...(one_time
-						? { invoice_creation: { enabled: true } }
-						: trial_days
-							? {
-									subscription_data: {
-										trial_period_days: trial_days,
-									},
-								}
-							: {}),
-				}),
+				config.managed_payments
+					? stripe.checkout.sessions.create(
+							// the SDK's types predate the parameter
+							{
+								...params,
+								managed_payments: { enabled: true },
+							} as typeof params,
+							{ apiVersion: MANAGED_PAYMENTS_API_VERSION },
+						)
+					: stripe.checkout.sessions.create(params),
 			);
 
 			return jsonResponse({ client_secret: session.client_secret });

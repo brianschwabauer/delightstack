@@ -41,6 +41,7 @@ export async function syncProducts(config: ResolvedBillingConfig): Promise<void>
 				stripe.products.create({
 					name: plan.name,
 					description: plan.description,
+					...(plan.tax_code ? { tax_code: plan.tax_code } : {}),
 					metadata: { plan_id: plan.id, ...plan.metadata },
 				}),
 			);
@@ -51,6 +52,7 @@ export async function syncProducts(config: ResolvedBillingConfig): Promise<void>
 					name: plan.name,
 					description: plan.description,
 					active: !plan.archived,
+					...(plan.tax_code ? { tax_code: plan.tax_code } : {}),
 					metadata: { plan_id: plan.id, ...plan.metadata },
 				}),
 			);

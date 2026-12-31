@@ -97,6 +97,26 @@ defineBillingConfig({
 Stripe rejects `terms_of_service: 'required'` until a terms of service URL is set in the
 dashboard's public business details.
 
+## Managed Payments
+
+`managed_payments: true` sells through [Stripe Managed Payments](https://docs.stripe.com/payments/managed-payments):
+Stripe is the merchant of record and handles sales tax, disputes and receipts. Turn it on in the
+Dashboard first, and give each plan an eligible `tax_code`, which the product sync writes to its
+Stripe product.
+
+```ts
+defineBillingConfig({
+	// ...
+	managed_payments: true,
+	plans: [
+		{ id: 'pass', name: 'Pass', lookup_key: 'pass', amount: 1900, tax_code: 'txcd_10103100' },
+	],
+});
+```
+
+Stripe refuses the `checkout_options` it controls itself, such as `custom_text`, `automatic_tax`
+and `payment_method_types`. `consent_collection` still works.
+
 ## Webhook secret
 
 Set `webhook_secret` to the endpoint's signing secret from the Stripe dashboard. Outside dev mode

@@ -12,6 +12,11 @@ export interface PlanDefinition {
 	name: string;
 	/** Plan description (synced to Stripe product description) */
 	description?: string;
+	/**
+	 * Stripe tax code (synced to the Stripe product), e.g. 'txcd_10103100'. Stripe Tax
+	 * works out the tax from it, and `managed_payments` needs one that is eligible.
+	 */
+	tax_code?: string;
 
 	/** Stripe lookup_key for the price. Allows price migration without code changes. */
 	lookup_key: string;
@@ -240,6 +245,20 @@ export interface BillingConfig<E extends string = string> {
 	checkout_options?:
 		| Partial<Stripe.Checkout.SessionCreateParams>
 		| ((plan: PlanDefinition) => Partial<Stripe.Checkout.SessionCreateParams>);
+
+	/**
+	 * Sell through Stripe Managed Payments: Stripe is the merchant of record
+	 * and handles sales tax, disputes and receipts. Turn it on in the
+	 * Dashboard first, and give every plan an eligible `tax_code`.
+	 *
+	 * Checkout sessions are then created without an invoice of their own
+	 * (Stripe sends its own), and Stripe refuses `checkout_options` it controls
+	 * itself: `custom_text`, `automatic_tax`, `payment_method_types`,
+	 * `invoice_creation` and others.
+	 * @see https://docs.stripe.com/payments/managed-payments/update-checkout
+	 * @default false
+	 */
+	managed_payments?: boolean;
 
 	/**
 	 * Decides whether the signed-in caller may perform a billing route's

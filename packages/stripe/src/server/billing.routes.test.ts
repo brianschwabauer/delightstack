@@ -679,6 +679,30 @@ describe('one-time plans (no interval)', () => {
 		expect(args.invoice_creation).toBeUndefined();
 	});
 
+	it('sells through Managed Payments without an invoice of its own', async () => {
+		const config = defineBillingConfig({
+			...one_time_config,
+			managed_payments: true,
+		});
+		const event = makeEvent({
+			method: 'POST',
+			path: '/checkout',
+			body: { plan_id: 'lifetime' },
+			locals: baseLocals(),
+		});
+
+		await handleBillingRoute(event, config, '/checkout', 'POST', {});
+
+		const [args, options] = stripe_mock.checkout.sessions.create.mock.calls[0]!;
+		expect(args).toMatchObject({
+			mode: 'payment',
+			managed_payments: { enabled: true },
+		});
+		expect(args).not.toHaveProperty('invoice_creation');
+		// Stripe refuses Managed Payments on the older version the SDK is pinned to
+		expect(options).toEqual({ apiVersion: '2025-03-31.basil' });
+	});
+
 	it('merges checkout_options under its own parameters', async () => {
 		const config = defineBillingConfig({
 			...one_time_config,
