@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { DelightError } from '@delightstack/utilities';
 import { createImageHandle } from '../src/handle';
 
@@ -37,7 +37,9 @@ function createMockBucket(objects: Record<string, any> = {}) {
 			},
 		),
 		head: vi.fn(async (key: string) =>
-			objects[key] ? { httpEtag: objects[key].httpEtag } : null,
+			objects[key]
+				? { httpEtag: objects[key].httpEtag, uploaded: objects[key].uploaded }
+				: null,
 		),
 	};
 }
@@ -383,6 +385,78 @@ describe('createImageHandle', () => {
 		});
 	});
 
+	describe('a picture that is still being processed', () => {
+		const upload = (age_ms = 0) => ({ uploaded: new Date(Date.now() - age_ms) });
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		function request(objects: Record<string, any>) {
+			bucket = createMockBucket();
+			bucket.get.mockImplementation(async (key: string) => objects[key] ?? null);
+			bucket.head.mockImplementation(async (key: string) => objects[key] ?? null);
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, {});
+			return createHandle()({ event, resolve });
+		}
+
+		it('waits for it instead of answering 404', async () => {
+			const objects: Record<string, any> = { 'images-raw/abc': upload() };
+			const response = request(objects);
+			setTimeout(() => (objects['images/abc/default'] = createMockR2Object()), 7000);
+
+			await vi.advanceTimersByTimeAsync(8000);
+			const res = await response;
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get('Content-Type')).toBe('image/avif');
+			expect(res.headers.get('Cache-Control')).toContain('immutable');
+		});
+
+		it('finds a picture that was finished between the two lookups', async () => {
+			const objects: Record<string, any> = {};
+			bucket = createMockBucket();
+			// The first look finds nothing; by the second the picture is there and
+			// its upload already deleted
+			bucket.get.mockResolvedValueOnce(null).mockResolvedValueOnce(createMockR2Object());
+			bucket.head.mockImplementation(async (key: string) => objects[key] ?? null);
+			const event = createMockEvent('/cdn/image/abc/default');
+			patchRequestHeaders(event, {});
+
+			expect((await createHandle()({ event, resolve })).status).toBe(200);
+		});
+
+		it('stops waiting when the upload is gone', async () => {
+			const objects: Record<string, any> = { 'images-raw/abc': upload() };
+			const response = request(objects);
+			setTimeout(() => delete objects['images-raw/abc'], 3000);
+
+			await vi.advanceTimersByTimeAsync(4000);
+
+			expect((await response).status).toBe(404);
+		});
+
+		it('gives up after a minute', async () => {
+			let status: number | undefined;
+			void request({ 'images-raw/abc': upload() }).then((res) => (status = res.status));
+
+			await vi.advanceTimersByTimeAsync(58_000);
+			expect(status).toBeUndefined();
+			await vi.advanceTimersByTimeAsync(4000);
+			expect(status).toBe(404);
+		});
+
+		it('does not wait for an old upload that never finished', async () => {
+			const res = await request({ 'images-raw/abc': upload(11 * 60_000) });
+
+			expect(res.status).toBe(404);
+		});
+	});
+
 	describe('404 placeholder', () => {
 		it('returns SVG placeholder for missing image', async () => {
 			const handle = createHandle();
@@ -446,7 +520,9 @@ describe('createImageHandle', () => {
 		});
 
 		it('never reads the raw-upload prefix', async () => {
-			bucket = createMockBucket({ 'images-raw/abc': createMockR2Object() });
+			bucket = createMockBucket({
+				'images-raw/abc': createMockR2Object({ uploaded: new Date(0) }),
+			});
 			const handle = createHandle();
 			for (const pathname of ['/cdn/image/abc', '/cdn/image/abc/original']) {
 				const event = createMockEvent(pathname);

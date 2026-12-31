@@ -13,7 +13,7 @@ import { createImageHandle } from '../src/handle';
 function createMockBucket() {
 	const store = new Map<
 		string,
-		{ data: any; httpMetadata?: any; customMetadata?: any }
+		{ data: any; httpMetadata?: any; customMetadata?: any; uploaded?: Date }
 	>();
 
 	const sizeOf = (data: any): number =>
@@ -30,6 +30,7 @@ function createMockBucket() {
 				data,
 				httpMetadata: options?.httpMetadata,
 				customMetadata: options?.customMetadata,
+				uploaded: new Date(),
 			});
 			return { key, size: sizeOf(data) };
 		},
@@ -69,6 +70,7 @@ function createMockBucket() {
 			if (!obj) return null;
 			return {
 				size: sizeOf(obj.data),
+				uploaded: obj.uploaded,
 				httpEtag: `"${key}-etag"`,
 				httpMetadata: obj.httpMetadata ?? {},
 				customMetadata: obj.customMetadata ?? {},
@@ -811,13 +813,14 @@ describe('Mode 1: raw uploads, size limits, and avatar defaults', () => {
 		expect(raw.httpMetadata.contentType).toBe('application/octet-stream');
 
 		const handle = createImageHandle({ bucket: () => bucket });
-		const before = await handle({
+		// Asked for before it is processed, the picture is waited for
+		const before = handle({
 			event: cdnRequest(`${record.id}/original`),
 			resolve: vi.fn(),
 		});
-		expect(before.status).toBe(404);
 
 		for (let i = 0; i < 5; i++) await images.processAlarm();
+		expect((await before).status).toBe(404);
 
 		const failed = db._records.get(record.id);
 		expect(failed.processing_status).toBe('failed');

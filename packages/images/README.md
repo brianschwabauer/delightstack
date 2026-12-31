@@ -94,6 +94,8 @@ binding = "MEDIA_BUCKET"
 bucket_name = "my-media"
 ```
 
+A 12-megapixel phone photo needs about 500 MB of memory, and one from a 48-megapixel phone 1.1 GB. `lite` (256 MiB) can't process either. Cloudflare bills CPU by use, so a faster size costs little more per picture: `standard-1` takes about 9 seconds for a 12-megapixel photo and `standard-2` about 5.
+
 **3. Wire into your database Durable Object:**
 
 ```typescript
@@ -238,6 +240,7 @@ The `createImageHandle()` function returns a SvelteKit `Handle` that serves imag
 GET /cdn/image/{id}/{variant}
   │
   ├── Conditional GET from R2 at {prefix}/{id}/{variant} (onlyIf: request headers)
+  │   ├── Not found, upload still being processed → waits for the picture (up to 60 s)
   │   ├── Not found → 404 SVG placeholder (Cache-Control: no-cache)
   │   ├── Stored type not a web image → 200 download (application/octet-stream, attachment)
   │   ├── If-None-Match / If-Modified-Since matched → 304 Not Modified (web images only)
@@ -255,7 +258,9 @@ GET /cdn/image/{id}/{variant}
 
 Only objects stored as `image/jpeg`, `image/png`, `image/webp`, `image/avif`, `image/gif` or `image/svg+xml` are served inline. Anything else under the prefix, such as an original kept as HEIC, TIFF or RAW, or one an older version stored as `application/octet-stream`, is sent as a download: `Content-Type: application/octet-stream`, `Content-Disposition: attachment` with the stored filename, and `X-Content-Type-Options: nosniff`. Raw uploads at `{prefix}-raw/{id}` are outside the served tree, so they are never served as an image or inline. With a nested upload prefix the raw key can fall under a shorter handle prefix (`images/avatars-raw/{id}` under a handle serving `images`), where it is reachable only as such a download.
 
-The 404 placeholder uses `Cache-Control: no-cache` so the browser retries once processing completes. Once the image exists, it gets `immutable` caching -- the ID is unique, so the content never changes.
+A page can show a picture as soon as it is uploaded. While the raw upload is still waiting at `{prefix}-raw/{id}`, a request for one of its variants waits until the variant is written, for up to 60 seconds, instead of answering 404 (an `<img>` never asks again after a 404). It only waits for uploads from the last 10 minutes, so a picture whose processing failed gets its 404 at once after that.
+
+The 404 placeholder uses `Cache-Control: no-cache`, so a reload asks again. Once the image exists, it gets `immutable` caching -- the ID is unique, so the content never changes.
 
 When R2 or your `bucket()` function throws, the answer is JSON with `Cache-Control: no-store`. A 4xx keeps its message; from 500 up the browser gets a fixed sentence and the error itself goes to the server log.
 

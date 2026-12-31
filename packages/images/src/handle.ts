@@ -95,12 +95,50 @@ function conditionalFrom(headers: {
 	return condition;
 }
 
+/** How long a request waits for a picture that is still being processed */
+const PROCESSING_WAIT_MS = 60_000;
+
+/**
+ * How old an upload may be for its picture to count as on its way. An upload
+ * whose processing failed stays in the bucket for a retry; without a limit,
+ * every request for that picture would wait.
+ */
+const PROCESSING_WINDOW_MS = 10 * 60_000;
+
+/**
+ * The picture at `key` once it is there, or null when it isn't coming: no
+ * upload is waiting for it, the upload is old, or the wait ran out. An `<img>`
+ * never asks again after a 404, so a page that shows a picture seconds after
+ * its upload would keep the "not found" box until it is reloaded.
+ */
+async function whenProcessed(
+	bucket: R2Bucket,
+	key: string,
+	raw_key: string,
+): Promise<R2ObjectBody | null> {
+	const give_up_at = Date.now() + PROCESSING_WAIT_MS;
+	for (let delay = 250; ; delay = Math.min(delay * 2, 1000)) {
+		// The upload is looked up before the picture. Processing writes the
+		// picture first and deletes the upload last, so with no upload and then
+		// no picture, there is nothing to wait for.
+		const upload = await bucket.head(raw_key);
+		const object = await bucket.get(key);
+		if (object || !upload) return object;
+		const now = Date.now();
+		if (now >= give_up_at || now - upload.uploaded.getTime() > PROCESSING_WINDOW_MS) {
+			return null;
+		}
+		await new Promise((resolve) => setTimeout(resolve, delay));
+	}
+}
+
 /**
  * Create a SvelteKit Handle function for serving images from R2.
  *
  * Intercepts requests to the CDN prefix path, reads R2 objects,
  * and returns them with correct headers. Supports ETag/304 conditional
- * requests and serves a customizable SVG placeholder for missing images.
+ * requests and serves a customizable SVG placeholder for missing images. A
+ * request for a picture that is still being processed waits for it.
  *
  * Usage:
  *   import { sequence } from '@sveltejs/kit/hooks';
@@ -174,6 +212,7 @@ export function createImageHandle(options: CreateImageHandleOptions) {
 				? bucket.get(key, { onlyIf: only_if })
 				: bucket.get(key));
 
+			object ??= await whenProcessed(bucket, key, `${prefix}-raw/${id}`);
 			if (!object) {
 				return notFound();
 			}
