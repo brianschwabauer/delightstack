@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
+import Input from '../form/Input.svelte';
 import Button from './Button.svelte';
 
 const wrapperStyle = (props: Record<string, unknown>) =>
@@ -23,5 +24,14 @@ describe('Button style', () => {
 		const style = wrapperStyle({ style: 'color: red', size: '000' });
 		expect(style).toMatch(/color: red/);
 		expect(style).toMatch(/font-size: 0\.6875rem/);
+	});
+
+	it("takes a field's font at every size a field comes in", () => {
+		for (const size of ['0', '1', '2', '3'] as const) {
+			expect(wrapperStyle({ size })).toContain(`var(--control-font-${size},`);
+			expect(render(Input, { props: { size } }).body).toContain(
+				`var(--control-font-${size},`,
+			);
+		}
 	});
 });

@@ -254,10 +254,18 @@
 	);
 	const resolvedGrouped = $derived(grouped || !!groupContext);
 
-	/** The two sizes below the shared type scale, which has no token for them */
+	/**
+	 * The fonts that aren't the type scale's. A size a field also comes in takes the
+	 * field's font, so the two are one height side by side and shrink together in a
+	 * compact page. The two smallest have no token.
+	 */
 	const SIZE_FONTS: Partial<Record<NonNullable<typeof size>, string>> = {
 		'0000': '0.625rem',
 		'000': '0.6875rem',
+		'0': 'var(--control-font-0, 0.875rem)',
+		'1': 'var(--control-font-1, 1rem)',
+		'2': 'var(--control-font-2, 1.125rem)',
+		'3': 'var(--control-font-3, 1.25rem)',
 	};
 
 	/**
