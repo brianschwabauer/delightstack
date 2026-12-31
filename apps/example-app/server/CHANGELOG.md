@@ -1,5 +1,15 @@
 # @delightstack/example-server
 
+## 0.0.53
+
+### Patch Changes
+
+- Updated dependencies [de77ce5]
+  - @delightstack/auth@2.1.0
+  - @delightstack/websocket@3.1.0
+  - @delightstack/utilities@2.1.0
+  - @delightstack/database@4.0.2
+
 ## 0.0.52
 
 ### Patch Changes
