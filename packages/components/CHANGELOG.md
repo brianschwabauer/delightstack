@@ -1,5 +1,11 @@
 # @delightstack/components
 
+## 3.0.3
+
+### Patch Changes
+
+- 27bdcb2: Select: a dense, clearable field keeps its height when a value is picked
+
 ## 3.0.2
 
 ### Patch Changes
