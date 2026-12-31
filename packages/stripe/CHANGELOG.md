@@ -1,5 +1,16 @@
 # @delightstack/stripe
 
+## 1.7.0
+
+### Minor Changes
+
+- 2c54bfa: `checkout_ui: 'elements'` opens checkout sessions for a payment form on your own page (Stripe's Payment Element) instead of Stripe's embedded one, and `POST /checkout` says which form its `client_secret` is for
+
+### Patch Changes
+
+- Updated dependencies [a71516c]
+  - @delightstack/utilities@2.2.0
+
 ## 1.6.0
 
 ### Minor Changes

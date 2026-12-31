@@ -1,5 +1,16 @@
 # @delightstack/components
 
+## 3.1.0
+
+### Minor Changes
+
+- a71516c: `focusTrap` takes `allowOutsideFocus`, and Modal `allow_outside_focus`: which elements outside may hold focus while the trap stays up. A payment script's bank confirmation, drawn over the page in its own iframe, can now be typed into while a Modal is open
+
+### Patch Changes
+
+- Updated dependencies [a71516c]
+  - @delightstack/utilities@2.2.0
+
 ## 3.0.5
 
 ### Patch Changes
