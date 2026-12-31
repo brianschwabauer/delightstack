@@ -227,6 +227,8 @@ interface EntitySyncState {
 	 * the backfill; the sign-out wipe is what clears it.
 	 */
 	denied: boolean;
+	/** Documents per step of a sync page, once a step of this table has been timed. */
+	sync_step?: number;
 	/** The server's last reported total row count for this entity's table. */
 	server_total: number | undefined;
 	primary_key: string;
@@ -591,6 +593,65 @@ function updatedAtOf(
 ): number | undefined {
 	const value = doc?.updated_at;
 	return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * How long one step of a sync page should hold the database, in ms. A closed
+ * tab costs the next open about as much; each step also has a fixed cost (some
+ * 50 ms), so shorter ones make the whole copy slower.
+ */
+const SYNC_STEP_MS = 300;
+/** Documents in a table's first step, before any of its steps has been timed. */
+const SYNC_STEP_START = 100;
+const SYNC_STEP_MIN = 25;
+const SYNC_STEP_MAX = 1000;
+
+/**
+ * How many documents the next step takes, from how long the last one took. A
+ * document can be five index rows or five hundred, and a phone writes them many
+ * times slower than a desktop, so the count is measured rather than chosen.
+ */
+function nextSyncStep(count: number, elapsed_ms: number): number {
+	const fitting = Math.round((count * SYNC_STEP_MS) / Math.max(1, elapsed_ms));
+	// At most double: one fast step of small documents says little about the next.
+	return Math.max(SYNC_STEP_MIN, Math.min(SYNC_STEP_MAX, count * 2, fitting));
+}
+
+/**
+ * A sync page's documents in the order the page walked them: newest first when
+ * `descending`, oldest first otherwise. The wire splits them into created and
+ * updated, which loses it. `ordered` is false when a document has no
+ * `updated_at`, and then no place inside the page can be named.
+ */
+function inTimelineOrder(
+	docs: Record<string, unknown>[],
+	descending: boolean,
+): { docs: Record<string, unknown>[]; ordered: boolean } {
+	if (docs.some((doc) => updatedAtOf(doc) === undefined)) return { docs, ordered: false };
+	const direction = descending ? -1 : 1;
+	return {
+		docs: docs.sort(
+			(a, b) => direction * ((updatedAtOf(a) as number) - (updatedAtOf(b) as number)),
+		),
+		ordered: true,
+	};
+}
+
+/**
+ * The timestamp that `docs` (in timeline order) has reached after its first
+ * `count` documents: the last one with no document still to come. `undefined`
+ * when they all share the timestamp of the next one.
+ */
+function lastWholeTimestamp(
+	docs: Record<string, unknown>[],
+	count: number,
+): number | undefined {
+	const upcoming = updatedAtOf(docs[count]);
+	for (let index = count - 1; index >= 0; index--) {
+		const at = updatedAtOf(docs[index]);
+		if (at !== upcoming) return at;
+	}
+	return undefined;
 }
 
 /**
@@ -1962,143 +2023,186 @@ export class DatabaseWorker {
 				// Created and updated are the same operation for the index. The wire's
 				// document is indexed VERBATIM (§7.0) — no client-side re-projection,
 				// no type guarding, nothing that can throw and drop a page's tail.
-				const inserts = [
-					...(entity_result.created ?? []),
-					...(entity_result.updated ?? []),
-				] as Record<string, unknown>[];
-
-				// What is indexed right now for this page's rows: a websocket push
-				// may already have delivered a newer version than this page carries,
-				// and the page must not roll it back.
-				const insert_ids = inserts
-					.map((doc) => doc[state.primary_key])
-					.filter((id) => id !== undefined && id !== null)
-					.map(String);
-				let current = new Map<string, { sparse_doc: Record<string, unknown> }>();
-				if (insert_ids.length > 0) {
-					try {
-						current = await store.getDocs(entity_type, insert_ids);
-					} catch {
-						// Unreadable means "nothing to compare against" — the page wins.
-					}
-					if (abandoned()) return false;
-				}
-				// Rows with mutations still in the outbox: the page predates them.
-				// Their cached entity (which carries the local edit) stays and no
-				// reader is told to refetch; `#reapplyPending` below restores the
-				// edit in the index.
-				const queued = new Set<string>();
-				if (this.#outbox && inserts.length > 0) {
-					for (const row of await this.#outbox.pending([entity_type])) {
-						queued.add(String(row.id));
-					}
-					if (abandoned()) return false;
-				}
-
-				// One transaction per entity per page: the documents this page
-				// delivers, the entity-cache rows it invalidates, and the sync
-				// cursor that accounts for all of it commit or abort together. That
-				// is the §7.6 invariant — the synced window can never outrun the
-				// persisted index — and it now holds per page rather than on a
-				// doubling save schedule, because there is no snapshot to serialize.
-				const writes: DocWrite[] = [];
-				const extra_ops: ExtraStoreOp[] = [];
-				/** Rows whose cached entity this page drops — `db.get` readers refetch. */
-				const touched: (string | number)[] = [];
-				for (const id of entity_result.deleted ?? []) {
-					writes.push({ entity_type, doc_id: String(id), sparse_doc: null });
-					touched.push(id);
-					// A row deleted on another device must not keep being served by get()
-					if (state.cache_enabled) {
-						extra_ops.push({
-							store: 'entities',
-							action: 'delete',
-							key: `${entity_type}/${id}`,
-						});
-					}
-				}
-				for (const doc of inserts) {
-					const doc_id = doc[state.primary_key];
-					if (doc_id === undefined || doc_id === null) {
-						console.error(
-							`[database] sync page for ${entity_type} contained a document with no ${state.primary_key} — skipped`,
-						);
-						continue;
-					}
-					if (this.#isStaleWrite(entity_type, doc_id as string | number, doc, current)) {
-						continue;
-					}
-					writes.push({ entity_type, doc_id: String(doc_id), sparse_doc: doc });
-					if (queued.has(String(doc_id))) continue;
-					touched.push(doc_id as string | number);
-					// The cached full row predates this change. Dropping it in the same
-					// transaction means `get()` can never serve the old row once the
-					// index (and every list) shows the new one.
-					if (state.cache_enabled) {
-						extra_ops.push({
-							store: 'entities',
-							action: 'delete',
-							key: `${entity_type}/${doc_id}`,
-						});
-					}
-				}
-
-				const had_changes =
-					inserts.length > 0 || (entity_result.deleted?.length ?? 0) > 0;
+				const descending = descending_request.has(entity_type);
+				const { docs: inserts, ordered } = inTimelineOrder(
+					[...(entity_result.created ?? []), ...(entity_result.updated ?? [])] as Record<
+						string,
+						unknown
+					>[],
+					descending,
+				);
+				const deleted = entity_result.deleted ?? [];
+				const had_changes = inserts.length > 0 || deleted.length > 0;
 				if (had_changes) {
 					any_changes = true;
 					changed.add(entity_type);
 				}
 
-				// The window this page grows to — computed, not yet adopted. It is
-				// only true once the transaction below commits.
+				// The window this whole page grows to — computed, not yet adopted. It
+				// is only true once the last of its rows has committed.
 				const next_start = entity_result.start_updated_at
 					? Math.min(entity_result.start_updated_at, state.start_updated_at ?? Infinity)
 					: state.start_updated_at;
 				const next_end = entity_result.end_updated_at
 					? Math.max(entity_result.end_updated_at, state.end_updated_at ?? 0)
 					: state.end_updated_at;
-				const next_synced_at = Date.now();
-				extra_ops.push({
-					store: 'sync_meta',
-					action: 'put',
-					key: entity_type,
-					value: this.#syncMetaFor(entity_type, state, {
-						last_synced_at: next_synced_at,
-						start_updated_at: next_start,
-						end_updated_at: next_end,
-					}),
-				});
 
-				// Re-check at every await boundary: a wipe or scope switch mid-page
-				// must stop the loop before the next write or notification.
-				if (abandoned()) return false;
-				try {
-					await store.applyWrites(writes, { extra_ops });
-				} catch (error) {
-					// The page did not land. The in-memory window is still the persisted
-					// one, so the next run re-requests exactly this page.
-					console.error(
-						`[database] failed to apply a sync page for ${entity_type}`,
-						error,
-					);
-					return false;
-				}
-				if (abandoned()) return false;
-				// The page's upper bound is on the server's clock and no earlier than
-				// any delete it carries, so it orders against later pushes exactly.
-				for (const id of entity_result.deleted ?? []) {
-					this.#rememberDelete(
-						entity_type,
-						id,
-						entity_result.end_updated_at || undefined,
-					);
-				}
-				this.#publishEntityChanges([{ entity_type, ids: touched }]);
+				// A page can hold thousands of documents, and each one is dozens of
+				// index rows. Written in one transaction, that is seconds in which
+				// every read of the database waits, and a tab closed in the middle
+				// leaves the browser undoing all of it before the next open answers.
+				// So the page goes in short steps. Each is one transaction: its
+				// documents, the entity-cache rows they invalidate, and a cursor that
+				// covers exactly what has been written so far commit or abort
+				// together. That is the §7.6 invariant — the synced window can never
+				// outrun the persisted index — and it means an interrupted page
+				// resumes after its last step instead of starting over.
+				let written = 0;
+				do {
+					const step_size = state.sync_step ?? SYNC_STEP_START;
+					const step = inserts.slice(written, written + step_size);
+					const first_step = written === 0;
+					const last_step = written + step.length >= inserts.length;
 
-				state.start_updated_at = next_start;
-				state.end_updated_at = next_end;
-				state.last_synced_at = next_synced_at;
+					// What is indexed right now for this step's rows: a websocket push
+					// may already have delivered a newer version than this page carries,
+					// and the page must not roll it back.
+					const step_ids = step
+						.map((doc) => doc[state.primary_key])
+						.filter((id) => id !== undefined && id !== null)
+						.map(String);
+					let current = new Map<string, { sparse_doc: Record<string, unknown> }>();
+					if (step_ids.length > 0) {
+						try {
+							current = await store.getDocs(entity_type, step_ids);
+						} catch {
+							// Unreadable means "nothing to compare against" — the page wins.
+						}
+						if (abandoned()) return false;
+					}
+					// Rows with mutations still in the outbox: the page predates them.
+					// Their cached entity (which carries the local edit) stays and no
+					// reader is told to refetch; `#reapplyPending` below restores the
+					// edit in the index.
+					const queued = new Set<string>();
+					if (this.#outbox && step.length > 0) {
+						for (const row of await this.#outbox.pending([entity_type])) {
+							queued.add(String(row.id));
+						}
+						if (abandoned()) return false;
+					}
+
+					const writes: DocWrite[] = [];
+					const extra_ops: ExtraStoreOp[] = [];
+					/** Rows whose cached entity this step drops — `db.get` readers refetch. */
+					const touched: (string | number)[] = [];
+					// The page's deletes carry no time of their own, so all of them go
+					// with the first step: removing a row that is gone is never early.
+					for (const id of first_step ? deleted : []) {
+						writes.push({ entity_type, doc_id: String(id), sparse_doc: null });
+						touched.push(id);
+						// A row deleted on another device must not keep being served by get()
+						if (state.cache_enabled) {
+							extra_ops.push({
+								store: 'entities',
+								action: 'delete',
+								key: `${entity_type}/${id}`,
+							});
+						}
+					}
+					for (const doc of step) {
+						const doc_id = doc[state.primary_key];
+						if (doc_id === undefined || doc_id === null) {
+							console.error(
+								`[database] sync page for ${entity_type} contained a document with no ${state.primary_key} — skipped`,
+							);
+							continue;
+						}
+						if (
+							this.#isStaleWrite(entity_type, doc_id as string | number, doc, current)
+						) {
+							continue;
+						}
+						writes.push({ entity_type, doc_id: String(doc_id), sparse_doc: doc });
+						if (queued.has(String(doc_id))) continue;
+						touched.push(doc_id as string | number);
+						// The cached full row predates this change. Dropping it in the same
+						// transaction means `get()` can never serve the old row once the
+						// index (and every list) shows the new one.
+						if (state.cache_enabled) {
+							extra_ops.push({
+								store: 'entities',
+								action: 'delete',
+								key: `${entity_type}/${doc_id}`,
+							});
+						}
+					}
+
+					/** The window once this step has committed. */
+					let step_start = next_start;
+					let step_end = next_end;
+					if (!last_step) {
+						// Up to the last timestamp that is completely in. Rows that share
+						// one can fall on both sides of a step, and the next request
+						// starts strictly past the cursor.
+						const reached = ordered
+							? lastWholeTimestamp(inserts, written + step.length)
+							: undefined;
+						step_start =
+							descending && reached !== undefined ? reached : state.start_updated_at;
+						step_end = descending
+							? reached !== undefined
+								? next_end
+								: state.end_updated_at
+							: (reached ?? state.end_updated_at);
+					}
+					const next_synced_at = Date.now();
+					extra_ops.push({
+						store: 'sync_meta',
+						action: 'put',
+						key: entity_type,
+						value: this.#syncMetaFor(entity_type, state, {
+							last_synced_at: next_synced_at,
+							start_updated_at: step_start,
+							end_updated_at: step_end,
+						}),
+					});
+
+					// Re-check at every await boundary: a wipe or scope switch mid-page
+					// must stop the loop before the next write or notification.
+					if (abandoned()) return false;
+					const began_at = performance.now();
+					try {
+						await store.applyWrites(writes, { extra_ops });
+					} catch (error) {
+						// The step did not land. The in-memory window is still the
+						// persisted one, so the next run re-requests from exactly here.
+						console.error(
+							`[database] failed to apply a sync page for ${entity_type}`,
+							error,
+						);
+						return false;
+					}
+					if (abandoned()) return false;
+					if (step.length === step_size) {
+						state.sync_step = nextSyncStep(step_size, performance.now() - began_at);
+					}
+					// The page's upper bound is on the server's clock and no earlier than
+					// any delete it carries, so it orders against later pushes exactly.
+					for (const id of first_step ? deleted : []) {
+						this.#rememberDelete(
+							entity_type,
+							id,
+							entity_result.end_updated_at || undefined,
+						);
+					}
+					this.#publishEntityChanges([{ entity_type, ids: touched }]);
+
+					state.start_updated_at = step_start;
+					state.end_updated_at = step_end;
+					state.last_synced_at = next_synced_at;
+					written += step.length;
+				} while (written < inserts.length);
 
 				if (descending_request.has(entity_type)) {
 					// Backfill page: done when we've reached the oldest change the
@@ -2127,7 +2231,7 @@ export class DatabaseWorker {
 				}
 			}
 
-			// (No index snapshot to persist here any more: each page above already
+			// (No index snapshot to persist here any more: each step above already
 			// committed its documents and its cursor in one transaction.)
 
 			// Safety valve: two consecutive pages with no changes at all means the
