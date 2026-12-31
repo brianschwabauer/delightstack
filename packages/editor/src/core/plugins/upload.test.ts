@@ -107,6 +107,38 @@ describe('upload plugin', () => {
 		el.remove();
 	});
 
+	it('keeps the size it measured when the server does not know it yet', async () => {
+		// happy-dom never loads a picture: this one is 3024 × 4032 at once
+		class LoadedImage {
+			naturalWidth = 3024;
+			naturalHeight = 4032;
+			onload: (() => void) | null = null;
+			set src(_url: string) {
+				queueMicrotask(() => this.onload?.());
+			}
+		}
+		vi.stubGlobal('Image', LoadedImage);
+		const uploader = deferredUploader();
+		const { editor, el } = mountEditor(uploader);
+
+		editor.uploadFiles([imageFile()]);
+		await tick();
+		uploader.resolve({ image: { id: 'img_1', src: '/cdn/img_1' } });
+		await tick();
+
+		const image = editor.getJSON().content?.find((node) => node.type === 'image');
+		expect(image?.attrs).toMatchObject({
+			src: '/cdn/img_1',
+			width: 3024,
+			height: 4032,
+			aspect_ratio: 0.75,
+		});
+
+		vi.unstubAllGlobals();
+		editor.destroy();
+		el.remove();
+	});
+
 	it('completion does not pollute undo history', async () => {
 		const uploader = deferredUploader();
 		const { editor, el } = mountEditor(uploader);

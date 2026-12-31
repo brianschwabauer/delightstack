@@ -382,8 +382,12 @@ export interface UploadResult {
 
 export interface UploadedImage {
 	id: string;
-	width: number;
-	height: number;
+	/**
+	 * Leave the size out when the server hasn't read the picture yet: an image
+	 * block then keeps the size it measured from the file.
+	 */
+	width?: number;
+	height?: number;
 	aspect_ratio?: number;
 	thumbhash?: string | null;
 	background_color?: string | null;

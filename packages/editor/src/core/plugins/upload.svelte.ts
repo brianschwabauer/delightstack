@@ -108,10 +108,13 @@ export function uploads(editor: Editor): Plugin {
 		controller: AbortController,
 	) {
 		const uploader = editor.uploader as Uploader;
+		/** The picture's own size, for a result that comes before anybody knows it */
+		let measured: { width: number; height: number } | null = null;
 
 		// Probe media dimensions for layout stability while uploading
 		if (kind === 'image') {
 			probeImage(blob_url).then((size) => {
+				measured = size;
 				if (!size || !active.has(upload_id)) return;
 				patchNode(upload_id, {
 					width: size.width,
@@ -133,7 +136,7 @@ export function uploads(editor: Editor): Plugin {
 				on_progress: (fraction) => setProgress(upload_id, fraction),
 			});
 			if (!active.has(upload_id)) return; // node was deleted mid-upload
-			const attrs = completedAttrs(kind, file, result);
+			const attrs = completedAttrs(kind, file, result, measured);
 			completed.set(upload_id, attrs);
 			patchNode(upload_id, attrs);
 			finish(upload_id);
@@ -305,19 +308,22 @@ function completedAttrs(
 	kind: UploadKind,
 	file: File,
 	result: UploadResult,
+	measured: { width: number; height: number } | null,
 ): Record<string, unknown> {
 	const done = { uploading: false, upload_id: null, blob_url: null, upload_error: null };
 	if (kind === 'image' && result.image) {
 		const image = result.image;
+		const size = image.width && image.height ? image : measured;
 		return {
 			...done,
 			src: image.src ?? result.url ?? '',
 			srcset: image.srcset ?? null,
 			image_id: image.id,
-			width: image.width,
-			height: image.height,
+			width: size?.width ?? null,
+			height: size?.height ?? null,
 			aspect_ratio:
-				image.aspect_ratio ?? (image.height ? image.width / image.height : null),
+				image.aspect_ratio ??
+				(size?.width && size.height ? size.width / size.height : null),
 			thumbhash: image.thumbhash ?? null,
 			background_color: image.background_color ?? null,
 			alt: image.alt ?? '',
