@@ -1,5 +1,11 @@
 # @delightstack/utilities
 
+## 2.0.1
+
+### Patch Changes
+
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+
 ## 2.0.0
 
 ### Major Changes

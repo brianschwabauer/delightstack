@@ -1,5 +1,13 @@
 # @delightstack/stripe
 
+## 1.4.4
+
+### Patch Changes
+
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+- Updated dependencies [9e06ebd]
+  - @delightstack/utilities@2.0.1
+
 ## 1.4.3
 
 ### Patch Changes

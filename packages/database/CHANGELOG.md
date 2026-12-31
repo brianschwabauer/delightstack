@@ -1,5 +1,14 @@
 # @delightstack/database
 
+## 4.0.1
+
+### Patch Changes
+
+- bf652ef: The first copy of a large table is written to the browser in short steps instead of one long one. Closing the tab in the middle no longer makes the next open wait (about 10 seconds with 3,000 long stories), and the copy goes on where it stopped instead of starting over. Reads no longer wait behind it either.
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+- Updated dependencies [9e06ebd]
+  - @delightstack/utilities@2.0.1
+
 ## 4.0.0
 
 ### Major Changes

@@ -1,5 +1,15 @@
 # @delightstack/components
 
+## 3.0.4
+
+### Patch Changes
+
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+- Updated dependencies [9e06ebd]
+  - @delightstack/diff@1.1.4
+  - @delightstack/styles@1.6.2
+  - @delightstack/utilities@2.0.1
+
 ## 3.0.3
 
 ### Patch Changes

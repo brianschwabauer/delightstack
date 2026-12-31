@@ -1,5 +1,14 @@
 # @delightstack/editor
 
+## 3.0.1
+
+### Patch Changes
+
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+- Updated dependencies [9e06ebd]
+  - @delightstack/components@3.0.4
+  - @delightstack/utilities@2.0.1
+
 ## 3.0.0
 
 ### Major Changes

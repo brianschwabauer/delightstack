@@ -1,5 +1,11 @@
 # @delightstack/styles
 
+## 1.6.2
+
+### Patch Changes
+
+- 9e06ebd: Published straight from the repository's release workflow with npm trusted publishing, without a stored token.
+
 ## 1.6.1
 
 ### Patch Changes
