@@ -1,5 +1,11 @@
 # @delightstack/components
 
+## 3.4.1
+
+### Patch Changes
+
+- c87928a: Pagination: a mouse click on a page, Prev or Next changes the page in Chrome again. The pressed button sat behind its own container, which got the click instead.
+
 ## 3.4.0
 
 ### Minor Changes
