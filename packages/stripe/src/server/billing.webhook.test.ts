@@ -350,7 +350,10 @@ describe('onSubscriptionChange when nothing in the priority list remains', () =>
 				}),
 			);
 			// The grant is cleared; the app's onboarded bit stays
-			expect(auth.updateOrg).toHaveBeenCalledWith('org_1', { plan: 0b10 });
+			expect(auth.updateOrg).toHaveBeenCalledWith(
+				'org_1',
+				expect.objectContaining({ plan: 0b10 }),
+			);
 		});
 	}
 

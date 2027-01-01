@@ -8,6 +8,14 @@ export interface SubscriptionState {
 	entitlements: string[];
 	current_period_start: number;
 	current_period_end: number;
+	/** The subscription ends at `current_period_end` instead of renewing */
+	cancel_at_period_end: boolean;
+	/** The price of the subscription's plan, in the smallest currency unit (e.g. cents) */
+	amount: number;
+	/** Currency code (lowercase) */
+	currency: string;
+	/** Billing interval of the price; absent for a price that doesn't recur */
+	interval?: 'month' | 'year' | 'week' | 'day';
 	cancel_at?: number;
 	canceled_at?: number;
 	trial_start?: number;

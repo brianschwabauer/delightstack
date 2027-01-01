@@ -6,6 +6,7 @@ import {
 	fetchSubscriptionState,
 	activePlanIds,
 	ownedEntitlementBits,
+	SUBSCRIPTION_JSON_KEY,
 } from './billing.sync.js';
 
 const { stripe_mock } = vi.hoisted(() => ({
@@ -38,25 +39,51 @@ const config = defineBillingConfig({
 	],
 });
 
+interface FakePrice {
+	id: string;
+	metadata: { plan_id?: string };
+	lookup_key: string | null;
+	unit_amount: number | null;
+	currency: string;
+	recurring: { interval: 'month' | 'year' } | null;
+	product: string | { deleted?: boolean; metadata: { plan_id?: string } };
+}
+
 interface FakeSubscription {
 	id: string;
 	status: string;
-	items: { data: Array<{ price: { product: { metadata: { plan_id?: string } } } }> };
+	items: { data: Array<{ price: FakePrice }> };
 	current_period_start: number;
 	current_period_end: number;
+	cancel_at_period_end: boolean;
 	cancel_at: number | null;
 	canceled_at: number | null;
 	trial_start: number | null;
 	trial_end: number | null;
 }
 
+/** A price as the product sync creates it: `plan_id` in its metadata, product unexpanded */
+function priceFor(plan_id: string, overrides: Partial<FakePrice> = {}): FakePrice {
+	return {
+		id: `price_${plan_id}`,
+		metadata: { plan_id },
+		lookup_key: `${plan_id}_monthly`,
+		unit_amount: 999,
+		currency: 'usd',
+		recurring: { interval: 'month' },
+		product: `prod_${plan_id}`,
+		...overrides,
+	};
+}
+
 function makeSub(overrides: Partial<FakeSubscription> = {}): FakeSubscription {
 	return {
 		id: 'sub_1',
 		status: 'active',
-		items: { data: [{ price: { product: { metadata: { plan_id: 'pro' } } } }] },
+		items: { data: [{ price: priceFor('pro') }] },
 		current_period_start: 1000,
 		current_period_end: 2000,
+		cancel_at_period_end: false,
 		cancel_at: null,
 		canceled_at: null,
 		trial_start: null,
@@ -225,6 +252,9 @@ describe('activePlanIds', () => {
 			entitlements: [],
 			current_period_start: 0,
 			current_period_end: 0,
+			cancel_at_period_end: false,
+			amount: 999,
+			currency: 'usd',
 		};
 		expect(activePlanIds({ ...base, status: 'active' })).toEqual(['pro']);
 		expect(activePlanIds({ ...base, status: 'trialing' })).toEqual(['pro']);
@@ -262,11 +292,23 @@ describe('plan bits the package does not own', () => {
 	// bit 2 (onboarded) and bit 5 (outside the entitlements array entirely)
 	const FOREIGN_BITS = 0b100100;
 
-	function authWithPlan(plan: number | null) {
+	/** An auth server over one org record, which `updateOrg` writes to */
+	function authWithPlan(plan: number | null, json: string | null = null) {
+		const org = { plan, json };
 		return {
-			updateOrg: vi.fn(),
-			getOrg: vi.fn(async () => ({ plan, json: null })),
+			org,
+			updateOrg: vi.fn((_id: string, data: { plan?: number; json?: string }) => {
+				if (data.plan !== undefined) org.plan = data.plan;
+				if (data.json !== undefined) org.json = data.json;
+			}),
+			getOrg: vi.fn(async () => ({ ...org })),
 		};
+	}
+
+	/** The `plan` of the only write, or undefined when it left the plan alone */
+	function writtenPlan(auth: ReturnType<typeof authWithPlan>) {
+		expect(auth.updateOrg).toHaveBeenCalledTimes(1);
+		return auth.updateOrg.mock.calls[0][1].plan;
 	}
 
 	it('owns only the bits some plan grants', () => {
@@ -295,14 +337,14 @@ describe('plan bits the package does not own', () => {
 		});
 
 		expect(auth.getOrg).toHaveBeenCalledWith('org_1');
-		expect(auth.updateOrg).toHaveBeenCalledWith('org_1', { plan: FOREIGN_BITS | 0b011 });
+		expect(writtenPlan(auth)).toBe(FOREIGN_BITS | 0b011);
 	});
 
 	it('a downgrade clears only the bits the old plan granted', async () => {
 		stripe_mock.subscriptions.list.mockResolvedValue(
 			listPage([
 				makeSub({
-					items: { data: [{ price: { product: { metadata: { plan_id: 'basic' } } } }] },
+					items: { data: [{ price: priceFor('basic', { unit_amount: 499 }) }] },
 				}),
 			]),
 		);
@@ -315,7 +357,7 @@ describe('plan bits the package does not own', () => {
 			auth,
 		});
 
-		expect(auth.updateOrg).toHaveBeenCalledWith('org_1', { plan: FOREIGN_BITS | 0b001 });
+		expect(writtenPlan(auth)).toBe(FOREIGN_BITS | 0b001);
 	});
 
 	it('a canceled subscription clears owned bits and keeps the foreign ones', async () => {
@@ -331,7 +373,7 @@ describe('plan bits the package does not own', () => {
 			auth,
 		});
 
-		expect(auth.updateOrg).toHaveBeenCalledWith('org_1', { plan: FOREIGN_BITS });
+		expect(writtenPlan(auth)).toBe(FOREIGN_BITS);
 	});
 
 	it('an incomplete-only customer keeps the foreign bits', async () => {
@@ -347,10 +389,10 @@ describe('plan bits the package does not own', () => {
 			auth,
 		});
 
-		expect(auth.updateOrg).toHaveBeenCalledWith('org_1', { plan: FOREIGN_BITS });
+		expect(writtenPlan(auth)).toBe(FOREIGN_BITS);
 	});
 
-	it('skips the write when the plan would not change', async () => {
+	it('leaves the plan alone when it would not change', async () => {
 		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
 		const auth = authWithPlan(FOREIGN_BITS | 0b011);
 
@@ -362,6 +404,25 @@ describe('plan bits the package does not own', () => {
 		});
 
 		expect(auth.getOrg).toHaveBeenCalledTimes(1);
+		expect(writtenPlan(auth)).toBeUndefined();
+	});
+
+	it('skips the write when neither the plan nor the stored state would change', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
+		const auth = authWithPlan(FOREIGN_BITS);
+		const sync = () =>
+			syncSubscription({
+				config: masked_config,
+				customer_id: 'cus_1',
+				org_id: 'org_1',
+				auth,
+			});
+
+		await sync();
+		auth.updateOrg.mockClear();
+		await sync();
+
+		expect(auth.getOrg).toHaveBeenCalledTimes(2);
 		expect(auth.updateOrg).not.toHaveBeenCalled();
 	});
 
@@ -376,10 +437,10 @@ describe('plan bits the package does not own', () => {
 			auth,
 		});
 
-		expect(auth.updateOrg).toHaveBeenCalledWith('org_1', { plan: 0b011 });
+		expect(writtenPlan(auth)).toBe(0b011);
 	});
 
-	it('does not write at all when no plan grants an entitlement', async () => {
+	it('writes only the stored state when no plan grants an entitlement', async () => {
 		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
 		const auth = authWithPlan(FOREIGN_BITS);
 
@@ -397,7 +458,216 @@ describe('plan bits the package does not own', () => {
 			auth,
 		});
 
-		expect(auth.getOrg).not.toHaveBeenCalled();
-		expect(auth.updateOrg).not.toHaveBeenCalled();
+		expect(writtenPlan(auth)).toBeUndefined();
+		expect(auth.org.plan).toBe(FOREIGN_BITS);
+		expect(JSON.parse(auth.org.json ?? '{}')).toMatchObject({
+			[SUBSCRIPTION_JSON_KEY]: { subscription_id: 'sub_1', status: 'active' },
+		});
+	});
+});
+
+describe('subscription state fields', () => {
+	it('carries the pending cancel and the plan price', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue(
+			listPage([makeSub({ cancel_at_period_end: true, cancel_at: 2000 })]),
+		);
+		const state = await fetchSubscriptionState(config, 'cus_1');
+		expect(state).toMatchObject({
+			cancel_at_period_end: true,
+			cancel_at: 2_000_000,
+			amount: 999,
+			currency: 'usd',
+			interval: 'month',
+		});
+	});
+
+	it('reads the price of the item that matched a plan', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue(
+			listPage([
+				makeSub({
+					items: {
+						data: [
+							{
+								price: priceFor('addon', {
+									metadata: {},
+									lookup_key: null,
+									unit_amount: 50,
+								}),
+							},
+							{
+								price: priceFor('pro', {
+									unit_amount: 1999,
+									recurring: { interval: 'year' },
+								}),
+							},
+						],
+					},
+				}),
+			]),
+		);
+		const state = await fetchSubscriptionState(config, 'cus_1');
+		expect(state).toMatchObject({ plan_ids: ['pro'], amount: 1999, interval: 'year' });
+	});
+});
+
+describe('plan id of a subscription item', () => {
+	async function planIdsFor(price: FakePrice) {
+		stripe_mock.subscriptions.list.mockResolvedValue(
+			listPage([makeSub({ items: { data: [{ price }] } })]),
+		);
+		return (await fetchSubscriptionState(config, 'cus_1'))?.plan_ids;
+	}
+
+	it("reads the price's plan_id", async () => {
+		expect(await planIdsFor(priceFor('pro', { lookup_key: null }))).toEqual(['pro']);
+	});
+
+	it('falls back to the plan with the price lookup key', async () => {
+		expect(
+			await planIdsFor(priceFor('x', { metadata: {}, lookup_key: 'pro_monthly' })),
+		).toEqual(['pro']);
+	});
+
+	it("falls back to an expanded product's plan_id", async () => {
+		expect(
+			await planIdsFor(
+				priceFor('x', {
+					metadata: {},
+					lookup_key: null,
+					product: { metadata: { plan_id: 'pro' } },
+				}),
+			),
+		).toEqual(['pro']);
+	});
+
+	it('finds no plan for a price that names none', async () => {
+		expect(await planIdsFor(priceFor('x', { metadata: {}, lookup_key: null }))).toEqual(
+			[],
+		);
+	});
+});
+
+describe('subscription state in the org json', () => {
+	function authWith(json: string | null) {
+		const org = { plan: 0, json };
+		return {
+			org,
+			updateOrg: vi.fn((_id: string, data: { plan?: number; json?: string }) => {
+				if (data.plan !== undefined) org.plan = data.plan;
+				if (data.json !== undefined) org.json = data.json;
+			}),
+			getOrg: vi.fn(async () => ({ ...org })),
+		};
+	}
+
+	function sync(auth: ReturnType<typeof authWith>) {
+		return syncSubscription({ config, customer_id: 'cus_1', org_id: 'org_1', auth });
+	}
+
+	it('stores the state and the customer id, keeping the other keys', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
+		const auth = authWith(JSON.stringify({ theme: 'dark' }));
+
+		const state = await sync(auth);
+
+		expect(auth.updateOrg).toHaveBeenCalledTimes(1);
+		expect(auth.updateOrg.mock.calls[0][1]).toMatchObject({ plan: 0b11 });
+		expect(JSON.parse(auth.org.json ?? '{}')).toEqual({
+			theme: 'dark',
+			customer_id: 'cus_1',
+			[SUBSCRIPTION_JSON_KEY]: state,
+		});
+	});
+
+	it('keeps a customer id that is already there', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
+		const auth = authWith(JSON.stringify({ customer_id: 'cus_first' }));
+
+		await sync(auth);
+
+		expect(JSON.parse(auth.org.json ?? '{}')).toMatchObject({ customer_id: 'cus_first' });
+	});
+
+	it('updates the stored state when it changes, and stores null once none is left', async () => {
+		const auth = authWith(null);
+		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
+		await sync(auth);
+
+		stripe_mock.subscriptions.list.mockResolvedValue(
+			listPage([makeSub({ cancel_at_period_end: true, cancel_at: 2000 })]),
+		);
+		await sync(auth);
+		expect(JSON.parse(auth.org.json ?? '{}')[SUBSCRIPTION_JSON_KEY]).toMatchObject({
+			cancel_at_period_end: true,
+		});
+
+		stripe_mock.subscriptions.list.mockResolvedValue(listPage([]));
+		await sync(auth);
+		expect(JSON.parse(auth.org.json ?? '{}')[SUBSCRIPTION_JSON_KEY]).toBeNull();
+		expect(auth.org.plan).toBe(0);
+	});
+
+	it('leaves json it cannot parse alone', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
+		const auth = authWith('not json');
+
+		await sync(auth);
+
+		expect(auth.updateOrg).toHaveBeenCalledWith('org_1', { plan: 0b11 });
+		expect(auth.org.json).toBe('not json');
+	});
+
+	it('stores nothing without a getOrg to merge with', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
+		const updateOrg = vi.fn();
+
+		await syncSubscription({
+			config,
+			customer_id: 'cus_1',
+			org_id: 'org_1',
+			auth: { updateOrg },
+		});
+
+		expect(updateOrg).toHaveBeenCalledWith('org_1', { plan: 0b11 });
+	});
+});
+
+describe('Stripe expansion depth', () => {
+	// Stripe refuses an expand path deeper than 4 levels (`data.` counts as one)
+	// with `property_expansion_max_depth`, which failed every subscription sync
+	const MAX_EXPAND_DEPTH = 4;
+
+	it('the subscription list expands at most 4 levels', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue(listPage([makeSub()]));
+		await fetchSubscriptionState(config, 'cus_1');
+
+		const paths = stripe_mock.subscriptions.list.mock.calls.flatMap(
+			(args: unknown[]) => (args[0] as { expand?: string[] }).expand ?? [],
+		);
+		expect(paths.length).toBeGreaterThan(0);
+		for (const path of paths) {
+			expect(path.split('.').length, path).toBeLessThanOrEqual(MAX_EXPAND_DEPTH);
+		}
+	});
+
+	it('no Stripe call in the package expands more than 4 levels', async () => {
+		const { readdir, readFile } = await import('node:fs/promises');
+		const { join } = await import('node:path');
+		const src = join(import.meta.dirname, '..');
+		const files = (await readdir(src, { recursive: true })).filter(
+			(file) => /\.(ts|svelte)$/.test(file) && !file.endsWith('.test.ts'),
+		);
+
+		const paths: string[] = [];
+		for (const file of files) {
+			const code = await readFile(join(src, file), 'utf8');
+			for (const [, list] of code.matchAll(/expand:\s*\[([^\]]*)\]/g)) {
+				for (const [, path] of list.matchAll(/['"`]([^'"`]+)['"`]/g)) paths.push(path);
+			}
+		}
+		expect(paths.length).toBeGreaterThan(0);
+		for (const path of paths) {
+			expect(path.split('.').length, path).toBeLessThanOrEqual(MAX_EXPAND_DEPTH);
+		}
 	});
 });

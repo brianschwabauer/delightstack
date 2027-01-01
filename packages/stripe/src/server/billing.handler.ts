@@ -55,6 +55,7 @@ export interface BillingHandleOptions<Config extends BillingConfig = BillingConf
  * - POST   /api/billing/webhook              Stripe webhook endpoint
  * - GET    /api/billing/subscription          Get current subscription
  * - POST   /api/billing/subscription          Create/update subscription
+ * - PATCH  /api/billing/subscription          Schedule or undo a cancel at period end
  * - DELETE  /api/billing/subscription          Cancel subscription
  * - GET    /api/billing/invoice               List invoices
  * - GET    /api/billing/payment-method        List payment methods

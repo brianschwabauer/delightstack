@@ -290,6 +290,8 @@ function routeAction(route_path: string, method: string): BillingAction | null {
 			return 'read_subscription';
 		case 'POST /subscription':
 			return 'change_subscription';
+		case 'PATCH /subscription':
+			return 'update_subscription';
 		case 'DELETE /subscription':
 			return 'cancel_subscription';
 		case 'GET /invoice':
@@ -525,6 +527,50 @@ export async function handleBillingRoute(
 				{ event, known: { id: changed.id, status: changed.status } },
 			);
 
+			return jsonResponse({ subscription: state });
+		}
+
+		case 'PATCH /subscription': {
+			const body = await parseBody(event.request);
+			if (typeof body.cancel_at_period_end !== 'boolean') {
+				throw DelightError.badRequest('cancel_at_period_end must be true or false');
+			}
+			const cancel_at_period_end = body.cancel_at_period_end;
+
+			const customer_id = await resolveCustomerIdAsync(event, config);
+			if (!customer_id) throw DelightError.notFound('No subscription to change');
+
+			const subs = await stripeCall(() =>
+				stripe.subscriptions.list({
+					customer: customer_id,
+					status: 'all',
+					limit: 100,
+				}),
+			);
+			const live = (['active', 'trialing', 'past_due'] as const)
+				.map((status) => subs.data.find((s) => s.status === status))
+				.find((s) => s !== undefined);
+			if (!live) throw DelightError.notFound('No subscription to change');
+
+			const changed =
+				live.cancel_at_period_end === cancel_at_period_end
+					? live
+					: await stripeCall(() =>
+							stripe.subscriptions.update(live.id, { cancel_at_period_end }),
+						);
+
+			const state = await syncAndNotify(
+				{
+					config,
+					customer_id,
+					org_id: getOrgId(event, config),
+					user_id: getUserId(event),
+					auth: ctx.getAuthServer?.(event),
+					ws: ctx.getWebsocket?.(event),
+					setOrgState: getSetOrgState(event, config),
+				},
+				{ event, known: { id: changed.id, status: changed.status } },
+			);
 			return jsonResponse({ subscription: state });
 		}
 

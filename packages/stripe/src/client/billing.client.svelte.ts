@@ -225,6 +225,20 @@ export class BillingClient {
 			});
 		},
 
+		/**
+		 * Schedule a cancel at the period's end (`true`), or undo one that is
+		 * pending (`false`).
+		 */
+		setCancelAtPeriodEnd: async (
+			cancel_at_period_end: boolean,
+		): Promise<SubscriptionState | null> => {
+			const result = await this.patch<{
+				subscription: SubscriptionState | null;
+			}>('/subscription', { cancel_at_period_end });
+			this.#subscription = result.subscription;
+			return result.subscription;
+		},
+
 		/** Refresh subscription state from the server */
 		refreshSubscription: async (): Promise<SubscriptionState | null> => {
 			const result = await this.get<{

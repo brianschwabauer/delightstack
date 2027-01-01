@@ -24,7 +24,7 @@ pnpm add @delightstack/stripe
 ## Who can change billing
 
 Every billing route except the webhook needs a signed-in session. In org scope, routes that change
-billing state (`change_subscription`, `cancel_subscription`, `add_payment_method`,
+billing state (`change_subscription`, `update_subscription`, `cancel_subscription`, `add_payment_method`,
 `set_default_payment_method`, `remove_payment_method`, `create_portal_session`,
 `create_checkout_session`, `sync`) return 403 when `locals.is_org_admin` is `false`. Read-only
 routes (`read_subscription`, `list_invoices`, `list_payment_methods`, `list_plans`, `read_config`)
@@ -143,20 +143,55 @@ Set `webhook_secret` to the endpoint's signing secret from the Stripe dashboard.
 registered on the first signed webhook, and each isolate keeps the secret it got. Signatures are
 checked with `constructEventAsync` and Web Crypto, which is what Cloudflare Workers supports.
 
+## Cancel at the period's end
+
+`PATCH /subscription` with `{ "cancel_at_period_end": true }` schedules the customer's active,
+trialing or past_due subscription to end when its period does; `false` undoes a cancel that is
+pending. The subscription is re-synced and the answer is `{ subscription }`, the new state. It is
+400 when `cancel_at_period_end` isn't a boolean and 404 when the customer has no such
+subscription. Its action name is `update_subscription`, under the same admin rule as
+`cancel_subscription`. On the client: `billing.api.setCancelAtPeriodEnd(true | false)`.
+
+`DELETE /subscription` still cancels right away, or with `{ "cancel_at_period_end": true }` at the
+period's end.
+
+## Subscription state
+
+`GET /subscription`, the client's `subscription`, the `PATCH` and `POST /subscription` answers and
+the stored copy below share one shape, `SubscriptionState`:
+
+| Field | |
+| --- | --- |
+| `subscription_id`, `status` | The customer's most relevant subscription (active > trialing > past_due > canceled) |
+| `plan_ids`, `entitlements` | The plans its prices belong to, and what they grant |
+| `current_period_start`, `current_period_end` | Milliseconds |
+| `cancel_at_period_end` | It ends at `current_period_end` instead of renewing |
+| `amount`, `currency`, `interval` | The plan's price: smallest currency unit (cents), lowercase code, `month` / `year` / `week` / `day` |
+| `cancel_at`, `canceled_at`, `trial_start`, `trial_end` | Milliseconds, when set |
+
+A price belongs to the plan named by its `plan_id` metadata (the product sync writes it on every
+price it creates), else to the plan with its lookup key.
+
+Every sync also stores the state in the org's `json` under `billing_subscription`
+(`SUBSCRIPTION_JSON_KEY` from `@delightstack/stripe/server`), or `null` once the customer has none,
+along with the Stripe `customer_id` when the json has none yet. An app can show the subscription
+from the auth DB without a Stripe call. Other keys in the json are kept. This needs an auth RPC
+with `getOrg`; without one nothing is stored.
+
 ## Plan bits
 
 A subscription sync writes the org's `plan` integer through the auth RPC. The package owns only
 the bits of entitlements some configured plan grants (each plan's `entitlements`, at their index
 in `config.entitlements`). It reads the org with `getOrg`, sets or clears those bits, and leaves
-every other bit as it was, so app-owned flags in `plan` survive. Nothing is written when the value
-would not change. Pass an auth RPC with `getOrg` (the `@delightstack/auth` server has it); without
-one the sync replaces the whole integer.
+every other bit as it was, so app-owned flags in `plan` survive. The plan bits and the stored
+state go in one write, and nothing is written when neither would change. Pass an auth RPC with
+`getOrg` (the `@delightstack/auth` server has it); without one the sync replaces the whole integer.
 
 ## `onSubscriptionChange`
 
 The hook runs every time the package re-syncs a customer: the `customer.subscription.*` and
 subscription-mode `checkout.session.completed` webhooks, and the `POST /subscription`,
-`DELETE /subscription` and `POST /sync` routes. When the customer has no active, trialing,
+`PATCH /subscription`, `DELETE /subscription` and `POST /sync` routes. When the customer has no active, trialing,
 past_due or canceled subscription but has another one (`incomplete`, `unpaid`, `paused`, ...), the
 hook gets that subscription's real status with `plan_id: null` and no entitlements. It does not
 run for a customer with no subscription at all.

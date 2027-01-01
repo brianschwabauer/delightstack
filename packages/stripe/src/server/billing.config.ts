@@ -123,6 +123,8 @@ export type BillingAction =
 	| 'change_subscription'
 	/** DELETE /subscription */
 	| 'cancel_subscription'
+	/** PATCH /subscription — schedule or undo a cancel at the period's end */
+	| 'update_subscription'
 	/** GET /invoice */
 	| 'list_invoices'
 	/** GET /payment-method */
@@ -316,7 +318,7 @@ export interface BillingConfig<E extends string = string> {
 		 * Called every time the package re-syncs a customer's subscription
 		 * state: the `customer.subscription.*` and subscription-mode
 		 * `checkout.session.completed` webhooks, and the POST /subscription,
-		 * DELETE /subscription and POST /sync routes.
+		 * PATCH /subscription, DELETE /subscription and POST /sync routes.
 		 *
 		 * Describes the customer's most relevant subscription (active > trialing
 		 * > past_due > canceled). When none of those exist but another

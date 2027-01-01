@@ -463,6 +463,123 @@ describe('DELETE /subscription', () => {
 	});
 });
 
+describe('PATCH /subscription', () => {
+	function sub(status: string, cancel_at_period_end: boolean) {
+		return {
+			id: `sub_${status}`,
+			status,
+			items: {
+				data: [
+					{
+						price: {
+							metadata: { plan_id: 'pro' },
+							unit_amount: 999,
+							currency: 'usd',
+							recurring: { interval: 'month' },
+							product: 'prod_pro',
+						},
+					},
+				],
+			},
+			current_period_start: 1000,
+			current_period_end: 2000,
+			cancel_at_period_end,
+			cancel_at: cancel_at_period_end ? 2000 : null,
+			canceled_at: null,
+			trial_start: null,
+			trial_end: null,
+		};
+	}
+
+	function patch(body: unknown, locals = baseLocals()) {
+		const event = makeEvent({ method: 'PATCH', path: '/subscription', body, locals });
+		return handleBillingRoute(event, config, '/subscription', 'PATCH', {});
+	}
+
+	it('undoes a pending cancel and answers the synced state', async () => {
+		let pending = true;
+		stripe_mock.subscriptions.list.mockImplementation(() =>
+			Promise.resolve({
+				data: [sub('canceled', false), sub('active', pending)],
+				has_more: false,
+			}),
+		);
+		stripe_mock.subscriptions.update.mockImplementation(
+			(id: string, params: { cancel_at_period_end: boolean }) => {
+				pending = params.cancel_at_period_end;
+				return Promise.resolve({ id, status: 'active' });
+			},
+		);
+
+		const response = await patch({ cancel_at_period_end: false });
+
+		expect(response.status).toBe(200);
+		expect(stripe_mock.subscriptions.update).toHaveBeenCalledWith('sub_active', {
+			cancel_at_period_end: false,
+		});
+		const data = (await response.json()) as {
+			subscription: { subscription_id: string; cancel_at_period_end: boolean };
+		};
+		expect(data.subscription).toMatchObject({
+			subscription_id: 'sub_active',
+			cancel_at_period_end: false,
+		});
+	});
+
+	it('schedules a cancel on a past_due subscription', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({
+			data: [sub('past_due', false)],
+			has_more: false,
+		});
+		stripe_mock.subscriptions.update.mockResolvedValue({
+			id: 'sub_past_due',
+			status: 'past_due',
+		});
+
+		await patch({ cancel_at_period_end: true });
+
+		expect(stripe_mock.subscriptions.update).toHaveBeenCalledWith('sub_past_due', {
+			cancel_at_period_end: true,
+		});
+	});
+
+	it('does not call Stripe to set what is already set', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({
+			data: [sub('active', true)],
+			has_more: false,
+		});
+
+		const response = await patch({ cancel_at_period_end: true });
+
+		expect(response.status).toBe(200);
+		expect(stripe_mock.subscriptions.update).not.toHaveBeenCalled();
+	});
+
+	for (const body of [
+		{},
+		{ cancel_at_period_end: 'false' },
+		{ cancel_at_period_end: 1 },
+	]) {
+		it(`rejects ${JSON.stringify(body)}`, async () => {
+			const error = await patch(body).catch((e: unknown) => e);
+			expect(error).toMatchObject({ status: 400 });
+			expect(stripe_mock.subscriptions.list).not.toHaveBeenCalled();
+		});
+	}
+
+	it('answers 404 when no subscription can change', async () => {
+		stripe_mock.subscriptions.list.mockResolvedValue({
+			data: [sub('canceled', false), sub('incomplete', false)],
+			has_more: false,
+		});
+
+		const error = await patch({ cancel_at_period_end: false }).catch((e: unknown) => e);
+
+		expect(error).toMatchObject({ status: 404 });
+		expect(stripe_mock.subscriptions.update).not.toHaveBeenCalled();
+	});
+});
+
 describe('POST /sync', () => {
 	function sub(status: string) {
 		return {
@@ -903,6 +1020,7 @@ describe('cached customer_id verification', () => {
 describe('route authorization', () => {
 	const STATE_CHANGING: [string, string, unknown?][] = [
 		['POST', '/subscription', { plan_id: 'pro' }],
+		['PATCH', '/subscription', { cancel_at_period_end: false }],
 		['DELETE', '/subscription'],
 		['POST', '/payment-method', {}],
 		['PATCH', '/payment-method/pm_1', {}],

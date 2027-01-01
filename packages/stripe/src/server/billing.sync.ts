@@ -23,6 +23,14 @@ export interface SyncContext {
 	setOrgState?: (updates: Record<string, unknown>) => void;
 }
 
+/**
+ * The org `json` key a sync keeps the customer's subscription state under (a
+ * `SubscriptionState`, or null once it has none), so an app can show it from the
+ * auth DB without asking Stripe. Written through `AuthServerRpc.updateOrg`, only
+ * when `getOrg` is there to merge with.
+ */
+export const SUBSCRIPTION_JSON_KEY = 'billing_subscription';
+
 /** Max pages fetched when listing a customer's subscriptions (100 per page) */
 const MAX_SUBSCRIPTION_PAGES = 10;
 
@@ -50,7 +58,9 @@ async function listAllSubscriptions(
 				status: 'all',
 				limit: 100,
 				...(starting_after ? { starting_after } : {}),
-				expand: ['data.items.data.price.product'],
+				// Stripe expands at most 4 levels, and `data.` is one of them: the
+				// plan id is read off the price, never the product
+				expand: ['data.items.data.price'],
 			}),
 		);
 		all.push(...result.data);
@@ -75,15 +85,16 @@ function computeState(
 	const subscription = sorted[0] ?? null;
 	if (!subscription) return null;
 
-	// Extract plan IDs and entitlements from the subscription's products
+	// Extract plan IDs and entitlements from the subscription's prices
 	const plan_ids: string[] = [];
 	const granted_entitlements: string[] = [];
+	let plan_price: Stripe.Price | undefined;
 
 	for (const item of subscription.items.data) {
-		const product = item.price.product as Stripe.Product;
-		const plan_id = product.metadata?.plan_id;
+		const plan_id = planIdOf(config, item.price);
 		if (plan_id) {
 			plan_ids.push(plan_id);
+			plan_price ??= item.price;
 			// Find the matching plan definition
 			const plan_def = config.plans?.find((p) => p.id === plan_id);
 			if (plan_def?.entitlements) {
@@ -91,6 +102,7 @@ function computeState(
 			}
 		}
 	}
+	const price = plan_price ?? subscription.items.data[0]?.price;
 
 	return {
 		subscription_id: subscription.id,
@@ -99,11 +111,36 @@ function computeState(
 		entitlements: [...new Set(granted_entitlements)],
 		current_period_start: subscription.current_period_start * 1000,
 		current_period_end: subscription.current_period_end * 1000,
+		cancel_at_period_end: subscription.cancel_at_period_end === true,
+		amount: price?.unit_amount ?? 0,
+		currency: price?.currency ?? 'usd',
+		...(price?.recurring?.interval ? { interval: price.recurring.interval } : {}),
 		cancel_at: subscription.cancel_at ? subscription.cancel_at * 1000 : undefined,
 		canceled_at: subscription.canceled_at ? subscription.canceled_at * 1000 : undefined,
 		trial_start: subscription.trial_start ? subscription.trial_start * 1000 : undefined,
 		trial_end: subscription.trial_end ? subscription.trial_end * 1000 : undefined,
 	};
+}
+
+/**
+ * The plan a subscription item's price belongs to: the `plan_id` the product sync
+ * writes on every price it creates, else the plan with the price's lookup key
+ * (a price made outside the sync), else an expanded product's `plan_id`.
+ */
+function planIdOf(
+	config: ResolvedBillingConfig,
+	price: Stripe.Price,
+): string | undefined {
+	if (price.metadata?.plan_id) return price.metadata.plan_id;
+	const by_lookup_key = price.lookup_key
+		? config.plans?.find((p) => p.lookup_key === price.lookup_key)?.id
+		: undefined;
+	if (by_lookup_key) return by_lookup_key;
+	const product = price.product;
+	if (product && typeof product === 'object' && !product.deleted) {
+		return product.metadata?.plan_id || undefined;
+	}
+	return undefined;
 }
 
 /** Whether a subscription state grants its plans/entitlements */
@@ -154,8 +191,8 @@ async function runSync(ctx: SyncContext): Promise<SyncResult> {
 	const subscriptions = await listAllSubscriptions(ctx.config, ctx.customer_id);
 	const state = computeState(ctx.config, subscriptions);
 
-	// Update auth entitlements (cleared unless active/trialing)
-	await updateEntitlements(ctx, isStateActive(state) ? state.entitlements : []);
+	// Update auth entitlements (cleared unless active/trialing) and the stored state
+	await updateOrg(ctx, isStateActive(state) ? state.entitlements : [], state);
 
 	// Cache active plan ids in org_state so requirePlan() guards work
 	ctx.setOrgState?.({ billing_plan_ids: activePlanIds(state) });
@@ -248,18 +285,19 @@ export function ownedEntitlementBits(config: ResolvedBillingConfig): number {
 
 /**
  * Sets the org's owned plan bits to the granted entitlements, leaving every
- * other bit as it was. Skips the write when nothing would change.
+ * other bit as it was, and stores the subscription state in the org's `json`
+ * under SUBSCRIPTION_JSON_KEY (with the customer id, when it has none). One
+ * read, and one write only when something would change.
  */
-async function updateEntitlements(
+async function updateOrg(
 	ctx: SyncContext,
 	entitlement_names: string[],
+	state: SubscriptionState | null,
 ): Promise<void> {
-	if (!ctx.auth || !ctx.org_id || !ctx.config.entitlements?.length) return;
+	if (!ctx.auth || !ctx.org_id) return;
 
-	const owned = ownedEntitlementBits(ctx.config);
-	if (!owned) return;
-
-	const entitlements_array = ctx.config.entitlements;
+	const owned = ctx.config.entitlements?.length ? ownedEntitlementBits(ctx.config) : 0;
+	const entitlements_array = ctx.config.entitlements ?? [];
 	let granted = 0;
 	for (const name of entitlement_names) {
 		const bit = entitlements_array.indexOf(name);
@@ -267,18 +305,55 @@ async function updateEntitlements(
 	}
 	granted &= owned;
 
-	// Without a read there is no current value to preserve (see AuthServerRpc.getOrg)
+	// Without a read there is no current value to preserve (see AuthServerRpc.getOrg),
+	// and no json to merge the state into
 	if (!ctx.auth.getOrg) {
-		await ctx.auth.updateOrg(ctx.org_id, { plan: granted });
+		if (owned) await ctx.auth.updateOrg(ctx.org_id, { plan: granted });
 		return;
 	}
 
 	const org = await ctx.auth.getOrg(ctx.org_id);
-	const current = (org?.plan ?? 0) | 0;
-	const next = (current & ~owned) | granted;
-	if (next === current) return;
+	const update: { plan?: number; json?: string } = {};
+	if (owned) {
+		const current = (org?.plan ?? 0) | 0;
+		const next = (current & ~owned) | granted;
+		if (next !== current) update.plan = next;
+	}
+	const json = jsonWithState(org?.json, state, ctx.customer_id);
+	if (json !== undefined) update.json = json;
+	if (update.plan === undefined && update.json === undefined) return;
 
-	await ctx.auth.updateOrg(ctx.org_id, { plan: next });
+	await ctx.auth.updateOrg(ctx.org_id, update);
+}
+
+/**
+ * The org json with the subscription state stored in it, or undefined when
+ * nothing would change. Unparseable json is left alone rather than replaced.
+ */
+function jsonWithState(
+	existing_json: string | null | undefined,
+	state: SubscriptionState | null,
+	customer_id: string,
+): string | undefined {
+	let existing: Record<string, unknown> = {};
+	if (existing_json) {
+		try {
+			const parsed = JSON.parse(existing_json) as unknown;
+			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+				return undefined;
+			existing = parsed as Record<string, unknown>;
+		} catch {
+			return undefined;
+		}
+	}
+	const same_state =
+		JSON.stringify(existing[SUBSCRIPTION_JSON_KEY] ?? null) === JSON.stringify(state);
+	if (same_state && existing.customer_id) return undefined;
+	return JSON.stringify({
+		...existing,
+		customer_id: existing.customer_id ?? customer_id,
+		[SUBSCRIPTION_JSON_KEY]: state,
+	});
 }
 
 /** Broadcast subscription change via WebSocket */

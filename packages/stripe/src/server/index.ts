@@ -19,6 +19,7 @@ export { createBillingHandle, type BillingHandleOptions } from './billing.handle
 export {
 	syncSubscription,
 	fetchSubscriptionState,
+	SUBSCRIPTION_JSON_KEY,
 	type SyncContext,
 } from './billing.sync.js';
 export { syncProducts, syncMeters, syncAll } from './billing.products.js';
