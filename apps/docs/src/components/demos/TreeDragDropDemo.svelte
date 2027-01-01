@@ -26,49 +26,40 @@
 	let expanded = $state(['documents', 'images']);
 	let lastDrop = $state('');
 
-	/** `nodes` without the node `id`, and that node */
-	function take(nodes, id) {
-		let taken;
-		const rest = nodes.flatMap((n) => {
-			if (n.id === id) {
-				taken = n;
-				return [];
-			}
-			if (!n.children) return [n];
-			const [children, found] = take(n.children, id);
-			taken ??= found;
-			return [{ ...n, children }];
-		});
-		return [rest, taken];
+	/** `nodes` without the ones in `ids` */
+	function without(nodes, ids) {
+		return nodes
+			.filter((n) => !ids.includes(n.id))
+			.map((n) => (n.children ? { ...n, children: without(n.children, ids) } : n));
 	}
 
-	/** `nodes` with `node` put before, after or inside the node `target_id` */
-	function put(nodes, node, target_id, position) {
+	/** `nodes` with `moved` put before, after or inside the node `target_id` */
+	function put(nodes, moved, target_id, position) {
 		return nodes.flatMap((n) => {
 			if (n.id === target_id) {
-				if (position === 'before') return [node, n];
-				if (position === 'after') return [n, node];
-				return [{ ...n, children: [...(n.children ?? []), node] }];
+				if (position === 'before') return [...moved, n];
+				if (position === 'after') return [n, ...moved];
+				return [{ ...n, children: [...(n.children ?? []), ...moved] }];
 			}
 			return n.children
-				? [{ ...n, children: put(n.children, node, target_id, position) }]
+				? [{ ...n, children: put(n.children, moved, target_id, position) }]
 				: [n];
 		});
 	}
 
-	// The tree reports the drop; the app moves the node in its data.
-	function handleDrop({ node, target, position }) {
-		const [rest, moved] = take(data, node.id);
-		if (!moved) return;
-		data = put(rest, moved, target.id, position);
+	// The tree reports the drop; the app moves the nodes in its data.
+	function handleDrop({ nodes, target, position }) {
+		const ids = nodes.map((n) => n.id);
+		data = put(without(data, ids), nodes, target.id, position);
 		if (position === 'inside' && !expanded.includes(target.id)) {
 			expanded = [...expanded, target.id];
 		}
-		lastDrop = `Moved "${node.label}" ${position} "${target.label}"`;
+		const what = nodes.length === 1 ? `"${nodes[0].label}"` : `${nodes.length} items`;
+		lastDrop = `Moved ${what} ${position} "${target.label}"`;
 	}
 </script>
 
-<Tree {data} bind:expanded draggable ondrop={handleDrop} />
+<Tree {data} bind:expanded selectable multi_select draggable ondrop={handleDrop} />
 
 {#if lastDrop}
 	<p style="margin-top: 0.5rem; font-size: 0.875rem; opacity: 0.7;">

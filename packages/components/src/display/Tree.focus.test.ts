@@ -91,24 +91,3 @@ describe('Tree keys from a focused chevron', () => {
 		expect(selected('a')).toBe('false');
 	});
 });
-
-describe('Tree drag and drop', () => {
-	it('clears the drop marker when the drag leaves the row', () => {
-		const tree = mountTree({ draggable: true });
-		const item = (id: string) =>
-			tree.querySelector<HTMLElement>(`[data-node-id="${id}"]`)!;
-		row(tree, 'a').dispatchEvent(new Event('dragstart', { bubbles: true }));
-		row(tree, 'b').dispatchEvent(
-			new Event('dragover', { bubbles: true, cancelable: true }),
-		);
-		flushSync();
-		const marked = () =>
-			['drop-before', 'drop-after', 'drop-inside'].some((c) =>
-				item('b').classList.contains(c),
-			);
-		expect(marked()).toBe(true);
-		row(tree, 'b').dispatchEvent(new Event('dragleave', { bubbles: true }));
-		flushSync();
-		expect(marked()).toBe(false);
-	});
-});

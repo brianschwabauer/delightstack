@@ -176,17 +176,32 @@ ${'  '}let searchTerm = $state('');
 
 ### Drag-and-Drop
 
-Enable drag-and-drop reordering between nodes.
+Drag a row to move its node. A mouse picks it up by moving it, a finger by holding it. The
+other rows make room, and it settles into place when it's dropped.
+
+- Rest on the middle of a node that takes children to go inside it. A closed one opens after a
+  moment.
+- Where a branch ends, pull sideways to choose the level: in the branch, or after it.
+- With `multi_select`, dragging a selected row moves everything selected.
+- Escape, or letting go beside the tree, puts the row back.
+
+The tree doesn't change your data. `ondrop` says where the nodes go, and you move them. The place
+can be one the nodes come from, so take them out before you put them in.
 
 <ComponentPreview code={`<Tree
 ${'  '}data={fileTree}
 ${'  '}draggable
-${'  '}ondrop={({ node, target, position }) => {
-${'  '}${'  '}updateTree(node, target, position);
+${'  '}ondrop={({ nodes, target, position }) => {
+${'  '}${'  '}moveNodes(nodes, target, position);
 ${'  '}}}
 />`}>
   <TreeDragDropDemo client:load />
 </ComponentPreview>
+
+`draggable="siblings"` keeps a node in its own list, for a tree whose order can change but whose
+nesting can't. A node moves with everything in it.
+
+For a list of your own rows, `RowDrag` and `RowDragLayer` are the same drag without the tree.
 
 ### Lazy Loading
 
@@ -248,7 +263,7 @@ Use `dense` for compact node spacing or `comfortable` for relaxed spacing. The d
 | `multi_select` | `boolean` | `false` | Allow multiple selection |
 | `checkboxes` | `boolean` | `false` | Show checkboxes for selection |
 | `show_lines` | `boolean` | `false` | Show connecting lines between nodes |
-| `draggable` | `boolean` | `false` | Enable drag-and-drop reordering |
+| `draggable` | `boolean \| 'siblings'` | `false` | Enable drag-and-drop reordering. `'siblings'` moves a node within its own list only |
 | `filter` | `string` | - | Search/filter term to highlight and filter matches |
 | `dense` | `boolean` | `false` | Compact node spacing |
 | `comfortable` | `boolean` | `false` | Relaxed node spacing |
@@ -266,7 +281,7 @@ Use `dense` for compact node spacing or `comfortable` for relaxed spacing. The d
 |-------|--------|-------------|
 | `onselect` | `{ node: TreeNode, selected: string[] }` | Selection changed |
 | `onexpand` | `{ node: TreeNode, expanded: boolean }` | Node expanded or collapsed |
-| `ondrop` | `{ node: TreeNode, target: TreeNode, position: 'before' \| 'after' \| 'inside' }` | Node dropped after drag |
+| `ondrop` | `{ node: TreeNode, nodes: TreeNode[], target: TreeNode, position: 'before' \| 'after' \| 'inside' }` | Node dropped in a new place. `nodes` is every node that moves, in order |
 
 ## Types
 

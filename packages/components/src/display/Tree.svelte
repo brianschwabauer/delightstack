@@ -43,6 +43,8 @@
 <script lang="ts">
 	import { flushSync, setContext, tick, untrack, type Snippet } from 'svelte';
 	import { ripple, tooltip } from '@delightstack/utilities';
+	import RowDragLayer from './RowDragLayer.svelte';
+	import { RowDrag, type DragRow, type DropSpot } from './row-drag.svelte.js';
 	import {
 		applySelection,
 		clearSelection,
@@ -88,8 +90,11 @@
 		/** Show connecting lines between siblings */
 		show_lines = false,
 
-		/** Enable drag-and-drop reordering */
-		draggable = false,
+		/**
+		 * Enable drag-and-drop reordering: between any two rows, or into a node that takes children.
+		 * `'siblings'` moves a node within its own list only, along with all it holds.
+		 */
+		draggable = false as boolean | 'siblings',
 
 		/** Search/filter term */
 		filter = undefined as string | undefined,
@@ -131,10 +136,14 @@
 			| ((detail: { node: TreeNode; expanded: boolean }) => void)
 			| undefined,
 
-		/** Called when a node is dropped onto a target */
+		/**
+		 * Called when a node is dropped in a new place: move it in your own data. `nodes` is every
+		 * node that moves, in order: with `multi_select`, the selected ones when `node` is selected.
+		 */
 		ondrop = undefined as
 			| ((detail: {
 					node: TreeNode;
+					nodes: TreeNode[];
 					target: TreeNode;
 					position: 'before' | 'after' | 'inside';
 			  }) => void)
@@ -493,7 +502,8 @@
 	function reconcileMounts(open: Set<string>) {
 		const next_mounted = new Set(mounted_ids);
 		const next_shown = new Set(shown_ids);
-		const reduced = prefersReducedMotion();
+		// A drag measures the rows, so a branch it opens is open at once
+		const reduced = prefersReducedMotion() || !!drag.state;
 		const fresh: string[] = [];
 
 		for (const node_id of open) {
@@ -1099,99 +1109,91 @@
 	/*  Drag-and-drop                                                     */
 	/* ------------------------------------------------------------------ */
 
-	let drag_node_id = $state<string | null>(null);
-	let drop_target_id = $state<string | null>(null);
-	let drop_position = $state<'before' | 'after' | 'inside'>('inside');
+	/** Pressing one of these types, picks or clicks; it doesn't drag the row */
+	const CONTROLS =
+		'input, textarea, select, button, a[href], [contenteditable]:not([contenteditable="false"]), [data-no-drag]';
 
-	function handleDragStart(e: DragEvent, node: TreeNode) {
-		if (!draggable || node.disabled) {
-			e.preventDefault();
-			return;
-		}
-		e.stopPropagation();
-		drag_node_id = node.id;
-		if (e.dataTransfer) {
-			e.dataTransfer.effectAllowed = 'move';
-			e.dataTransfer.setData('text/plain', node.id);
-		}
+	function dragRows(nodes: TreeNode[], parent?: DragRow): DragRow[] {
+		return nodes.filter(isNodeVisible).flatMap((node) => {
+			const children = isExpanded(node.id) ? getVisibleChildren(node) : [];
+			const row: DragRow = {
+				id: node.id,
+				depth: parent ? parent.depth + 1 : 0,
+				parent: parent?.id,
+				group: !node.disabled && (node.allow_children ?? !!node.children),
+				open: children.length > 0,
+			};
+			return [row, ...dragRows(children, row)];
+		});
 	}
 
-	function handleDragOver(e: DragEvent, node: TreeNode) {
-		if (!draggable || !drag_node_id || drag_node_id === node.id) return;
-
-		// Prevent dropping onto a descendant
-		if (isDescendant(drag_node_id, node.id)) return;
-
-		e.preventDefault();
-		if (e.dataTransfer) {
-			e.dataTransfer.dropEffect = 'move';
-		}
-
-		drop_target_id = node.id;
-
-		// Determine drop position based on mouse position within the element
-		const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-		const y = e.clientY - rect.top;
-		const height = rect.height;
-		const threshold = height / 4;
-
-		const can_have_children =
-			node.allow_children !== undefined ? node.allow_children : !!node.children;
-
-		if (y < threshold) {
-			drop_position = 'before';
-		} else if (y > height - threshold) {
-			drop_position = 'after';
-		} else if (can_have_children) {
-			drop_position = 'inside';
-		} else {
-			// Can't drop inside a leaf — snap to nearest edge
-			drop_position = y < height / 2 ? 'before' : 'after';
-		}
+	function listOf(parent: TreeNode | null | undefined): string[] {
+		return (parent ? childrenOf(parent) : tree).map((node: TreeNode) => node.id);
 	}
 
-	function handleDragLeave(e: DragEvent) {
-		// Only clear if we're leaving the node element, not entering a child
-		const related = e.relatedTarget as HTMLElement | null;
-		const current = e.currentTarget as HTMLElement;
-		if (related && current.contains(related)) return;
-		if (drop_target_id) {
-			// The row sits inside the node's `li`, which carries the id
-			const leaving_node = current.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId;
-			if (leaving_node === drop_target_id) {
-				drop_target_id = null;
-			}
+	/**
+	 * The nodes a drag of `node_id` moves: the selected ones when it is one of them, without those
+	 * inside another (they come with it). `'siblings'` keeps to the ones in its own list.
+	 */
+	function draggedWith(node_id: string): string[] {
+		if (!multi_select || checkboxes || !selected.includes(node_id)) return [node_id];
+		if (draggable === 'siblings') {
+			return listOf(parent_map.get(node_id)).filter(
+				(id) => selected.includes(id) && !node_map.get(id)!.disabled,
+			);
 		}
+		const picked = getVisibleNodeOrder()
+			.map((id) => node_map.get(id)!)
+			.filter((node) => selected.includes(node.id) && !node.disabled);
+		const ids = new Set(picked.map((node) => node.id));
+		return picked
+			.filter((node) => !getAncestorIds(node).some((id) => ids.has(id)))
+			.map((node) => node.id);
 	}
 
-	function handleDrop(e: DragEvent, node: TreeNode) {
-		e.preventDefault();
-		if (!draggable || !drag_node_id || drag_node_id === node.id) return;
-		if (isDescendant(drag_node_id, node.id)) return;
+	/** Whether the nodes would be where they already are */
+	function staysPut(ids: string[], { target, position }: DropSpot): boolean {
+		const inside = position === 'inside';
+		const list = listOf(inside ? node_map.get(target) : parent_map.get(target));
+		const rest = list.filter((id) => !ids.includes(id));
+		const at = inside
+			? rest.length
+			: rest.indexOf(target) + (position === 'after' ? 1 : 0);
+		rest.splice(at, 0, ...ids);
+		return rest.length === list.length && rest.every((id, i) => id === list[i]);
+	}
 
-		const drag_node = node_map.get(drag_node_id);
-		if (drag_node) {
+	const drag = new RowDrag({
+		list: () => tree_element,
+		rows: () => dragRows(tree),
+		rowOf: (list, node_id) =>
+			list.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(node_id)}"] > .row`),
+		get siblings() {
+			return draggable === 'siblings';
+		},
+		along: draggedWith,
+		judge: (node_id) => {
+			const ids = draggedWith(node_id);
+			return (spot) => (staysPut(ids, spot) ? null : {});
+		},
+		open: (node_id) => expandNode(node_map.get(node_id)!),
+		drop: (node_id, { target, position }) => {
 			ondrop?.({
-				node: drag_node,
-				target: node,
-				position: drop_position,
+				node: node_map.get(node_id)!,
+				nodes: draggedWith(node_id).map((id) => node_map.get(id)!),
+				target: node_map.get(target)!,
+				position,
 			});
-		}
+			// The keys go on from the row that moved
+			if (tree_element?.contains(document.activeElement)) focused = node_id;
+		},
+	});
+	$effect(() => () => drag.cancel());
 
-		drag_node_id = null;
-		drop_target_id = null;
-	}
-
-	function handleDragEnd() {
-		drag_node_id = null;
-		drop_target_id = null;
-	}
-
-	function isDescendant(ancestor_id: string, node_id: string): boolean {
-		const ancestor = node_map.get(ancestor_id);
-		if (!ancestor) return false;
-		const descendants = getAllDescendantIds(ancestor);
-		return descendants.includes(node_id);
+	function handleRowPress(e: PointerEvent, node: TreeNode) {
+		if (!draggable || node.disabled) return;
+		if ((e.target as Element).closest(CONTROLS)) return;
+		drag.press(e, node.id);
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1291,7 +1293,8 @@
 		class:dense
 		class:comfortable
 		class:show-lines={show_lines}
-		class:dragging={drag_node_id !== null}
+		class:dragging={drag.state}
+		class:moving={drag.state?.moved}
 		class:pointer-focus={pointer_focus}
 		{id}
 		role="tree"
@@ -1299,6 +1302,7 @@
 		aria-multiselectable={multi_select || undefined}
 		tabindex="0"
 		bind:this={tree_element}
+		{@attach drag.holdScroll}
 		onkeydown={handleTreeKeyDown}
 		onpointerdown={() => {
 			keyboard_nav = false;
@@ -1322,6 +1326,11 @@
 		{#if is_filtering && !tree.some(isNodeVisible)}
 			<li role="none" class="no-matches">No matches</li>
 		{/if}
+		{#if draggable}
+			<li role="none" class="drag-layer">
+				<RowDragLayer {drag} indent="var(--_indent)" />
+			</li>
+		{/if}
 	</ul>
 {/if}
 
@@ -1334,7 +1343,6 @@
 		{@const is_selected = selected.includes(node.id)}
 		{@const is_focused = focused === node.id}
 		{@const check_state = checkboxes ? getCheckState(node) : null}
-		{@const is_drag_target = drop_target_id === node.id}
 		<li
 			role="treeitem"
 			aria-expanded={has_kids ? node_expanded : undefined}
@@ -1348,17 +1356,15 @@
 			class:selected={is_selected}
 			class:focused={is_focused && keyboard_nav}
 			class:disabled={node.disabled}
-			class:dragged={drag_node_id === node.id}
-			class:drop-before={is_drag_target && drop_position === 'before'}
-			class:drop-after={is_drag_target && drop_position === 'after'}
-			class:drop-inside={is_drag_target && drop_position === 'inside'}
-			style:--i={index}>
+			class:drop-inside={drag.state?.over === node.id}
+			style:--i={index}
+			style:--depth={level - 1}>
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<div
 				class="row"
-				class:adj-top={adj_top.has(node.id)}
-				class:adj-bottom={adj_bottom.has(node.id)}
-				style:padding-left="calc({level - 1} * var(--_indent))"
+				class:adj-top={!drag.state && adj_top.has(node.id)}
+				class:adj-bottom={!drag.state && adj_bottom.has(node.id)}
+				style:padding-left="calc(var(--depth) * var(--_indent))"
 				onpointerenter={(e) => {
 					// A tap would leave the row looking hovered until something else is touched
 					if (e.pointerType !== 'touch') hovered_id = node.id;
@@ -1374,18 +1380,7 @@
 				onpointerleave={() => {
 					if (hovered_id === node.id) hovered_id = null;
 				}}
-				draggable={draggable && !node.disabled ? 'true' : undefined}
-				ondragstart={(e) => handleDragStart(e, node)}
-				ondragover={(e) => {
-					e.stopPropagation();
-					handleDragOver(e, node);
-				}}
-				ondragleave={handleDragLeave}
-				ondrop={(e) => {
-					e.stopPropagation();
-					handleDrop(e, node);
-				}}
-				ondragend={handleDragEnd}
+				onpointerdowncapture={(e) => handleRowPress(e, node)}
 				onpointerdown={() => {
 					keyboard_nav = false;
 				}}
@@ -1598,6 +1593,8 @@
 		font-size: 0.875rem;
 		-webkit-user-select: none;
 		user-select: none;
+		/* The gap of a drag is placed from here */
+		position: relative;
 
 		/* Only surface the ring for keyboard (Tab) focus — :not(.pointer-focus)
 		   suppresses Chromium's modifier-held-click :focus-visible match so
@@ -2145,35 +2142,8 @@
 		}
 	}
 
-	/* ========== Drag-and-Drop Indicators ========== */
-	.node.dragged {
-		opacity: 0.4;
-	}
-
-	/* Both drop indicators share ::after (they're mutually exclusive states)
-	   because ::before holds the connecting-line L on last children */
-	.node.drop-before > .row::after,
-	.node.drop-after > .row::after {
-		content: '';
-		position: absolute;
-		left: 0;
-		right: 0;
-		height: 2px;
-		background: var(--color-action, #1976d2);
-		border-radius: 1px;
-		z-index: 1;
-	}
-
-	/* Drawn fully inside the row — straddling the boundary (top: -1px) lets
-	   group overflow clipping shave the bar to 1px on a group's edge rows */
-	.node.drop-before > .row::after {
-		top: 0;
-	}
-
-	.node.drop-after > .row::after {
-		bottom: 0;
-	}
-
+	/* ========== Drag-and-Drop ========== */
+	/* The node a drag goes into */
 	.node.drop-inside > .row {
 		outline: 2px solid var(--color-action, #1976d2);
 		outline-offset: -2px;
@@ -2188,12 +2158,34 @@
 		);
 	}
 
-	.tree.dragging {
-		cursor: grabbing;
+	/* The rows slide past a group's end, and light up only where the drag says */
+	.tree.moving .row {
+		pointer-events: none;
 	}
 
-	.tree.dragging .row {
-		cursor: grabbing;
+	.tree.dragging {
+		.children {
+			transition: none;
+		}
+
+		.children.show > :global(ul) {
+			overflow: visible;
+		}
+	}
+
+	/* The guides don't match the rows while those move; they fade back in when it's done */
+	.tree.show-lines.dragging .children > :global(ul) {
+		--_tree-rail: transparent !important;
+		transition: none;
+	}
+
+	/* The drag's grip takes the place of the arrow */
+	.drag-layer {
+		list-style: none;
+
+		.chevron {
+			visibility: hidden;
+		}
 	}
 
 	/* ========== Skeleton ========== */

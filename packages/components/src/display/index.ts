@@ -52,6 +52,17 @@ export { default as List } from './List.svelte';
 export { default as ListItem } from './ListItem.svelte';
 export { default as QR } from './QR.svelte';
 export {
+	RowDrag,
+	slideRows,
+	SETTLE_MS as ROW_SETTLE_MS,
+	type DragRow,
+	type DropOutcome,
+	type DropSpot,
+	type RowDragHost,
+	type RowDragState,
+} from './row-drag.svelte.js';
+export { default as RowDragLayer } from './RowDragLayer.svelte';
+export {
 	applySelection,
 	clearSelection,
 	EMPTY_SELECTION,
