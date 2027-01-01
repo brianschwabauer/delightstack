@@ -71,7 +71,13 @@ export interface FocusTrapOptions {
 	/** Called a tick after the trap comes down, once focus has gone back */
 	onPostDeactivate?: () => void;
 
-	/** Whether moving focus (in, around and back) leaves the scroll position alone. @default false */
+	/**
+	 * Whether moving focus (in, around and back) leaves the scroll position alone. By
+	 * default it does for the container itself and for focus going back (an opener in a
+	 * sticky bar would scroll the page to where the bar sits in the document), while an
+	 * element inside that takes focus is scrolled into view. `true` never scrolls,
+	 * `false` always lets the browser scroll.
+	 */
 	preventScroll?: boolean;
 }
 
@@ -204,7 +210,7 @@ function createTrap(el: HTMLElement, options: FocusTrapOptions | undefined): Tra
 
 	function tryFocus(node: HTMLElement | SVGElement | false) {
 		if (node === false || node === doc.activeElement) return;
-		node.focus({ preventScroll: !!options?.preventScroll });
+		node.focus({ preventScroll: options?.preventScroll ?? node === el });
 		last_focused = node;
 		// Text in a field the trap moves to is selected, ready to type over
 		if (node.localName === 'input') (node as HTMLInputElement).select();
@@ -321,10 +327,19 @@ function createTrap(el: HTMLElement, options: FocusTrapOptions | undefined): Tra
 
 	function listen() {
 		doc.addEventListener('focusin', onFocusIn, true);
-		doc.addEventListener('mousedown', onPointerDown, { capture: true, passive: false });
-		doc.addEventListener('touchstart', onPointerDown, { capture: true, passive: false });
+		doc.addEventListener('mousedown', onPointerDown, {
+			capture: true,
+			passive: false,
+		});
+		doc.addEventListener('touchstart', onPointerDown, {
+			capture: true,
+			passive: false,
+		});
 		doc.addEventListener('click', onClick, { capture: true, passive: false });
-		doc.addEventListener('keydown', onTabKey, { capture: true, passive: false });
+		doc.addEventListener('keydown', onTabKey, {
+			capture: true,
+			passive: false,
+		});
 		doc.addEventListener('keydown', onEscapeKey);
 		observer?.observe(el, { subtree: true, childList: true });
 	}
@@ -372,7 +387,7 @@ function createTrap(el: HTMLElement, options: FocusTrapOptions | undefined): Tra
 		const target = ended.find_return(pick);
 		if (!target || target === doc.activeElement) return;
 		const focus_options: FocusOptions & { focusVisible?: boolean } = {
-			preventScroll: !!options?.preventScroll,
+			preventScroll: options?.preventScroll ?? true,
 		};
 		if (ended.pointer) focus_options.focusVisible = false;
 		target.focus(focus_options);

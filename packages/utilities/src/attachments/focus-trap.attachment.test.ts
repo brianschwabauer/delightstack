@@ -344,14 +344,20 @@ describe('focusTrap', () => {
 		document.body.appendChild(outside);
 		const { detach } = attach(container());
 		await tick();
-		const blocked = new MouseEvent('click', { bubbles: true, cancelable: true });
+		const blocked = new MouseEvent('click', {
+			bubbles: true,
+			cancelable: true,
+		});
 		outside.dispatchEvent(blocked);
 		expect(blocked.defaultPrevented).toBe(true);
 		detach();
 
 		attach(container(), { allowOutsideClick: true });
 		await tick();
-		const allowed = new MouseEvent('click', { bubbles: true, cancelable: true });
+		const allowed = new MouseEvent('click', {
+			bubbles: true,
+			cancelable: true,
+		});
 		outside.dispatchEvent(allowed);
 		expect(allowed.defaultPrevented).toBe(false);
 	});
@@ -449,7 +455,10 @@ describe('focusTrap focus return', () => {
 		focus.mockClear();
 		cleanup?.();
 		await tick();
-		expect(focus).toHaveBeenCalledWith({ preventScroll: false, focusVisible: false });
+		expect(focus).toHaveBeenCalledWith({
+			preventScroll: true,
+			focusVisible: false,
+		});
 
 		document.getElementById('opener')!.focus();
 		cleanup = await openFrom('<button id="opener">Open</button>');
@@ -460,7 +469,7 @@ describe('focusTrap focus return', () => {
 		focus.mockClear();
 		cleanup?.();
 		await tick();
-		expect(focus).toHaveBeenCalledWith({ preventScroll: false });
+		expect(focus).toHaveBeenCalledWith({ preventScroll: true });
 	});
 
 	it('goes where setReturnFocus picks, and nowhere for false', async () => {
