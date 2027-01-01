@@ -170,8 +170,9 @@
 		/**
 		 * Called when a node is dropped in a new place: move it in your own data. `nodes` is every
 		 * node that moves, in order: with `multi_select`, the selected ones when `node` is selected.
+		 * For a `copy`, returning its ID lands the row on it; otherwise it lands on the first new row.
 		 */
-		ondrop = undefined as ((drop: TreeDrop) => void) | undefined,
+		ondrop = undefined as ((drop: TreeDrop) => unknown) | undefined,
 	} = $props();
 
 	/* ------------------------------------------------------------------ */
@@ -1261,9 +1262,11 @@
 		},
 		open: (node_id) => expandNode(node_map.get(node_id)!),
 		drop: (node_id, spot, copying) => {
-			ondrop?.(dropOf(node_id, draggedWith(node_id), spot, copying));
+			const returned = ondrop?.(dropOf(node_id, draggedWith(node_id), spot, copying));
+			const made = copying && typeof returned === 'string' ? returned : undefined;
 			// The keys go on from the row that moved
-			if (tree_element?.contains(document.activeElement)) focused = node_id;
+			if (tree_element?.contains(document.activeElement)) focused = made ?? node_id;
+			return made;
 		},
 	});
 	$effect(() => () => drag.cancel());

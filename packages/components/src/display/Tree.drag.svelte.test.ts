@@ -5,7 +5,7 @@
  * starts or finishes one. happy-dom has no layout, so the rows here are a column of 30px ones.
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import Tree, { type TreeDrop } from './Tree.svelte';
 
 const ROW = 30;
@@ -201,6 +201,28 @@ describe('Tree: Alt drops a copy', () => {
 		expect(row('todo').style.opacity).toBe('');
 		let_go();
 		expect(drops).toEqual(['copy of todo [todo] after plan']);
+	});
+
+	it('and lands on the copy that ondrop names', async () => {
+		const extra = { id: 'new', label: 'New' };
+		const data = $state([...DATA]);
+		mountTree({
+			drag_copies: true,
+			get data() {
+				return data;
+			},
+			ondrop: () => {
+				data.unshift({ id: 'other', label: 'Other' }, extra);
+				return 'new';
+			},
+		});
+		const let_go = drag('todo', -2 * ROW);
+		alt('keydown');
+		let_go();
+		await tick();
+		await tick();
+		expect(row('new').style.opacity).toBe('0');
+		expect(row('other').style.opacity).toBe('');
 	});
 
 	it('only while it is held', () => {

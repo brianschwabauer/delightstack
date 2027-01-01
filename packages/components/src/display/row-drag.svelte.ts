@@ -103,7 +103,8 @@ export interface RowDragHost<O extends DropOutcome> {
 	judge: (id: string, copying: boolean) => (spot: DropSpot) => O | null;
 	/** show what a closed section holds; a promise when that has to load first */
 	open?: (id: string) => void | Promise<void>;
-	drop: (id: string, spot: DropSpot, copying: boolean) => void;
+	/** make the change. For a copy, the id of its row: without it, the first new row is taken */
+	drop: (id: string, spot: DropSpot, copying: boolean) => string | void;
 }
 
 /** the list as it is without the drag */
@@ -339,10 +340,12 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 
 	/** the change, and everything sliding from where it is on the screen to where it belongs */
 	async #settle(was: RowDragState<O>, gap: Gap<O>, spot: DropSpot | null) {
-		// (a copy lands on the first row that wasn't there before)
 		const known = new Set(was.copying ? this.#host.rows().map((r) => r.id) : []);
+		let made: string | void;
 		const landsOn = () =>
-			was.copying ? this.#host.rows().find((r) => !known.has(r.id))?.id : was.id;
+			was.copying
+				? (made ?? this.#host.rows().find((r) => !known.has(r.id))?.id)
+				: was.id;
 		const row = () => {
 			const list = this.#host.list();
 			const id = landsOn();
@@ -368,7 +371,7 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 			this.#host,
 			() => {
 				gap.close();
-				if (spot) this.#host.drop(was.id, spot, was.copying);
+				if (spot) made = this.#host.drop(was.id, spot, was.copying);
 			},
 			landsOn,
 		);

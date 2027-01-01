@@ -292,7 +292,7 @@ Use `dense` for compact node spacing or `comfortable` for relaxed spacing. The d
 |-------|--------|-------------|
 | `onselect` | `{ node: TreeNode, selected: string[] }` | Selection changed |
 | `onexpand` | `{ node: TreeNode, expanded: boolean }` | Node expanded or collapsed |
-| `ondrop` | `TreeDrop`: `{ node: TreeNode, nodes: TreeNode[], target: TreeNode, position: 'before' \| 'after' \| 'inside', copy: boolean }` | Node dropped in a new place. `nodes` is every node that moves, in order |
+| `ondrop` | `TreeDrop`: `{ node: TreeNode, nodes: TreeNode[], target: TreeNode, position: 'before' \| 'after' \| 'inside', copy: boolean }` | Node dropped in a new place. `nodes` is every node that moves, in order. For a copy, return its ID to land the row on it |
 
 ## Types
 
