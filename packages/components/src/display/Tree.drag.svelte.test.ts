@@ -185,6 +185,14 @@ describe('Tree drag and drop', () => {
 		drag('todo', -ROW)();
 		expect(drops).toEqual(['todo [todo] after trip']);
 	});
+
+	it('marks a node that refuses what is over it', () => {
+		mountTree({ can_drop: ({ position }: TreeDrop) => position !== 'inside' });
+		const let_go = drag('todo', -ROW / 2);
+		const over = document.querySelector('.drop-inside');
+		expect(over?.classList.contains('drop-refused')).toBe(true);
+		let_go();
+	});
 });
 
 describe('Tree: Alt drops a copy', () => {

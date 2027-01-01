@@ -1493,6 +1493,7 @@
 			class:focused={is_focused && keyboard_nav}
 			class:disabled={node.disabled}
 			class:drop-inside={drag.state?.over === node.id}
+			class:drop-refused={drag.state?.over === node.id && !!drag.state.outcome?.problem}
 			style:--i={index}
 			style:--depth={level - 1}>
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -2293,6 +2294,11 @@
 			rgb(from var(--color-action, #1976d2) r g b / 0.08),
 			rgb(from var(--color-action, #5c9ce6) r g b / 0.12)
 		);
+		/* Or can't */
+		.node.drop-refused > & {
+			outline-color: rgb(from var(--color-error, #d32f2f) r g b / 0.6);
+			background: none;
+		}
 	}
 
 	/* The rows slide past a group's end, and light up only where the drag says */
