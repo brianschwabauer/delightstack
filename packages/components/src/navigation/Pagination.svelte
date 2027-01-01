@@ -482,7 +482,6 @@
 		align-items: center;
 		gap: 0.5rem 0.75rem;
 		font-size: var(--pg-font-size);
-		perspective: 100px;
 	}
 
 	/* ========== Skeleton ========== */
