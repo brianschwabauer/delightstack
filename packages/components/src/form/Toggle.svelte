@@ -471,9 +471,9 @@
 		--_track-off: var(--color-border-active, light-dark(hsl(0 0% 72%), hsl(0 0% 52%)));
 		--_thumb-off: light-dark(#fff, hsl(0 0% 95%));
 
+		/* One row: a long label wraps beside the track, never under it */
 		display: inline-flex;
 		align-items: center;
-		flex-wrap: wrap;
 		gap: 0.625em;
 		cursor: pointer;
 		user-select: none;
@@ -522,6 +522,14 @@
 		}
 		&.comfortable {
 			gap: 1em;
+		}
+		/* The error takes a line of its own under the row. The label starts from no
+		   width and grows, so it still wraps beside the track. */
+		&.has-error {
+			flex-wrap: wrap;
+			.label {
+				flex: 1 1 0%;
+			}
 		}
 
 		/* Indeterminate mode adds a third (middle) thumb stop, so the track gets
@@ -676,6 +684,8 @@
 	/* Labels — the pressed dip bakes its own perspective like the track, so
 	   each piece recedes toward its own centre */
 	.label {
+		min-width: 0;
+		overflow-wrap: break-word;
 		color: var(--color-text, inherit);
 		line-height: 1.4;
 		transition: transform 200ms ease;

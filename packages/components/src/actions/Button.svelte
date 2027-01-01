@@ -212,12 +212,13 @@
 		 *   (faster resolves are treated as instant — no spinner flash).
 		 * - Once shown, the spinner stays for at least ~400ms so it can't blink away.
 		 * - On resolve, a brief success checkmark confirms the action; on reject,
-		 *   no checkmark is shown.
+		 *   no checkmark is shown. Resolving to `false` means nothing was done (a
+		 *   dialog the user cancelled, a check that failed): no checkmark either.
 		 */
 		onclick = undefined as
 			| undefined
 			| ((e: MouseEvent) => void)
-			| ((e: MouseEvent) => Promise<void>),
+			| ((e: MouseEvent) => Promise<unknown>),
 
 		...rest
 	} = $props();
@@ -448,7 +449,7 @@
 		}, SHOW_DELAY);
 
 		maybePromise.then(
-			() => settle(true),
+			(result: unknown) => settle(result !== false),
 			() => settle(false),
 		);
 	}
@@ -531,6 +532,7 @@
 	class:option={isOption}
 	class:error={resolvedError}
 	class:is-loading={isLoading}
+	class:mounting={!mounted && !resolvedDisabled}
 	style={wrapper_style}
 	{@attach tooltip(expanded ? '' : tooltip_message)}>
 	{#if badge}
@@ -605,7 +607,7 @@
 			aria-expanded={dropdownActive}
 			aria-label={dropdown_label}
 			title="Open for more actions"
-			disabled={resolvedDisabled}
+			disabled={resolvedDisabled || !mounted}
 			onclick={() => {
 				if (!Popover) dropdownActive = !dropdownActive;
 			}}
@@ -967,6 +969,15 @@
 			);
 			--color-bg-active: var(--color-bg);
 			backdrop-filter: none;
+		}
+		/* Server HTML is disabled until it hydrates, so no press is lost on a button
+		   that can't answer yet. Only the grayed-out colors go (on a slow phone the page
+		   opened with every button gray for a second): the cursor still says "not yet",
+		   and hover and press do nothing. */
+		&.mounting > button:disabled {
+			background-color: var(--color-bg);
+			color: var(--color-text);
+			border: var(--button-border);
 		}
 		&.is-loading {
 			cursor: not-allowed;

@@ -5,6 +5,7 @@
  * Button with `href` is a link, which works without scripts.
  */
 import { describe, expect, it } from 'vitest';
+import { createRawSnippet } from 'svelte';
 import { render } from 'svelte/server';
 import Button from './Button.svelte';
 
@@ -16,6 +17,18 @@ describe('Button on the server', () => {
 			const tag = tagOf(render(Button, { props: { type } }).body);
 			expect(tag).toMatch(/\sdisabled/);
 			expect(tag).toContain('tabindex="-1"');
+		}
+	});
+
+	it('disables the dropdown arrow too, beside a button or a link', () => {
+		for (const href of [undefined, '/pricing']) {
+			const { body } = render(Button, {
+				props: {
+					href,
+					dropdown: createRawSnippet(() => ({ render: () => '<p></p>' })),
+				},
+			});
+			expect(body.match(/<button[^>]*dropdown-trigger[^>]*>/)![0]).toMatch(/\sdisabled/);
 		}
 	});
 

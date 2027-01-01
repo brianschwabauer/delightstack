@@ -120,7 +120,9 @@
 		}
 	}
 	.tip {
-		max-width: 34ch;
+		/* its own width, not what is left of the screen past its button: the popover shifts to fit */
+		width: max-content;
+		max-width: min(34ch, calc(100vw - 4rem));
 		font-size: 0.875rem;
 		line-height: 1.45;
 		color: var(--color-text);
