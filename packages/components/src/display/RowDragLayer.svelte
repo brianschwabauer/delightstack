@@ -30,13 +30,14 @@
 		return () => document.body.classList.remove(name);
 	}
 	$effect(() => bodyClass('delight-row-dragging', drag.active));
+	$effect(() => bodyClass('delight-row-copying', drag.active && !!row?.copying));
 	$effect(() => bodyClass('delight-row-refused', drag.active && refused));
 </script>
 
 {#if row}
 	{#if !row.landing}
 		<span
-			class={['slot', { refused, elsewhere: !!row.over }]}
+			class={['slot', { refused, elsewhere: !!row.over || (row.copying && !row.spot) }]}
 			aria-hidden="true"
 			style:translate="0 {row.slot.top}px"
 			style:height="{row.box.height}px"
@@ -66,6 +67,11 @@
 			</svg>
 			{#if row.holds}
 				<span class="holds">+{row.holds}</span>
+			{/if}
+			{#if row.copying}
+				<svg class="plus" viewBox="0 0 18 18" width="18" height="18">
+					<path d="M9 5.5v7M5.5 9h7" />
+				</svg>
 			{/if}
 		</div>
 	</div>
@@ -244,13 +250,37 @@
 		transition: opacity 160ms;
 	}
 
-	.landing :is(.holds, .grip) {
+	/* Alt: a copy lands */
+	.plus {
+		position: absolute;
+		left: -7px;
+		top: -7px;
+		border-radius: 50%;
+		background: var(--color-action, #1976d2);
+		stroke: var(--color-action-text, #fff);
+		stroke-width: 2;
+		stroke-linecap: round;
+		transition:
+			opacity 160ms,
+			scale 200ms var(--ease-spring, cubic-bezier(0.34, 1.56, 0.64, 1));
+
+		@starting-style {
+			opacity: 0;
+			scale: 0.4;
+		}
+	}
+
+	.landing :is(.holds, .grip, .plus) {
 		opacity: 0;
 	}
 
 	:global(body.delight-row-dragging, body.delight-row-dragging *) {
 		cursor: grabbing !important;
 		user-select: none;
+	}
+
+	:global(body.delight-row-copying, body.delight-row-copying *) {
+		cursor: copy !important;
 	}
 
 	:global(body.delight-row-refused, body.delight-row-refused *) {
@@ -260,6 +290,7 @@
 	@media (prefers-reduced-motion: reduce) {
 		.slot,
 		.lift,
+		.plus,
 		.ghost.landing {
 			transition: none;
 			animation: none;

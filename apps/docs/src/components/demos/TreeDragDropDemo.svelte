@@ -47,19 +47,34 @@
 		});
 	}
 
-	// The tree reports the drop; the app moves the nodes in its data.
-	function handleDrop({ nodes, target, position }) {
+	/** A node like `n`, under ids of its own */
+	function copyOf(n) {
+		const id = crypto.randomUUID();
+		return n.children ? { ...n, id, children: n.children.map(copyOf) } : { ...n, id };
+	}
+
+	// The tree reports the drop; the app moves (or copies) the nodes in its data.
+	function handleDrop({ nodes, target, position, copy }) {
 		const ids = nodes.map((n) => n.id);
-		data = put(without(data, ids), nodes, target.id, position);
+		data = copy
+			? put(data, nodes.map(copyOf), target.id, position)
+			: put(without(data, ids), nodes, target.id, position);
 		if (position === 'inside' && !expanded.includes(target.id)) {
 			expanded = [...expanded, target.id];
 		}
 		const what = nodes.length === 1 ? `"${nodes[0].label}"` : `${nodes.length} items`;
-		lastDrop = `Moved ${what} ${position} "${target.label}"`;
+		lastDrop = `${copy ? 'Copied' : 'Moved'} ${what} ${position} "${target.label}"`;
 	}
 </script>
 
-<Tree {data} bind:expanded selectable multi_select draggable ondrop={handleDrop} />
+<Tree
+	{data}
+	bind:expanded
+	selectable
+	multi_select
+	draggable
+	drag_copies
+	ondrop={handleDrop} />
 
 {#if lastDrop}
 	<p style="margin-top: 0.5rem; font-size: 0.875rem; opacity: 0.7;">

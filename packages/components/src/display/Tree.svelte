@@ -38,13 +38,31 @@
 		/** Arbitrary user data attached to the node (passed back in selection/drop callbacks) */
 		data?: unknown;
 	}
+
+	/** Where a drag or a key puts nodes */
+	export interface TreeDrop {
+		/** The node that was dragged */
+		node: TreeNode;
+		/** Every node that moves, in order */
+		nodes: TreeNode[];
+		target: TreeNode;
+		position: 'before' | 'after' | 'inside';
+		/** The nodes stay, and copies of them go there (only with `drag_copies`) */
+		copy: boolean;
+	}
 </script>
 
 <script lang="ts">
 	import { flushSync, setContext, tick, untrack, type Snippet } from 'svelte';
 	import { ripple, tooltip } from '@delightstack/utilities';
 	import RowDragLayer from './RowDragLayer.svelte';
-	import { RowDrag, type DragRow, type DropSpot } from './row-drag.svelte.js';
+	import {
+		RowDrag,
+		SETTLE_MS,
+		slideRows,
+		type DragRow,
+		type DropSpot,
+	} from './row-drag.svelte.js';
 	import {
 		applySelection,
 		clearSelection,
@@ -78,6 +96,12 @@
 		 */
 		focused = $bindable(null) as string | null,
 
+		/**
+		 * The ID of the node the mouse is over, bindable. Set it to light a row up for something
+		 * outside the tree, like the thing on a canvas that the row stands for.
+		 */
+		hovered = $bindable(null) as string | null,
+
 		/** Enable node selection */
 		selectable = false,
 
@@ -93,8 +117,15 @@
 		/**
 		 * Enable drag-and-drop reordering: between any two rows, or into a node that takes children.
 		 * `'siblings'` moves a node within its own list only, along with all it holds.
+		 * Alt with an arrow key does the same from the keyboard.
 		 */
 		draggable = false as boolean | 'siblings',
+
+		/** Holding Alt while dragging drops a copy: `ondrop` says so with `copy` */
+		drag_copies = false,
+
+		/** Whether nodes can go somewhere. A place that answers `false` is shown as refused. */
+		can_drop = undefined as ((drop: TreeDrop) => boolean) | undefined,
 
 		/** Search/filter term */
 		filter = undefined as string | undefined,
@@ -140,14 +171,7 @@
 		 * Called when a node is dropped in a new place: move it in your own data. `nodes` is every
 		 * node that moves, in order: with `multi_select`, the selected ones when `node` is selected.
 		 */
-		ondrop = undefined as
-			| ((detail: {
-					node: TreeNode;
-					nodes: TreeNode[];
-					target: TreeNode;
-					position: 'before' | 'after' | 'inside';
-			  }) => void)
-			| undefined,
+		ondrop = undefined as ((drop: TreeDrop) => void) | undefined,
 	} = $props();
 
 	/* ------------------------------------------------------------------ */
@@ -502,8 +526,8 @@
 	function reconcileMounts(open: Set<string>) {
 		const next_mounted = new Set(mounted_ids);
 		const next_shown = new Set(shown_ids);
-		// A drag measures the rows, so a branch it opens is open at once
-		const reduced = prefersReducedMotion() || !!drag.state;
+		// A drag measures the rows, and a key slides them, so a branch either opens is open at once
+		const reduced = prefersReducedMotion() || !!drag.state || sliding > 0;
 		const fresh: string[] = [];
 
 		for (const node_id of open) {
@@ -593,8 +617,12 @@
 	const check_anim_timeouts = new Map<string, ReturnType<typeof setTimeout>>();
 
 	function getAncestorIds(node: TreeNode): string[] {
+		return idsAbove(node.id);
+	}
+
+	function idsAbove(node_id: string): string[] {
 		const ids: string[] = [];
-		let parent = parent_map.get(node.id) ?? null;
+		let parent = parent_map.get(node_id) ?? null;
 		while (parent) {
 			ids.push(parent.id);
 			parent = parent_map.get(parent.id) ?? null;
@@ -815,14 +843,13 @@
 	/*  Adjacent-highlighted corner flattening                            */
 	/* ------------------------------------------------------------------ */
 
-	let hovered_id = $state<string | null>(null);
 	/** The hovered row whose label is cut off, which shows whole in a tooltip */
 	let cut_label_id = $state<string | null>(null);
 
 	/** Selected + hovered nodes — any two adjacent highlighted nodes flatten their touching corners */
 	const highlighted_set = $derived.by(() => {
 		const s = new Set(selected);
-		if (hovered_id) s.add(hovered_id);
+		if (hovered) s.add(hovered);
 		return s;
 	});
 
@@ -948,6 +975,13 @@
 		}
 	}
 
+	const MOVES: Record<string, 'up' | 'down' | 'in' | 'out'> = {
+		ArrowUp: 'up',
+		ArrowDown: 'down',
+		ArrowRight: 'in',
+		ArrowLeft: 'out',
+	};
+
 	function handleTreeKeyDown(e: KeyboardEvent) {
 		if (isFromEditable(e)) return;
 		// A lone modifier press (holding Ctrl/Shift before a multi-select click)
@@ -969,6 +1003,20 @@
 			cursor = parent_map.get(cursor)?.id ?? null;
 		const current_idx = cursor ? visible.indexOf(cursor) : -1;
 		const current_node = cursor ? node_map.get(cursor) : null;
+
+		if (
+			draggable &&
+			MOVES[e.key] &&
+			e.altKey &&
+			!e.ctrlKey &&
+			!e.metaKey &&
+			!e.shiftKey
+		) {
+			// (Alt+← would leave the page)
+			e.preventDefault();
+			if (current_node) moveNode(current_node.id, MOVES[e.key]);
+			return;
+		}
 
 		switch (e.key) {
 			case 'ArrowDown': {
@@ -1113,6 +1161,10 @@
 	const CONTROLS =
 		'input, textarea, select, button, a[href], [contenteditable]:not([contenteditable="false"]), [data-no-drag]';
 
+	function takesChildren(node: TreeNode): boolean {
+		return !node.disabled && (node.allow_children ?? !!node.children);
+	}
+
 	function dragRows(nodes: TreeNode[], parent?: DragRow): DragRow[] {
 		return nodes.filter(isNodeVisible).flatMap((node) => {
 			const children = isExpanded(node.id) ? getVisibleChildren(node) : [];
@@ -1120,7 +1172,7 @@
 				id: node.id,
 				depth: parent ? parent.depth + 1 : 0,
 				parent: parent?.id,
-				group: !node.disabled && (node.allow_children ?? !!node.children),
+				group: takesChildren(node),
 				open: children.length > 0,
 			};
 			return [row, ...dragRows(children, row)];
@@ -1163,32 +1215,109 @@
 		return rest.length === list.length && rest.every((id, i) => id === list[i]);
 	}
 
-	const drag = new RowDrag({
+	function dropOf(
+		node_id: string,
+		ids: string[],
+		{ target, position }: DropSpot,
+		copy: boolean,
+	): TreeDrop {
+		return {
+			node: node_map.get(node_id)!,
+			nodes: ids.map((id) => node_map.get(id)!),
+			target: node_map.get(target)!,
+			position,
+			copy,
+		};
+	}
+
+	const row_host = {
 		list: () => tree_element,
 		rows: () => dragRows(tree),
-		rowOf: (list, node_id) =>
+		rowOf: (list: HTMLElement, node_id: string) =>
 			list.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(node_id)}"] > .row`),
+	};
+
+	const drag = new RowDrag({
+		...row_host,
 		get siblings() {
 			return draggable === 'siblings';
 		},
+		get copies() {
+			return drag_copies;
+		},
 		along: draggedWith,
-		judge: (node_id) => {
+		judge: (node_id, copying) => {
 			const ids = draggedWith(node_id);
-			return (spot) => (staysPut(ids, spot) ? null : {});
+			/** A copy can't go in what it is a copy of */
+			const within = ({ target, position }: DropSpot) =>
+				[...(position === 'inside' ? [target] : []), ...idsAbove(target)].some((id) =>
+					ids.includes(id),
+				);
+			return (spot) => {
+				if (copying ? within(spot) : staysPut(ids, spot)) return null;
+				const fine = can_drop?.(dropOf(node_id, ids, spot, copying)) ?? true;
+				return fine ? {} : { problem: "Can't go here" };
+			};
 		},
 		open: (node_id) => expandNode(node_map.get(node_id)!),
-		drop: (node_id, { target, position }) => {
-			ondrop?.({
-				node: node_map.get(node_id)!,
-				nodes: draggedWith(node_id).map((id) => node_map.get(id)!),
-				target: node_map.get(target)!,
-				position,
-			});
+		drop: (node_id, spot, copying) => {
+			ondrop?.(dropOf(node_id, draggedWith(node_id), spot, copying));
 			// The keys go on from the row that moved
 			if (tree_element?.contains(document.activeElement)) focused = node_id;
 		},
 	});
 	$effect(() => () => drag.cancel());
+
+	/** Rows sliding to where a key put them */
+	let sliding = $state(0);
+
+	/**
+	 * Moves a node one step, as `Alt` with an arrow key does: `'up'` and `'down'` among the nodes
+	 * around it, `'in'` to the node above it when that takes children, `'out'` after the node it is
+	 * in. Selected nodes in the same list move with it. It reports through `ondrop`, like a drag,
+	 * and returns whether there was anywhere to go.
+	 */
+	export function moveNode(
+		node_id: string,
+		direction: 'up' | 'down' | 'in' | 'out',
+	): boolean {
+		const node = node_map.get(node_id);
+		if (!node || node.disabled || drag.state) return false;
+		const parent = parent_map.get(node_id) ?? null;
+		const list: TreeNode[] = (parent ? getVisibleChildren(parent) : tree).filter(
+			isNodeVisible,
+		);
+		const picked = draggedWith(node_id);
+		const ids = list.map((n) => n.id).filter((id) => picked.includes(id));
+		const rest = list.filter((n) => !ids.includes(n.id));
+		/** How many of the ones that stay come before the first that moves */
+		const at = list.findIndex((n) => n.id === ids[0]);
+		const above = rest[at - 1];
+		let spot: DropSpot | undefined;
+		if (direction === 'up' && above) spot = { target: above.id, position: 'before' };
+		if (direction === 'down' && rest[at])
+			spot = { target: rest[at].id, position: 'after' };
+		if (draggable !== 'siblings') {
+			if (direction === 'in' && above && takesChildren(above))
+				spot = { target: above.id, position: 'inside' };
+			if (direction === 'out' && parent) spot = { target: parent.id, position: 'after' };
+		}
+		if (!spot) return false;
+		const drop = dropOf(node_id, ids, spot, false);
+		if (can_drop && !can_drop(drop)) return false;
+
+		sliding++;
+		setTimeout(() => sliding--, SETTLE_MS);
+		const had_focus = tree_element?.contains(document.activeElement);
+		void slideRows(row_host, () => {
+			ondrop?.(drop);
+			// It stays in sight
+			if (direction === 'in' && !isExpanded(above.id)) void expandNode(above);
+		}).then(() => {
+			if (had_focus) focusNode(node_id);
+		});
+		return true;
+	}
 
 	function handleRowPress(e: PointerEvent, node: TreeNode) {
 		if (!draggable || node.disabled) return;
@@ -1294,12 +1423,16 @@
 		class:comfortable
 		class:show-lines={show_lines}
 		class:dragging={drag.state}
+		class:sliding
 		class:moving={drag.state?.moved}
 		class:pointer-focus={pointer_focus}
 		{id}
 		role="tree"
 		aria-activedescendant={focused ? `${id}-node-${focused}` : undefined}
 		aria-multiselectable={multi_select || undefined}
+		aria-keyshortcuts={draggable
+			? `Alt+ArrowUp Alt+ArrowDown${draggable === 'siblings' ? '' : ' Alt+ArrowRight Alt+ArrowLeft'}`
+			: undefined}
 		tabindex="0"
 		bind:this={tree_element}
 		{@attach drag.holdScroll}
@@ -1362,12 +1495,13 @@
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<div
 				class="row"
+				class:hovered={hovered === node.id}
 				class:adj-top={!drag.state && adj_top.has(node.id)}
 				class:adj-bottom={!drag.state && adj_bottom.has(node.id)}
 				style:padding-left="calc(var(--depth) * var(--_indent))"
 				onpointerenter={(e) => {
 					// A tap would leave the row looking hovered until something else is touched
-					if (e.pointerType !== 'touch') hovered_id = node.id;
+					if (e.pointerType !== 'touch') hovered = node.id;
 					// A cut-off label shows whole in a tooltip. Attached now, before the
 					// pointer reaches the label inside, so this hover already shows it.
 					const label = e.currentTarget.querySelector<HTMLElement>('.label');
@@ -1378,7 +1512,7 @@
 					}
 				}}
 				onpointerleave={() => {
-					if (hovered_id === node.id) hovered_id = null;
+					if (hovered === node.id) hovered = null;
 				}}
 				onpointerdowncapture={(e) => handleRowPress(e, node)}
 				onpointerdown={() => {
@@ -1637,7 +1771,7 @@
 			scale 200ms ease;
 
 		@media (hover: hover) {
-			&:hover {
+			&:is(:hover, .hovered) {
 				background: light-dark(
 					rgb(from var(--color-text, #000) r g b / 0.06),
 					rgb(from var(--color-text, #fff) r g b / 0.08)
@@ -1685,19 +1819,19 @@
 	}
 
 	@media (hover: hover) {
-		.row:hover.adj-bottom {
+		.row:is(:hover, .hovered).adj-bottom {
 			border-bottom-left-radius: 0;
 			border-bottom-right-radius: 0;
 		}
 
-		.row:hover.adj-top {
+		.row:is(:hover, .hovered).adj-top {
 			border-top-left-radius: 0;
 			border-top-right-radius: 0;
 		}
 	}
 
 	@media (hover: hover) {
-		.node.selected > .row:hover {
+		.node.selected > .row:is(:hover, .hovered) {
 			background: light-dark(
 				rgb(from var(--color-action, #1976d2) r g b / 0.15),
 				rgb(from var(--color-action, #5c9ce6) r g b / 0.22)
@@ -2163,7 +2297,7 @@
 		pointer-events: none;
 	}
 
-	.tree.dragging {
+	.tree:is(.dragging, .sliding) {
 		.children {
 			transition: none;
 		}
@@ -2174,7 +2308,7 @@
 	}
 
 	/* The guides don't match the rows while those move; they fade back in when it's done */
-	.tree.show-lines.dragging .children > :global(ul) {
+	.tree.show-lines:is(.dragging, .sliding) .children > :global(ul) {
 		--_tree-rail: transparent !important;
 		transition: none;
 	}

@@ -4,7 +4,7 @@
  * finger scrolls the list; a grip needs no hold. The pressed row springs up into a copy that
  * follows the pointer (`RowDragLayer`), the other rows slide apart to show where it lands, and on
  * release it settles there. The data changes once, on drop. Escape, or letting go beside the list,
- * puts it back.
+ * puts it back. With `copies`, holding Alt leaves the row where it is and drops a copy of it.
  *
  * In a tree the gap moves past every row, and resting on a section's middle goes inside it. With
  * `siblings` it moves among the rows around it only, each with all it holds.
@@ -73,6 +73,8 @@ export interface RowDragState<O extends DropOutcome> {
 	touch: boolean;
 	/** the pointer has moved since the row was picked up */
 	moved: boolean;
+	/** Alt is held: a copy of the row is what lands */
+	copying: boolean;
 	/** where it would go; null: nowhere, or where it already is */
 	spot: DropSpot | null;
 	outcome: O | null;
@@ -92,13 +94,16 @@ export interface RowDragHost<O extends DropOutcome> {
 	rowOf: (list: HTMLElement, id: string) => HTMLElement | null;
 	/** rows move among the ones around them only */
 	siblings?: boolean;
+	/** Alt drops a copy */
+	copies?: boolean;
 	/** the rows that go with `id`: itself or the one it is nested in, and the others picked with it */
 	along?: (id: string) => readonly string[];
-	/** what each place would do, asked once per drag; null: it would change nothing */
-	judge: (id: string) => (spot: DropSpot) => O | null;
+	/** what each place would do, asked once per drag (and for its copy); null: it would change
+	 * nothing */
+	judge: (id: string, copying: boolean) => (spot: DropSpot) => O | null;
 	/** show what a closed section holds; a promise when that has to load first */
 	open?: (id: string) => void | Promise<void>;
-	drop: (id: string, spot: DropSpot) => void;
+	drop: (id: string, spot: DropSpot, copying: boolean) => void;
 }
 
 /** the list as it is without the drag */
@@ -158,6 +163,7 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 		const touch = event.pointerType === 'touch';
 		const from = { x: event.clientX, y: event.clientY };
 		let at = from;
+		let alt = event.altKey;
 		let frame = 0;
 		let open_timer = 0;
 		let gap: Gap<O> | undefined;
@@ -167,7 +173,7 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 			const list = this.#host.list();
 			const row = list && this.#host.rowOf(list, id);
 			if (this.state || !list || !row) return;
-			gap = new Gap(this.#host, list, id, this.#host.judge(id));
+			gap = new Gap(this.#host, list, id);
 			const { left, top } = row.parentElement!.getBoundingClientRect();
 			this.state = {
 				id,
@@ -178,6 +184,7 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 				y: 0,
 				touch,
 				moved: false,
+				copying: false,
 				spot: null,
 				outcome: null,
 				slot: gap.slot(),
@@ -192,6 +199,8 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 			if (!was || was.landing || !gap) return;
 			const x = at.x - from.x;
 			const y = at.y - from.y;
+			const copying = alt && !!this.#host.copies;
+			gap.copying = copying;
 			const found = gap.moveTo(at.x, was.box.top + y + was.box.height / 2);
 			if (!found) return end(false);
 			if (found.over !== was.over) {
@@ -210,6 +219,7 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 				x: LEAN_PX * Math.tanh(x / 120),
 				y,
 				moved: true,
+				copying,
 				over: undefined,
 				...found,
 			};
@@ -233,6 +243,7 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 		const move = (e: PointerEvent) => {
 			if (e.pointerId !== event.pointerId) return;
 			at = { x: e.clientX, y: e.clientY };
+			alt = e.altKey;
 			const far = Math.hypot(at.x - from.x, at.y - from.y);
 			if (!this.state) {
 				if (far <= (touch ? TOUCH_SLOP_PX : MOUSE_SLOP_PX)) return;
@@ -288,6 +299,16 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 			},
 			{ signal, capture: true },
 		);
+		// (pressed or let go without the pointer moving)
+		const turn = (e: KeyboardEvent) => {
+			if (e.key !== 'Alt' || !this.state || !this.#host.copies) return;
+			// (on Windows it would take the keys to the browser's menu)
+			e.preventDefault();
+			alt = e.type === 'keydown';
+			if (this.state.moved) place();
+		};
+		window.addEventListener('keydown', turn, { signal, capture: true });
+		window.addEventListener('keyup', turn, { signal, capture: true });
 		// a finger held still long enough opens the row's menu, as before; one that has moved the
 		// row is dragging
 		window.addEventListener(
@@ -318,10 +339,14 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 
 	/** the change, and everything sliding from where it is on the screen to where it belongs */
 	async #settle(was: RowDragState<O>, gap: Gap<O>, spot: DropSpot | null) {
-		const { id } = was;
+		// (a copy lands on the first row that wasn't there before)
+		const known = new Set(was.copying ? this.#host.rows().map((r) => r.id) : []);
+		const landsOn = () =>
+			was.copying ? this.#host.rows().find((r) => !known.has(r.id))?.id : was.id;
 		const row = () => {
 			const list = this.#host.list();
-			return list ? this.#host.rowOf(list, id) : null;
+			const id = landsOn();
+			return list && id !== undefined ? this.#host.rowOf(list, id) : null;
 		};
 		let hidden: HTMLElement | null = null;
 		let timer = 0;
@@ -343,18 +368,20 @@ export class RowDrag<O extends DropOutcome = DropOutcome> {
 			this.#host,
 			() => {
 				gap.close();
-				if (spot) this.#host.drop(id, spot);
+				if (spot) this.#host.drop(was.id, spot, was.copying);
 			},
-			id,
+			landsOn,
 		);
 		// (another press has ended this landing already)
 		if (this.#land !== done) return;
+		const id = landsOn();
 		const depth = this.#host.rows().find((r) => r.id === id)?.depth;
 		if (depth !== undefined) setDepth(was.copy, depth);
 		hidden = row();
 		if (reducedMotion()) return done();
 		if (!hidden) {
-			// it went into a section that is closed: it fades where it was let go
+			// it went into a section that is closed, or is a copy that wasn't dropped: it fades where
+			// it was let go
 			this.state = { ...this.state!, landing: { away: true } };
 			timer = window.setTimeout(done, SETTLE_MS);
 			return;
@@ -383,6 +410,7 @@ class Gap<O extends DropOutcome> {
 	#host: RowDragHost<O>;
 	#list: HTMLElement;
 	#id: string;
+	#copying = false;
 	#judge: (spot: DropSpot) => O | null;
 	/** the units before the gap; undefined: it is where the row came from */
 	#at: number | undefined;
@@ -393,16 +421,19 @@ class Gap<O extends DropOutcome> {
 	/** the rows slid or hidden */
 	#touched = new Set<HTMLElement>();
 
-	constructor(
-		host: RowDragHost<O>,
-		list: HTMLElement,
-		id: string,
-		judge: (spot: DropSpot) => O | null,
-	) {
+	constructor(host: RowDragHost<O>, list: HTMLElement, id: string) {
 		this.#host = host;
 		this.#list = list;
 		this.#id = id;
-		this.#judge = judge;
+		this.#judge = host.judge(id, false);
+	}
+
+	/** a copy lands: the row stays, and the gap starts over */
+	set copying(copying: boolean) {
+		if (copying === this.#copying) return;
+		this.#copying = copying;
+		this.#judge = this.#host.judge(this.#id, copying);
+		this.#at = this.#side = this.#from_x = undefined;
 	}
 
 	get holds(): number {
@@ -420,6 +451,7 @@ class Gap<O extends DropOutcome> {
 		for (const el of this.#touched) {
 			el.style.transition = 'none';
 			el.style.translate = '';
+			el.style.scale = '';
 			el.style.opacity = '';
 		}
 		// (or their own transition, which a press has, would take them there)
@@ -442,7 +474,7 @@ class Gap<O extends DropOutcome> {
 		const { left, right } = this.#list.getBoundingClientRect();
 		if (x < left - ASIDE_PX || x > right + ASIDE_PX) {
 			this.#at = this.#side = this.#from_x = undefined;
-			this.#slide(now);
+			this.#slide(now, !this.#copying);
 			return { ...nothing, slot: slotAt(row.depth) };
 		}
 
@@ -460,7 +492,6 @@ class Gap<O extends DropOutcome> {
 		if (at !== was_at) this.#side = off < 0 ? 'above' : 'below';
 		else if (Math.abs(off) > (this.#side ? DEPTH_LEAN : INSIDE_FROM) * pitch)
 			this.#side = off < 0 ? 'above' : 'below';
-		this.#slide(now);
 
 		const above = units[at - 1]?.row;
 		const below = units[at]?.row;
@@ -468,13 +499,18 @@ class Gap<O extends DropOutcome> {
 		if (next && takes(next) && levels >= 0 && Math.abs(off) > INSIDE_FROM * next.size) {
 			const spot: DropSpot = { target: next.row.id, position: 'inside' };
 			const outcome = this.#judge(spot);
-			if (outcome)
+			if (outcome) {
+				this.#slide(now);
 				return { spot, outcome, over: next.row.id, slot: slotAt(next.row.depth + 1) };
+			}
 		}
+		const at_home = at === home && !this.#copying;
 		const found = this.#host.siblings
-			? this.#beside(above, below, at === home)
-			: this.#between(above, below, levels, at === home ? row : undefined);
+			? this.#beside(above, below, at_home)
+			: this.#between(above, below, levels, at_home ? row : undefined);
 		const outcome = found && this.#judge(found.spot);
+		// (the gap a row leaves stays; a copy that has nowhere to go needs none)
+		this.#slide(now, !!outcome || !this.#copying);
 		if (!found || !outcome) return { ...nothing, slot: slotAt(row.depth) };
 		return { spot: found.spot, outcome, slot: slotAt(found.depth) };
 	}
@@ -555,7 +591,7 @@ class Gap<O extends DropOutcome> {
 			const own = elementOf(r);
 			if (!own) continue;
 			const box = own.parentElement!.getBoundingClientRect();
-			if (rootIn(r, roots)) {
+			if (!this.#copying && rootIn(r, roots)) {
 				moving.push(own);
 				if (!roots.has(r.id)) continue;
 				const dragged = r.id === anchor.id;
@@ -573,6 +609,8 @@ class Gap<O extends DropOutcome> {
 				size: (this.#host.siblings ? box.height : own.offsetHeight) + gap,
 				elements: nested.flatMap((other) => elementOf(other) ?? []),
 			});
+			// a copy's gap starts under the row
+			if (this.#copying && rootIn(r, new Set([anchor.id]))) home = units.length;
 		}
 		return {
 			row: anchor,
@@ -603,28 +641,36 @@ class Gap<O extends DropOutcome> {
 	#top(now: Measured): number {
 		const { units, home, row_top } = now;
 		const at = this.#at ?? home;
-		if (at === home) return row_top;
-		if (at < home) return units[at]!.top + this.#closed(now, at);
+		if (at === home && !this.#copying) return row_top;
+		if (at < home || (this.#copying && units[at]))
+			return units[at]!.top + this.#closed(now, at);
 		const last = units[at - 1]!;
 		return last.top + last.size + this.#closed(now, at - 1);
 	}
 
-	#slide(now: Measured) {
+	/** slide the rows apart around the gap; not `open`, back together */
+	#slide(now: Measured, open = true) {
 		const { units, home, pitch, moving } = now;
 		const at = this.#at ?? home;
-		const slides = reducedMotion() ? 'none' : `translate ${SLIDE_MS}ms ${SETTLE}`;
+		const slides = reducedMotion()
+			? 'none'
+			: `translate ${SLIDE_MS}ms ${SETTLE}, scale ${SLIDE_MS}ms ${SETTLE}`;
 		const starting = !this.#touched.size;
 		for (const el of moving) {
 			// (still there for a press that turns out to be a click)
 			el.style.opacity = '0';
+			el.style.translate = '';
 			this.#touched.add(el);
 		}
 		units.forEach((unit, i) => {
-			const by = this.#closed(now, i) + (i >= at ? pitch : 0);
+			const by = this.#closed(now, i) + (open && i >= at ? pitch : 0);
 			for (const el of unit.elements) {
 				// (rows of a section that has just opened start where they belong)
 				el.style.transition = starting || this.#touched.has(el) ? slides : 'none';
 				el.style.translate = `0 ${by}px`;
+				el.style.opacity = '';
+				// (a row whose copy is out is still pressed)
+				el.style.scale = 'none';
 				this.#touched.add(el);
 			}
 		});
@@ -632,11 +678,11 @@ class Gap<O extends DropOutcome> {
 }
 
 /** make `change`, and slide every row from where it was on the screen to where it is then.
- * Rows that weren't there fade in. `apart`: a row that gets there by itself */
+ * Rows that weren't there fade in. `apart`: the row that gets there by itself, if one does */
 export async function slideRows<O extends DropOutcome>(
 	{ list, rows, rowOf }: Pick<RowDragHost<O>, 'list' | 'rows' | 'rowOf'>,
 	change: () => void,
-	apart?: string,
+	apart?: () => string | undefined,
 ): Promise<void> {
 	// (the middle, which a row's press or lift doesn't move)
 	const middles = () => {
@@ -656,10 +702,11 @@ export async function slideRows<O extends DropOutcome>(
 	change();
 	await tick();
 	if (!before) return;
+	const apart_id = apart?.();
 	for (const [id, { row }] of middles()) {
 		for (const running of row.getAnimations())
 			if (running.id === 'slide') running.cancel();
-		if (id === apart) continue;
+		if (id === apart_id) continue;
 		const was = before.get(id);
 		if (!was) {
 			row.animate({ opacity: [0, 1] }, { duration: SLIDE_MS, easing: 'ease-out' });

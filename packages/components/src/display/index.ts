@@ -91,5 +91,5 @@ export type {
 } from './Table.svelte';
 export { default as Timeline, TimelineItem } from './Timeline.svelte';
 export { default as Tree } from './Tree.svelte';
-export type { TreeNode, FlatTreeNode } from './Tree.svelte';
+export type { TreeNode, FlatTreeNode, TreeDrop } from './Tree.svelte';
 export { default as Typewriter } from './Typewriter.svelte';

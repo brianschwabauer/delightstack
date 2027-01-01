@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import Tree from './Tree.svelte';
+import Tree, { type TreeDrop } from './Tree.svelte';
 
 const ROW = 30;
 
@@ -33,7 +33,9 @@ beforeAll(() => {
 });
 
 let mounted: ReturnType<typeof mount>[] = [];
-afterEach(() => {
+afterEach(async () => {
+	// (a drag swallows the click it ends with, until the next task)
+	await new Promise((resolve) => setTimeout(resolve));
 	for (const component of mounted) unmount(component);
 	mounted = [];
 	document.body.innerHTML = '';
@@ -54,25 +56,27 @@ const DATA = [
 ];
 
 /** A tree with Trip open, and every drop it reports, as "grabbed [moved] position target" */
+let tree: { moveNode: (id: string, direction: 'up' | 'down' | 'in' | 'out') => boolean };
 function mountTree(props: Record<string, unknown> = {}) {
 	const target = document.createElement('div');
 	document.body.append(target);
 	const drops: string[] = [];
 	const ids = (nodes: { id: string }[]) => nodes.map((node) => node.id).join(',');
-	mounted.push(
-		mount(Tree, {
-			target,
-			props: {
-				id: 't',
-				data: DATA,
-				expanded: ['trip'],
-				draggable: true,
-				ondrop: ({ node, nodes, target, position }) =>
-					drops.push(`${node.id} [${ids(nodes)}] ${position} ${target.id}`),
-				...props,
-			},
-		}),
-	);
+	tree = mount(Tree, {
+		target,
+		props: {
+			id: 't',
+			data: DATA,
+			expanded: ['trip'],
+			draggable: true,
+			ondrop: ({ node, nodes, target, position, copy }) =>
+				drops.push(
+					`${copy ? 'copy of ' : ''}${node.id} [${ids(nodes)}] ${position} ${target.id}`,
+				),
+			...props,
+		},
+	});
+	mounted.push(tree);
 	flushSync();
 	return drops;
 }
@@ -172,5 +176,122 @@ describe('Tree drag and drop', () => {
 		drag('locked', -3 * ROW)();
 		drag('trip', 4 * ROW, 0, row('trip').querySelector('.chevron')!)();
 		expect(drops).toEqual([]);
+	});
+
+	it('puts a refused place to no use', () => {
+		const drops = mountTree({ can_drop: ({ target }: TreeDrop) => target.id !== 'plan' });
+		drag('todo', -2 * ROW)();
+		expect(drops).toEqual([]);
+		drag('todo', -ROW)();
+		expect(drops).toEqual(['todo [todo] after trip']);
+	});
+});
+
+describe('Tree: Alt drops a copy', () => {
+	const alt = (type: string) => {
+		window.dispatchEvent(new KeyboardEvent(type, { key: 'Alt', cancelable: true }));
+		flushSync();
+	};
+
+	it('of the row, which stays where it is', () => {
+		const drops = mountTree({ drag_copies: true });
+		const let_go = drag('todo', -2 * ROW);
+		expect(row('todo').style.opacity).toBe('0');
+		alt('keydown');
+		expect(row('todo').style.opacity).toBe('');
+		let_go();
+		expect(drops).toEqual(['copy of todo [todo] after plan']);
+	});
+
+	it('only while it is held', () => {
+		const drops = mountTree({ drag_copies: true });
+		const let_go = drag('todo', -2 * ROW);
+		alt('keydown');
+		alt('keyup');
+		let_go();
+		expect(drops).toEqual(['todo [todo] after plan']);
+	});
+
+	it('right beside the row too, but not in itself', () => {
+		const drops = mountTree({ drag_copies: true, expanded: ['trip', 'recipes'] });
+		let let_go = drag('todo', 6);
+		alt('keydown');
+		let_go();
+		expect(drops).toEqual(['copy of todo [todo] after recipes']);
+		let_go = drag('trip', 1.5 * ROW);
+		alt('keydown');
+		let_go();
+		expect(drops).toHaveLength(1);
+	});
+
+	it('only in a tree that takes copies', () => {
+		const drops = mountTree();
+		const let_go = drag('todo', -2 * ROW);
+		alt('keydown');
+		let_go();
+		expect(drops).toEqual(['todo [todo] after plan']);
+	});
+});
+
+describe('Tree: Alt and the arrows', () => {
+	/** Puts the cursor on a row, presses Alt with an arrow, and says whether the key was taken */
+	function press(id: string, key: string) {
+		row(id).click();
+		const e = new KeyboardEvent('keydown', {
+			key,
+			altKey: true,
+			bubbles: true,
+			cancelable: true,
+		});
+		document.querySelector('[role="tree"]')!.dispatchEvent(e);
+		flushSync();
+		return e.defaultPrevented;
+	}
+	const STAYS = { selectable: true, expanded: ['trip', 'recipes'] };
+
+	it('moves a node among the ones around it', () => {
+		const drops = mountTree(STAYS);
+		press('photos', 'ArrowUp');
+		press('plan', 'ArrowDown');
+		press('recipes', 'ArrowDown');
+		expect(drops).toEqual([
+			'photos [photos] before plan',
+			'plan [plan] after photos',
+			'recipes [recipes] after todo',
+		]);
+	});
+
+	it('moves it into the node above, and out of the one it is in', () => {
+		const drops = mountTree(STAYS);
+		press('todo', 'ArrowRight');
+		press('soup', 'ArrowLeft');
+		expect(drops).toEqual(['todo [todo] inside recipes', 'soup [soup] after recipes']);
+	});
+
+	it('moves the selected nodes of its list together', () => {
+		const drops = mountTree({ ...STAYS, multi_select: true });
+		row('plan').click();
+		row('photos').dispatchEvent(
+			new MouseEvent('click', { bubbles: true, ctrlKey: true }),
+		);
+		flushSync();
+		tree.moveNode('photos', 'out');
+		expect(drops).toEqual(['photos [plan,photos] after trip']);
+	});
+
+	it('stops at the ends, and where it is refused, and still takes the key', () => {
+		const drops = mountTree({ ...STAYS, can_drop: () => false });
+		expect(press('trip', 'ArrowUp')).toBe(true);
+		expect(press('trip', 'ArrowLeft')).toBe(true);
+		expect(press('todo', 'ArrowUp')).toBe(true);
+		expect(drops).toEqual([]);
+	});
+
+	it("keeps to its own list with 'siblings'", () => {
+		const drops = mountTree({ ...STAYS, draggable: 'siblings' });
+		press('todo', 'ArrowRight');
+		press('soup', 'ArrowLeft');
+		press('todo', 'ArrowUp');
+		expect(drops).toEqual(['todo [todo] before recipes']);
 	});
 });
