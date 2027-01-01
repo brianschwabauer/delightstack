@@ -129,6 +129,14 @@ ${'  '}<ListItem onclick={() => handleDelete()}>Delete</ListItem>
   <ListDensityDemo client:load />
 </ComponentPreview>
 
+To set your own row height, put `--list-row`, `--list-row-dense` or `--list-row-comfortable` on the list or anything around it (the defaults are `3rem`, `2.5rem` and `3.5rem`). Loading rows follow it, and so do the corners of a `Popover` that holds the list, when the variable is set on the popover or above it.
+
+```css
+.popover {
+  --list-row: 2.5rem;
+}
+```
+
 ### Text Mode (Non-Interactive)
 
 Display-only list with no hover effects or click handlers.

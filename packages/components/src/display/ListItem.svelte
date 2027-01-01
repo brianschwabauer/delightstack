@@ -483,7 +483,12 @@
 <style>
 	li {
 		--_pad-y: calc(0.25rem + var(--list-pad-y, 0px));
-		min-height: 3rem;
+		/* --list-row is the height of a row. The first and last rows also hold the
+		 * list's inset, so they are taller by what it adds over the 1px gap between
+		 * rows: every highlight comes out the same height. */
+		--_row: var(--list-row, 3rem);
+		--_row-edge: calc(var(--border-inset, 1px) - 1px);
+		min-height: var(--_row);
 		padding: 0;
 		margin: 0;
 		position: relative;
@@ -544,6 +549,12 @@
 			border-top: solid 1px
 				var(--list-separator, color-mix(in oklch, transparent, var(--color-text) 6%));
 		}
+		&:is(:first-child, :last-child) {
+			min-height: calc(var(--_row) + var(--_row-edge));
+		}
+		&:only-child {
+			min-height: calc(var(--_row) + 2 * var(--_row-edge));
+		}
 		&:first-child {
 			&::after {
 				content: none;
@@ -566,7 +577,7 @@
 		&.dense {
 			--_radius: var(--radius-lg);
 			--_pad-y: var(--list-pad-y, 0px);
-			min-height: 2.5rem;
+			--_row: var(--list-row-dense, 2.5rem);
 			a,
 			button,
 			label {
@@ -593,7 +604,7 @@
 		&.comfortable {
 			--_radius: var(--radius-xl);
 			--_pad-y: calc(0.5rem + var(--list-pad-y, 0px));
-			min-height: 3.5rem;
+			--_row: var(--list-row-comfortable, 3.5rem);
 			a,
 			button,
 			label {
@@ -706,6 +717,9 @@
 		margin-inline-end: 0.75rem;
 	}
 	.icon {
+		/* An icon is taller than a label, so it sits nearer the row's top edge: it comes
+		 * nearer the side by as much, and its corner of the row reads even. */
+		margin-inline-start: -0.25rem;
 		font-size: 1.25em;
 		color: var(--color-text-muted);
 		:global(svg) {

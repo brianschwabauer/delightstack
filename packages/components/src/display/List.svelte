@@ -275,7 +275,7 @@
 			--_radius: var(--radius-lg);
 
 			.skeleton-item {
-				min-height: 2.5rem;
+				--_row: var(--list-row-dense, 2.5rem);
 				padding: 0 1rem;
 			}
 		}
@@ -284,7 +284,7 @@
 			--_radius: var(--radius-xl);
 
 			.skeleton-item {
-				min-height: 3.5rem;
+				--_row: var(--list-row-comfortable, 3.5rem);
 				padding: 0 calc(2rem + var(--list-pad-x, 0px));
 			}
 		}
@@ -321,8 +321,16 @@
 		list-style: none;
 		display: flex;
 		align-items: center;
-		min-height: 3rem;
+		--_row: var(--list-row, 3rem);
+		--_row-edge: calc(var(--border-inset, 1px) - 1px);
+		min-height: var(--_row);
 		padding: 0 calc(1.5rem + var(--list-pad-x, 0px));
+		&:is(:first-child, :last-child) {
+			min-height: calc(var(--_row) + var(--_row-edge));
+		}
+		&:only-child {
+			min-height: calc(var(--_row) + 2 * var(--_row-edge));
+		}
 	}
 	.skeleton-bar {
 		height: 0.7em;

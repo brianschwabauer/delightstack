@@ -192,7 +192,11 @@
 			<List dense={renderedMenu.dense}>
 				{#each renderedMenu.actions as action, i}
 					{#if i > 0 && action.group !== renderedMenu.actions[i - 1]?.group}
-						<li class="separator" class:dense={renderedMenu.dense} aria-hidden="true">
+						<li
+							class="separator"
+							class:dense={renderedMenu.dense}
+							class:has-icons={has_icons}
+							aria-hidden="true">
 						</li>
 					{/if}
 					<ListItem
@@ -229,14 +233,15 @@
 {/if}
 
 <style>
-	/* A fixed icon column at the row's leading padding, so icons line up with the group
-	   hairline and every label starts in one column whatever the icon's own width */
+	/* A fixed icon column, so every label starts in one place whatever the icon's own width.
+	   It starts a little before the row's padding: an icon is taller than a label, so it sits
+	   nearer the row's top edge, and comes nearer the side by as much. */
 	.icon {
 		flex: none;
 		display: inline-flex;
 		align-items: center;
 		min-width: 1.25em;
-		margin-inline-end: 0.5rem;
+		margin-inline: -0.25rem 0.5rem;
 		font-size: 1.1rem;
 	}
 	/* The row is a <button>, which centers its text */
@@ -261,11 +266,16 @@
 		list-style: none;
 		height: 1px;
 		margin-block: 0.25rem;
-		margin-inline: calc(1.5rem + var(--list-pad-x, 0px));
+		--_inset: calc(1.5rem + var(--list-pad-x, 0px));
+		margin-inline: var(--_inset);
 		padding: 0;
 		background: var(--color-border);
 		&.dense {
-			margin-inline: 1rem;
+			--_inset: 1rem;
+		}
+		/* it starts where the icons do */
+		&.has-icons {
+			margin-inline: calc(var(--_inset) - 0.25rem);
 		}
 	}
 </style>

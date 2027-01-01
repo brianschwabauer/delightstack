@@ -1486,22 +1486,20 @@
 		 * less that gap, so a taller row stays concentric too. */
 		@supports (corner-shape: squircle) {
 			&:has(> .content > :global(ul.list:only-child)) {
-				--_list-row: 3rem;
+				--_list-row: var(--list-row, 3rem);
 				--_list-inset: 6px;
 				--_menu-corner: min(
 					calc(var(--_radius) * var(--squircle-ratio, 2)),
-					calc(
-						(var(--_list-row) - var(--_list-inset) - 1px) / 2 + var(--_list-inset) + 1px
-					)
+					calc((var(--_list-row) - 2px) / 2 + var(--_list-inset) + 1px)
 				);
 				border-radius: var(--_menu-corner);
 			}
 			&:has(> .content > :global(ul.list.dense:only-child)) {
-				--_list-row: 2.5rem;
+				--_list-row: var(--list-row-dense, 2.5rem);
 				--_list-inset: 4px;
 			}
 			&:has(> .content > :global(ul.list.comfortable:only-child)) {
-				--_list-row: 3.5rem;
+				--_list-row: var(--list-row-comfortable, 3.5rem);
 				--_list-inset: 8px;
 			}
 			.content > :global(ul.list:only-child) {
