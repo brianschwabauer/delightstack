@@ -5,6 +5,7 @@
 	import type { FormContext } from './Form.svelte';
 	import type { FieldsetContext } from './Fieldset.svelte';
 	import { onFormReset } from './form-reset.js';
+	import { isTouchPress, swallowPress } from '../actions/swallow-press.js';
 
 	type DateValue = Date | [Date, Date] | undefined;
 
@@ -236,6 +237,22 @@
 			if (form_ctx && name) form_ctx.setTouched(name);
 		}
 	}
+
+	/* A press outside closes the panel (the browser's light dismiss). With a finger or
+	   pen it does nothing else, as with a menu. */
+	$effect(() => {
+		if (!open) return;
+		function onPointerDown(e: PointerEvent) {
+			if (!e.isPrimary || !isTouchPress(e)) return;
+			const target = e.target as Element;
+			if (root_element?.contains(target) || target.closest('[data-popover-index]'))
+				return;
+			swallowPress(e);
+			panel_element?.hidePopover();
+		}
+		window.addEventListener('pointerdown', onPointerDown, true);
+		return () => window.removeEventListener('pointerdown', onPointerDown, true);
+	});
 
 	function onSelect({ value: selected }: { value: Date | Date[] | [Date, Date] }) {
 		if (!range) {

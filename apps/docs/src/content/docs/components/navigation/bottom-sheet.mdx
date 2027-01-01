@@ -8,6 +8,7 @@ import BottomSheetDemo from '../../../../components/demos/BottomSheetDemo.svelte
 import BottomSheetSnapDemo from '../../../../components/demos/BottomSheetSnapDemo.svelte';
 import BottomSheetMorphDemo from '../../../../components/demos/BottomSheetMorphDemo.svelte';
 import BottomSheetHeaderDemo from '../../../../components/demos/BottomSheetHeaderDemo.svelte';
+import BottomSheetScrollDemo from '../../../../components/demos/BottomSheetScrollDemo.svelte';
 import BottomSheetNonDismissibleDemo from '../../../../components/demos/BottomSheetNonDismissibleDemo.svelte';
 import BottomSheetNoBackdropDemo from '../../../../components/demos/BottomSheetNoBackdropDemo.svelte';
 
@@ -148,6 +149,22 @@ ${'  '}</div>
 	<BottomSheetHeaderDemo client:load />
 </ComponentPreview>
 
+### Scroll in Place
+
+By default the content scrolls once the sheet is fully open, and a drag anywhere on a lower sheet moves the sheet. With `scroll_in_place` the content scrolls inside the part of the sheet that shows, at every snap point. Only the handle, the header, or pulling down from the content's top moves the sheet. Use it for content people work in at a low snap, such as an inspector or a form.
+
+<ComponentPreview code={`<BottomSheet
+${'  '}bind:open
+${'  '}title="Shape"
+${'  '}scroll_in_place
+${'  '}backdrop={false}
+${'  '}snap_points={[0.45, 0.92]}
+${'  '}default_snap={0}>
+${'  '}<!-- a long list of fields -->
+</BottomSheet>`}>
+	<BottomSheetScrollDemo client:load />
+</ComponentPreview>
+
 ### Non-Dismissible
 
 With `dismissible={false}`, tapping the backdrop and pressing Escape can't close the sheet, and dragging is clamped at the smallest snap point — the sheet never travels below it. With multiple snap points you can still drag up to expand (and back down to the smallest size); with a single snap point the drag handle is hidden entirely.
@@ -192,7 +209,8 @@ ${'  '}</div>
 | `snap`         | `number`                   | `0`                | Current snap point index (`$bindable`)                                                        |
 | `morph_percent` | `number`                   | `0`                | Morph progress 0–1 between collapsed and expanded (`$bindable`)                              |
 | `morph_range`   | `[number, number]`         | first two snaps    | Height range over which `morph_percent` animates 0→1 (fractions or pixels)                    |
-| `dismissible`  | `boolean`                  | `true`             | Whether dragging down, the backdrop, or Escape can dismiss the sheet                         |
+| `dismissible` | `boolean` | `true` | Whether dragging down, the backdrop, Escape, or Android's Back can dismiss the sheet |
+| `scroll_in_place` | `boolean` | `false` | Scroll the content inside the visible part of the sheet at every snap point; only the handle, the header, or pulling down from the content's top moves the sheet |
 | `backdrop`     | `boolean`                  | `true`             | Render the frosted (blur + tint) backdrop; when `false` it stays transparent but still taps to dismiss |
 | `blocking`     | `boolean`                  | `true`             | Lock body scroll while open                                                                  |
 | `max_width`     | `number`                   | `500`              | Maximum sheet width in pixels (stays centered when wider)                                    |
@@ -232,7 +250,9 @@ The sheet sets these on its root element (handy for morphing headers and custom 
 - **Escape** dismisses the sheet (when `dismissible` is true), unless a dialog is open on top of it
 - Backdrop tap dismisses the sheet (when `dismissible` is true)
 - Body scroll is locked when `blocking` is true
-- Spring-physics animation with rubber banding past the top snap and velocity-based flick dismissal
+- Spring-physics animation with rubber banding past the top snap and velocity-based release: the sheet settles on the snap nearest to where its speed would carry it, and a pull of 60px or more counts as the next snap that way
+- Android's Back closes a dismissible sheet instead of leaving the page (in browsers with `CloseWatcher`)
+- Swiping along a sideways scroller in the content scrolls it, however the finger drifts
 - Scroll-aware drag: the content scrolls at the top snap and seamlessly hands off to a sheet drag when pulled down from its scroll top
 - A press that starts on something with its own drag leaves the sheet still: a `Range` or a native range input, and anything with `touch-action: none` or a `data-no-drag` attribute (a drag grip, a scrubber)
 - Respects `prefers-reduced-motion` (snaps instantly instead of animating)

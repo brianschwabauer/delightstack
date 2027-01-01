@@ -14,14 +14,6 @@
 		| 'right-end';
 	export type PopoverStrategy = 'fixed' | 'absolute';
 	type Corner = 'tl' | 'tr' | 'br' | 'bl';
-
-	/** Not in TypeScript's DOM types yet */
-	declare const CloseWatcher:
-		| undefined
-		| (new () => { onclose: (() => void) | null; destroy(): void });
-
-	/** How many open popovers have a close watcher */
-	let watching = 0;
 </script>
 
 <script lang="ts">
@@ -30,8 +22,10 @@
 	import { focusTrap } from '@delightstack/utilities';
 	import { tick, untrack, type Snippet } from 'svelte';
 	import Portal from './Portal.svelte';
-	import { hasOpenOverlay } from './overlay-stack.js';
+	import { watchClose } from './close-watcher.js';
+	import { overlayOpenedSince, overlaysOpenedSoFar } from './overlay-stack.js';
 	import { scrollbar } from './scrollbar.js';
+	import { isTouchPress, isTyping, swallowPress } from './swallow-press.js';
 
 	const propId = $props.id();
 	let {
@@ -870,31 +864,58 @@
 	});
 
 	/**
-	 * Android's Back closes an open popover instead of leaving the page, through a close
-	 * watcher where the browser has one (the newest watcher gets the press, so nested
-	 * popovers close innermost first). Escape is a close request too, but only one no
-	 * keydown handler took, so the popover's and a dialog's own handling comes first; a
-	 * popover that ignores Escape gets no watcher.
-	 *
-	 * Without a recent click or key press the browser ties a new watcher to the one
-	 * before it, and one Back would close both. So such a popover (opened by a timer or
-	 * a hover) gets one only when nothing else is open.
+	 * With a finger or a pen, the press that closes a click-opened popover only closes it:
+	 * nothing under it is clicked, and a page that acts on `pointerdown` (a canvas) never
+	 * sees it. A finger covers what it is about to hit, so a dismissing tap used to press
+	 * whatever lay there. The trigger still toggles, a press on another open popover (the
+	 * menu this one hangs off) still counts there, and one on a dialog opened since is
+	 * that dialog's. A peek (opened by hover or focus) and a list under the field being
+	 * typed in close along with whatever is pressed, and so does everything with a mouse.
 	 */
 	$effect(() => {
-		if (!opened || !close_on_escape_key || typeof CloseWatcher === 'undefined') return;
-		const alone =
-			watching === 0 && !hasOpenOverlay() && !document.querySelector('dialog[open]');
-		if (!navigator.userActivation?.isActive && !alone) return;
-		const watcher = new CloseWatcher();
-		watching++;
-		watcher.onclose = () => {
+		if (!opened || !close_on_outside_click) return;
+		const mark = overlaysOpenedSoFar();
+		function onPress(e: PointerEvent) {
+			if (!e.isPrimary || !isTouchPress(e)) return;
+			if (!opened || !popoverElement) return;
+			if ((open_on_hover || open_on_focus) && !forcedOpened) return;
+			if (disable_initial_focus && ref_element && isTyping()) return;
+			const path = e.composedPath();
+			if (path.includes(popoverElement) || (ref_element && path.includes(ref_element)))
+				return;
+			let highest = -1;
+			const open_ones = document.querySelectorAll<HTMLElement>('[data-popover-index]');
+			for (const el of Array.from(open_ones)) {
+				if (path.includes(el)) return;
+				highest = Math.max(highest, +(el.dataset.popoverIndex || '0'));
+			}
+			if (highest > popoverIndex || overlayOpenedSince(mark)) return;
+			swallowPress(e);
+			willOpen = false;
 			opened = false;
 			forcedOpened = false;
-		};
+			stopMouseDownListener();
+		}
+		// Not before the press that opened it is over
+		const timeout = setTimeout(() =>
+			window.addEventListener('pointerdown', onPress, true),
+		);
 		return () => {
-			watching--;
-			watcher.destroy();
+			clearTimeout(timeout);
+			window.removeEventListener('pointerdown', onPress, true);
 		};
+	});
+
+	// Android's Back closes an open popover instead of leaving the page (see
+	// `watchClose`). One that ignores Escape ignores Back too.
+	$effect(() => {
+		if (!opened || !close_on_escape_key) return;
+		return untrack(() =>
+			watchClose(() => {
+				opened = false;
+				forcedOpened = false;
+			}),
+		);
 	});
 
 	// Handle the popover opening and closing when the ref element is hovered over

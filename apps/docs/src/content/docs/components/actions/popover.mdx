@@ -222,6 +222,7 @@ ${'  '}${'  '}<p style="width: 240px">Stays inside the window.</p>
 - Focus trap via `focusTrap` from `@delightstack/utilities` keeps Tab cycling within the popover
 - A click-opened popover focuses its first control as it opens, or the control marked current (`aria-current`, as a `ListItem` with `active` is), so a menu opens on its current choice
 - Escape key closes the popover (respects nested popovers -- closes innermost first)
+- With a finger or a pen, the press that closes a click-opened popover does nothing else: what is under it isn't clicked, and the page never sees the `pointerdown`. The trigger and other open popovers still answer. Popovers opened by hover or focus, and everything with a mouse, close along with whatever is pressed
 - Android's Back closes an open popover, innermost first, instead of leaving the page (in browsers with `CloseWatcher`, and not with `close_on_escape_key={false}`)
 - Focus returns to the trigger element on close
 - With `open_on_click`, the trigger gets `aria-expanded` and `aria-controls` pointing at the panel

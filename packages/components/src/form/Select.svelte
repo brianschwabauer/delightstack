@@ -21,6 +21,7 @@
 	import { AsyncChange } from './async-change.svelte.js';
 	import { filterOptions } from './select-filter.js';
 	import { onFormReset } from './form-reset.js';
+	import { isTouchPress, swallowPress } from '../actions/swallow-press.js';
 	import SaveStatus from './SaveStatus.svelte';
 	import { scale } from 'svelte/transition';
 	import { flip } from 'svelte/animate';
@@ -877,16 +878,18 @@
 		}),
 	);
 
-	/* Close when a pointer goes down outside the component while open. */
+	/* Close when a pointer goes down outside the component while open. A finger or pen
+	   press does nothing else, as with a native select's list. */
 	$effect(() => {
 		if (!open) return;
-		function onDocPointerDown(e: PointerEvent) {
+		function onPointerDown(e: PointerEvent) {
 			if (selectElement && !selectElement.contains(e.target as Node)) {
+				if (e.isPrimary && isTouchPress(e)) swallowPress(e);
 				closeDropdown();
 			}
 		}
-		document.addEventListener('pointerdown', onDocPointerDown, true);
-		return () => document.removeEventListener('pointerdown', onDocPointerDown, true);
+		window.addEventListener('pointerdown', onPointerDown, true);
+		return () => window.removeEventListener('pointerdown', onPointerDown, true);
 	});
 
 	/** The id of the highlighted option, for aria-activedescendant */

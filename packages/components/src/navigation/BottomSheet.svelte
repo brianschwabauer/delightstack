@@ -7,6 +7,7 @@
 	} from '@delightstack/utilities';
 	import { portal } from '../actions/Portal.svelte';
 	import { scrollbar } from '../actions/scrollbar.js';
+	import { watchClose } from '../actions/close-watcher.js';
 	import { registerOverlay } from '../actions/overlay-stack.js';
 
 	/**
@@ -57,7 +58,7 @@
 		 */
 		morph_range = undefined as undefined | [number, number],
 
-		/** Whether the sheet can be dismissed by dragging down, the backdrop, or Escape */
+		/** Whether the sheet can be dismissed by dragging down, the backdrop, Escape, or Android's Back */
 		dismissible = true,
 
 		/**
@@ -70,6 +71,16 @@
 
 		/** Whether to lock body scroll while the sheet is open */
 		blocking = true,
+
+		/**
+		 * Whether the content scrolls in place at every snap point. By default it scrolls
+		 * only while the sheet is fully open, and a drag anywhere on a lower sheet moves
+		 * the sheet. With this, the content scrolls inside the part of the sheet that
+		 * shows, and only the handle, the header, or pulling down from the content's top
+		 * moves the sheet. For content people work in at a low snap (an inspector, a form)
+		 * rather than pull up to read.
+		 */
+		scroll_in_place = false,
 
 		/** Heading at the top of the sheet, which also names it. For anything more, use `header` */
 		title = '',
@@ -121,15 +132,21 @@
 
 	// --- Tuning constants ---
 	const DRAG_THRESHOLD = 4; // px of movement before a press becomes a drag
-	const FLICK_VELOCITY = 0.4; // px/ms that counts as a fast swipe
+	const COAST_MS = 250; // a release carries on at its speed for this long, and settles nearest there
+	const INTENT_PX = 60; // a pull this far in one direction means the next snap that way
+	const STILL_VELOCITY = 0.05; // px/ms under which a finger isn't moving
+	const CLOSING_VELOCITY = 0.15; // px/ms downward that closes a sheet pulled below its lowest snap
+	const VELOCITY_WINDOW = 80; // ms of movement the release speed is measured over
 	const FLICK_STALE_MS = 100; // a finger still this long before lifting isn't flicking
-	const DISMISS_FACTOR = 0.5; // release below this fraction of the lowest snap dismisses
+	const DISMISS_FACTOR = 0.5; // settling below this fraction of the lowest snap dismisses
 	const RUBBER = 0.15; // resistance when overscrolling past the top
 
 	// --- Element refs ---
 	let panel_el = $state<HTMLElement | undefined>();
 	let backdrop_el = $state<HTMLElement | undefined>();
 	let content_el = $state<HTMLElement | undefined>();
+	/** With `scroll_in_place`, the content's own box inside the scroller */
+	let inner_el = $state<HTMLElement | undefined>();
 
 	// --- Position state ---
 	/** How many pixels of the sheet are revealed from the bottom (0 = hidden). */
@@ -151,11 +168,14 @@
 	let drag_from_handle = false;
 	/** What a press in the content would scroll: the content, or a scroller inside it. */
 	let press_scroller: HTMLElement | null = null;
+	/** Whether the press is on something that scrolls sideways (a row of pages) */
+	let on_sideways = false;
+	let start_x = 0;
 	let start_y = 0;
 	let start_offset = 0;
-	let last_y = 0;
 	let last_t = 0;
-	let velocity = 0; // px/ms, positive = moving up
+	/** The last moves of the finger, for the speed it lets go at */
+	let samples: { t: number; y: number }[] = [];
 
 	// --- Easings (mirror svelte/easing without the import) ---
 	const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
@@ -200,6 +220,8 @@
 			: clamp(Math.round(default_snap), 0, sorted_snaps.length - 1),
 	);
 	const at_max = $derived(max_offset > 0 && offset >= max_offset - 1);
+	/** Whether a finger on the content scrolls it, where the sheet stands now */
+	const content_scrolls = $derived(scroll_in_place || at_max);
 	/**
 	 * Lowest offset the sheet may be dragged to. Dismissible sheets can travel
 	 * all the way down to 0; non-dismissible sheets are clamped at their lowest
@@ -253,6 +275,59 @@
 		ro.observe(panel_el);
 		container_h = panel_el.clientHeight;
 		return () => ro.disconnect();
+	});
+
+	// --- Scrolling in place ---
+	// The panel is as tall as its content at every snap, and its lower part hangs off
+	// screen. So the content gets that hidden height as room below it: its last line
+	// scrolls up to the edge of the screen, and `scrollIntoView` (through the scroll
+	// padding) stops there too. The room changes only as a move starts or ends, never
+	// while the sheet follows a finger.
+	/** The whole content's height, and how far down the panel it starts */
+	let inner_h = $state(0);
+	let content_top = $state(0);
+	/** The panel's height with all of its content, which the room below must not add to */
+	const natural_h = $derived(
+		scroll_in_place && inner_h
+			? Math.min(content_top + inner_h, top_snap_h, viewport_h || Infinity)
+			: undefined,
+	);
+	/** The height of the panel below the edge of the screen, as room under the content */
+	let hidden_h = $state(0);
+	$effect(() => {
+		if (!scroll_in_place || !inner_el || !content_el) return;
+		const inner = inner_el;
+		const content = content_el;
+		const measure = () => {
+			inner_h = inner.offsetHeight;
+			content_top = content.offsetTop;
+		};
+		const ro = new ResizeObserver(measure);
+		ro.observe(inner);
+		// The header above it, which moves it down as it grows
+		const parts = Array.from(panel_el?.children ?? []);
+		for (const el of parts) if (el !== content) ro.observe(el);
+		measure();
+		return () => ro.disconnect();
+	});
+	/** The room the content needs with the sheet at a height */
+	const hiddenAt = (height: number) => Math.max(0, (natural_h ?? 0) - height);
+	// At rest the room fits the snap. On the way down it is made at once, so there is
+	// never too little; on the way up it goes once the sheet is there.
+	$effect(() => {
+		if (!scroll_in_place || dragging || animating) return;
+		hidden_h = hiddenAt(snap_heights[current_snap] ?? 0);
+	});
+	/**
+	 * Pulled up with the content scrolled to its end, the end would leave the edge of the
+	 * screen and the room below it come into view: scroll back as much as the sheet rises.
+	 */
+	$effect(() => {
+		const visible_h = offset - content_top;
+		if (!scroll_in_place || !content_el || !(dragging || animating)) return;
+		const most = Math.max(0, untrack(() => inner_h) - visible_h);
+		if (untrack(() => hidden_h) > 0 && content_el.scrollTop > most)
+			content_el.scrollTop = most;
 	});
 
 	// --- Body scroll lock ---
@@ -385,6 +460,11 @@
 			animating = false;
 			const from = untrack(() => offset);
 			if (from === target) return resolve();
+			if (scroll_in_place && target > 0)
+				hidden_h = Math.max(
+					untrack(() => hidden_h),
+					untrack(() => hiddenAt(target)),
+				);
 			if (prefersReducedMotion()) {
 				offset = target;
 				return resolve();
@@ -449,6 +529,18 @@
 		}
 		return false;
 	}
+	/** Whether something between a press and the content scrolls sideways, or the content itself */
+	function scrollsSideways(target: EventTarget | null) {
+		let el = target instanceof Element ? target : null;
+		while (el && el !== panel_el) {
+			if (el.scrollWidth > el.clientWidth + 1) {
+				const overflow = getComputedStyle(el).overflowX;
+				if (overflow === 'auto' || overflow === 'scroll') return true;
+			}
+			el = el.parentElement;
+		}
+		return false;
+	}
 	const scrolledFromTop = () => (press_scroller?.scrollTop ?? 0) > 0;
 
 	function onPanelPointerDown(e: PointerEvent) {
@@ -462,7 +554,7 @@
 		press_scroller = drag_from_content ? scrollerFor(e.target) : null;
 
 		// Already scrolled down inside the content: let the browser scroll it.
-		if (drag_from_content && at_max && scrolledFromTop()) {
+		if (drag_from_content && content_scrolls && scrolledFromTop()) {
 			drag_mode = 'native';
 			return;
 		}
@@ -470,10 +562,12 @@
 		cancelAnimation();
 		active_pointer = e.pointerId;
 		drag_mode = 'pending';
-		start_y = last_y = e.clientY;
+		on_sideways = e.pointerType !== 'mouse' && scrollsSideways(e.target);
+		start_x = e.clientX;
+		start_y = e.clientY;
+		samples = [{ t: e.timeStamp, y: e.clientY }];
 		start_offset = untrack(() => offset);
 		last_t = e.timeStamp;
-		velocity = 0;
 
 		// Capture phase: an element under the finger may stop the event (a
 		// Popover trigger stops its pointerup), and a press whose end the sheet
@@ -497,14 +591,22 @@
 		}
 
 		const total = start_y - e.clientY; // positive = moved up
-		const dt = Math.max(1, e.timeStamp - last_t);
-		velocity = (last_y - e.clientY) / dt;
-		last_y = e.clientY;
 		last_t = e.timeStamp;
+		samples.push({ t: e.timeStamp, y: e.clientY });
+		while (samples.length > 2 && e.timeStamp - samples[0].t > VELOCITY_WINDOW)
+			samples.shift();
 
 		if (drag_mode === 'pending') {
+			// A swipe along a row that scrolls sideways is the browser's, however much
+			// the finger drifts on the way
+			const across = Math.abs(e.clientX - start_x);
+			if (on_sideways && across >= DRAG_THRESHOLD && across >= Math.abs(total)) {
+				teardownPointer();
+				settle();
+				return;
+			}
 			if (Math.abs(total) < DRAG_THRESHOLD) return;
-			if (drag_from_content && at_max) {
+			if (drag_from_content && content_scrolls) {
 				const pulling_down = total < 0;
 				if (pulling_down && !scrolledFromTop()) {
 					drag_mode = 'sheet';
@@ -537,7 +639,9 @@
 		// The browser took the gesture (it started a scroll or a zoom), or the
 		// finger came to rest before lifting: either way it isn't a flick, so
 		// settle on the nearest snap.
-		if (e.type === 'pointercancel' || e.timeStamp - last_t > FLICK_STALE_MS) velocity = 0;
+		const cancelled = e.type === 'pointercancel';
+		const velocity =
+			cancelled || e.timeStamp - last_t > FLICK_STALE_MS ? 0 : releaseVelocity();
 		const mode = drag_mode;
 		const tapped_handle =
 			drag_from_handle && Math.abs(start_y - e.clientY) < DRAG_THRESHOLD;
@@ -545,7 +649,7 @@
 
 		if (mode === 'sheet') {
 			dragging = false;
-			releaseToSnap();
+			releaseToSnap(velocity, cancelled ? 0 : offset - start_offset);
 		} else if (mode === 'pending' && tapped_handle) {
 			toggleSnap();
 		} else {
@@ -564,28 +668,40 @@
 		drag_mode = 'none';
 	}
 
-	function releaseToSnap() {
-		const speed = Math.abs(velocity);
-		const moving_down = velocity < 0;
-		const nearest = nearestSnapIndex(offset);
-
-		if (speed > FLICK_VELOCITY) {
-			if (moving_down) {
-				if (nearest <= 0) dismiss();
-				else snapTo(nearest - 1);
-			} else {
-				snapTo(Math.min(nearest + 1, snap_heights.length - 1));
-			}
-			return;
-		}
-
-		if (dismissible && offset < (snap_heights[0] ?? 0) * DISMISS_FACTOR) dismiss();
-		else snapTo(nearest);
+	/** How fast the finger was going as it let go, in px/ms, positive upward */
+	function releaseVelocity() {
+		const first = samples[0];
+		const last = samples[samples.length - 1];
+		if (!first || !last || last.t <= first.t) return 0;
+		return (first.y - last.y) / (last.t - first.t);
 	}
 
 	/**
-	 * Fully open, the content scrolls natively (`touch-action: pan-y`), so a
-	 * finger pulling down from its top would start a native pan: the browser
+	 * Where a let-go sheet settles: the snap nearest to where its speed would carry it
+	 * (closed counts as one, for a dismissible sheet). Short of that, a clear pull in one
+	 * direction means the next snap that way, unless the finger had turned back. Pulled
+	 * below its lowest snap it closes only while still moving down, so a slow tug doesn't
+	 * lose what is in it.
+	 */
+	function releaseToSnap(velocity: number, pulled: number) {
+		const from = nearestSnapIndex(start_offset);
+		const lowest = snap_heights[0] ?? 0;
+		const coasted = offset + velocity * COAST_MS;
+		if (dismissible && coasted < lowest * DISMISS_FACTOR) return dismiss();
+
+		const nearest = nearestSnapIndex(coasted);
+		const direction = Math.sign(pulled);
+		const turned_back = velocity * direction < -STILL_VELOCITY;
+		if (nearest !== from || Math.abs(pulled) < INTENT_PX || turned_back)
+			return snapTo(nearest);
+		if (from + direction >= 0) return snapTo(from + direction);
+		if (dismissible && velocity < -CLOSING_VELOCITY) return dismiss();
+		snapTo(from);
+	}
+
+	/**
+	 * Where the content scrolls natively (`touch-action: pan-y`), a
+	 * finger pulling down from its top would start a native pan too: the browser
 	 * cancels the pointer and the sheet never follows. Cancelling the touch
 	 * move keeps the gesture ours, so the sheet tracks the finger like it
 	 * does from the handle. Pointer events come before their touch events,
@@ -597,7 +713,10 @@
 			e.preventDefault();
 			return;
 		}
-		if (drag_mode !== 'pending' || !drag_from_content || !at_max) return;
+		if (drag_mode !== 'pending' || !drag_from_content || !content_scrolls) return;
+		// Not before it is clear which way a swipe on a sideways row goes: a cancelled
+		// first move would stop the row from scrolling
+		if (on_sideways) return;
 		const pulling_down = e.touches[0].clientY > start_y;
 		if (pulling_down && !scrolledFromTop()) e.preventDefault();
 	}
@@ -618,6 +737,17 @@
 			entry.release();
 			if (overlay === entry) overlay = undefined;
 		};
+	});
+
+	// Android's Back closes the sheet instead of leaving the page (see `watchClose`)
+	$effect(() => {
+		if (!open || !dismissible) return;
+		return untrack(() =>
+			watchClose(() => {
+				if (!overlay?.isTop()) return false;
+				dismiss();
+			}, 1),
+		);
 	});
 
 	function onKeyDown(e: KeyboardEvent) {
@@ -699,6 +829,7 @@
 		<div
 			bind:this={panel_el}
 			class="panel"
+			style:height={natural_h ? `${natural_h}px` : undefined}
 			role="dialog"
 			aria-modal={blocking ? 'true' : undefined}
 			aria-label={aria_label}
@@ -730,9 +861,20 @@
 			<div
 				bind:this={content_el}
 				class="content"
-				style:touch-action={at_max ? 'pan-y' : 'pan-x'}
-				{@attach scrollbar()}>
-				{@render children?.(morph)}
+				class:in-place={scroll_in_place}
+				style:touch-action={content_scrolls ? 'pan-y' : 'pan-x'}
+				style:--_hidden={hidden_h ? `${hidden_h}px` : undefined}
+				{@attach scrollbar({
+					track_insets: () =>
+						untrack(() => (scroll_in_place ? { bottom: hidden_h } : {})),
+				})}>
+				{#if scroll_in_place}
+					<div bind:this={inner_el} class="inner">
+						{@render children?.(morph)}
+					</div>
+				{:else}
+					{@render children?.(morph)}
+				{/if}
 			</div>
 		</div>
 	</div>
@@ -854,6 +996,18 @@
 		overflow-x: hidden;
 		overscroll-behavior: contain;
 		padding-bottom: env(safe-area-inset-bottom);
+		&.in-place {
+			/* The part of the sheet below the screen: see `hidden_h` */
+			padding-bottom: var(--_hidden, 0px);
+			scroll-padding-bottom: var(--_hidden, 0px);
+			/* Changing that room must not move what is being read */
+			overflow-anchor: none;
+			> .inner {
+				/* Its children's margins count as its height */
+				display: flow-root;
+				padding-bottom: env(safe-area-inset-bottom);
+			}
+		}
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.backdrop {

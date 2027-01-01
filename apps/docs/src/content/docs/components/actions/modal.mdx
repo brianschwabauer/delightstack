@@ -87,7 +87,7 @@ ${'  '}<p>Document content...</p>
 
 ### Custom Width and Height
 
-Override the default sizing with explicit CSS values. They apply from 768px up; on a phone the modal fills the screen.
+Override the default sizing with explicit CSS values. They apply from 768px up; on a phone a modal with a `height` fills the screen.
 
 <ComponentPreview code={`<Modal bind:open title="Wide Modal" width="800px" height="500px">
 ${'  '}<p>This modal has a custom size of 800x500px.</p>
@@ -136,7 +136,7 @@ Animate the modal from a specific trigger element for a connected spatial experi
 |------|------|---------|-------------|
 | `open` | `boolean` | `false` | Controls visibility (`$bindable()`) |
 | `title` | `string` | `''` | Modal title text |
-| `closable` | `boolean` | `true` | Allow closing via Escape key and backdrop click |
+| `closable` | `boolean` | `true` | Allow closing: the close button, the Escape key, a backdrop click, Android's Back, and swiping a phone's sheet down |
 | `disable_close_icon` | `boolean` | `false` | Hide the X close button |
 | `modal_id` | `string` | `''` | The dialog element's `id` |
 | `width` | `string` | `''` | Explicit CSS width (desktop) |
@@ -168,6 +168,16 @@ Animate the modal from a specific trigger element for a connected spatial experi
 | `onclose` | none | Fires when the modal is being closed. Return `false` to prevent it. |
 | `onbackdropclick` | none | Fires when the backdrop overlay is clicked |
 
+## On a Phone
+
+Under 768px a small modal is a bottom sheet as tall as its content: the page shows behind it, a handle sits at its top, and the title bar stays at the foot, in reach of a thumb. Swiping it down closes it through the same path as the close button, so an `onclose` that returns `false` sends it back up. Content that grows makes the sheet taller.
+
+A modal whose content needs more than two thirds of the screen fills the screen instead, without the handle and the swipe. So does a sheet that outgrows that height while it is open, until it closes, and any modal with a `height`. Alerts stay small centered cards.
+
+Buttons placed straight in the footer fill its width on a phone: one takes the whole line, two share it.
+
+The sheet stays above the on-screen keyboard.
+
 ## Accessibility
 
 - `role="dialog"` with `aria-modal="true"`
@@ -175,6 +185,7 @@ Animate the modal from a specific trigger element for a connected spatial experi
 - The close button is named "Close"
 - Focus trap via `focusTrap` from `@delightstack/utilities` (Tab cycles within modal only)
 - Focus moves into the modal as it opens: to an element marked `autofocus`, otherwise the dialog itself, which reads its name without raising a phone keyboard. On close it goes back to the opener, or near where the opener was when it's gone
+- Android's Back closes it instead of leaving the page (when `closable`, in browsers with `CloseWatcher`)
 - Escape key dismissal (when `closable` is true). With dialogs, sheets or a command palette stacked, Escape closes only the top one, and an Escape a control inside already handled (a Select closing its dropdown) is left alone
 - Body scroll is locked while the modal is open (`html { overflow: hidden }`)
 - Backdrop has a blur effect for visual depth

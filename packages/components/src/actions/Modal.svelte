@@ -21,9 +21,9 @@
 </script>
 
 <script lang="ts">
-	import { crossfade, fade, scale } from 'svelte/transition';
+	import { crossfade, fade, scale, type TransitionConfig } from 'svelte/transition';
 	import { quartOut } from 'svelte/easing';
-	import { type Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import {
 		focusTrap,
 		generateID,
@@ -33,7 +33,8 @@
 	} from '@delightstack/utilities';
 	import Button from './Button.svelte';
 	import { scrollbar } from './scrollbar.js';
-	import { registerOverlay } from './overlay-stack.js';
+	import { watchClose } from './close-watcher.js';
+	import { overlayCount, registerOverlay } from './overlay-stack.js';
 
 	let {
 		/** Title text displayed as the dialog header */
@@ -42,7 +43,10 @@
 		/** Determines whether the dialog is open or not */
 		open = $bindable(false) as boolean,
 
-		/** Determines whether the dialog can be conventially closed using the escape key or backdrop click. */
+		/**
+		 * Determines whether the dialog can be conventially closed: the close button, the
+		 * Escape key, a backdrop click, Android's Back, or swiping a phone's sheet down.
+		 */
 		closable = true,
 
 		/** Whether the close icon should be hidden or not */
@@ -54,7 +58,11 @@
 		/** The CSS string width of the modal (when on desktop) */
 		width = '',
 
-		/** The CSS string height of the modal (when on desktop) */
+		/**
+		 * The CSS string height of the modal (when on desktop). On a phone it only says
+		 * that the dialog wants a height of its own: it always fills the screen, where a
+		 * small one without is a bottom sheet as tall as its content.
+		 */
 		height = '',
 
 		/** The CSS string maximum width of the modal (when on desktop) */
@@ -128,10 +136,39 @@
 	const titleId = `modal-title-${generateID({ length: 6 })}`;
 	const easing = (t: number, factor = 0.5) => quartOut(t) * factor + (1 - factor);
 	let _open = $state(open);
+	/** How many overlays it opened over: its backdrop covers them, and not only the page */
+	let depth = $state(open ? overlayCount() : 0);
+
+	/** An alert is a question, not a page: a small centered card at every width */
+	const is_card = $derived(class_name.split(' ').includes('alert-modal'));
+	/** Under 768px: the width where the dialog takes the phone layout */
+	const isPhone = () =>
+		typeof matchMedia !== 'undefined' && matchMedia('(max-width: 767px)').matches;
+	/** A sheet taller than this much of the screen is a page: it gets all of it */
+	const SHEET_MAX = 0.66;
+	/** Its content is too tall for a sheet. Stays so until it closes, whatever the content does */
+	let is_big = $state(false);
+	/** On a phone: a bottom sheet as tall as its content, rather than the whole screen */
+	const is_sheet = $derived(!height && !is_card && !is_big);
+	/** What `is_big` is about to be, known before the first frame (a transition can't write state) */
+	let opens_big = false;
+	/** Whether it opens and closes by sliding over the bottom edge */
+	const slides = () => is_sheet && !opens_big && isPhone();
+	/** A sheet that fills what the keyboard leaves of the screen looks like a full-screen dialog */
+	let is_full = $state(false);
+	/** How far a finger has pulled the sheet down, in px */
+	let swiped = $state(0);
+	/** A let-go sheet is on its way back up */
+	let springing = $state(false);
+
 	$effect(() => listenForLastClickedElement());
 	$effect(() => {
 		if (open === _open) return;
 		const target = transition_target || lastClickedElement;
+		if (open) {
+			is_big = opens_big = false;
+			depth = overlayCount();
+		}
 		if (target && open) send(target, { key: 'modal' });
 		_open = open;
 	});
@@ -156,13 +193,40 @@
 	const prefersReducedMotion = () =>
 		typeof matchMedia !== 'undefined' &&
 		matchMedia('(prefers-reduced-motion: reduce)').matches;
+	/* A sheet comes up from the bottom edge, where it rests, and goes back there: one that
+	   grew out of its trigger crossed the whole screen to do it. */
+	function slide(node: HTMLElement, from: number, duration: number): TransitionConfig {
+		const body = node.querySelector<HTMLElement>(':scope > .body');
+		const height = body?.offsetHeight || window.innerHeight;
+		return {
+			duration,
+			easing: quartOut,
+			css: (t) => `translate: 0 ${from + (height - from) * (1 - t)}px`,
+		};
+	}
 	function modalIn(node: HTMLElement, params: { key: string }) {
-		return prefersReducedMotion() ? fade(node, { duration: 150 }) : receive(node, params);
+		const body = node.querySelector<HTMLElement>(':scope > .body');
+		opens_big =
+			is_sheet &&
+			isPhone() &&
+			!!body &&
+			body.offsetHeight > node.clientHeight * SHEET_MAX;
+		if (prefersReducedMotion()) return fade(node, { duration: 150 });
+		const grow = receive(node, params);
+		if (!slides()) return grow;
+		// Takes the trigger that was sent, or the next dialog would grow out of it
+		grow();
+		return slide(node, 0, 420);
 	}
 	function modalOut(node: HTMLElement) {
-		return prefersReducedMotion()
-			? fade(node, { duration: 100 })
+		if (prefersReducedMotion()) return fade(node, { duration: 100 });
+		// From where a swipe left it
+		return slides()
+			? slide(node, swiped, 260)
 			: scale(node, { duration: 100, start: 0.75 });
+	}
+	function backdropOut(node: HTMLElement) {
+		return fade(node, { duration: slides() && !prefersReducedMotion() ? 240 : 120 });
 	}
 
 	// Set when close() already notified onclose, so the unmount notification
@@ -198,7 +262,231 @@
 		close();
 	}
 
+	// Android's Back closes the dialog instead of leaving the page (see `watchClose`). Not
+	// while something is open over it, and not when `onclose` refuses.
+	$effect(() => {
+		if (!_open || !closable) return;
+		return untrack(() =>
+			watchClose(() => {
+				if (overlay?.isTop()) close();
+				return !_open;
+			}, 1),
+		);
+	});
+
 	let modal_el = $state<HTMLElement | undefined>(undefined);
+	let body_el = $state<HTMLElement | undefined>(undefined);
+	let backdrop_el = $state<HTMLElement | undefined>(undefined);
+
+	/** What the sheet has at its top that the full screen doesn't (the handle), at most, in px */
+	const HANDLE_ROOM = 24;
+
+	/**
+	 * A sheet follows its content: when that grows or shrinks (a list arrives, an error
+	 * shows), the top edge glides to its new height instead of jumping there. One that
+	 * outgrows a sheet glides to the top and turns into the full-screen dialog. A screen
+	 * that changed size (the keyboard) is followed at once, and doesn't make a small
+	 * dialog a big one.
+	 */
+	$effect(() => {
+		if (!modal_el || !body_el || !is_sheet) return;
+		const modal = modal_el;
+		const body = body_el;
+		if (isPhone() && body.offsetHeight > modal.clientHeight * SHEET_MAX) {
+			opens_big = is_big = true;
+			return;
+		}
+		let shown_h = body.offsetHeight;
+		let screen_h = modal.clientHeight;
+		/** The screen without the keyboard */
+		let tallest = screen_h;
+		let screen_w = modal.clientWidth;
+		let gliding: Animation | undefined;
+		const fills = (content_h: number) =>
+			content_h + (untrack(() => is_full) ? HANDLE_ROOM : 0) >= screen_h - 1;
+		is_full = fills(shown_h);
+
+		const observer = new ResizeObserver(() => {
+			const resized = modal.clientHeight !== screen_h;
+			screen_h = modal.clientHeight;
+			// A phone that was turned has another screen
+			tallest = modal.clientWidth === screen_w ? Math.max(tallest, screen_h) : screen_h;
+			screen_w = modal.clientWidth;
+			if (gliding && !resized) return; // its own steps
+			gliding?.cancel();
+			follow(!resized);
+		});
+		function follow(glide: boolean) {
+			gliding = undefined;
+			const from = shown_h;
+			shown_h = body.offsetHeight;
+			const outgrown = isPhone() && shown_h > tallest * SHEET_MAX;
+			if (outgrown && (!glide || prefersReducedMotion())) return void (is_big = true);
+			if (outgrown) shown_h = screen_h;
+			const will_fill = fills(shown_h);
+			if (
+				!glide ||
+				Math.abs(shown_h - from) < 2 ||
+				!isPhone() ||
+				prefersReducedMotion()
+			) {
+				is_full = will_fill;
+				return;
+			}
+			// Square corners only once it is up there
+			if (!will_fill) is_full = false;
+			gliding = body.animate([{ height: `${from}px` }, { height: `${shown_h}px` }], {
+				duration: 300,
+				easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+			});
+			// The content may have changed again on the way
+			gliding.onfinish = () => (outgrown ? (is_big = true) : follow(true));
+		}
+		observer.observe(body);
+		observer.observe(modal);
+		return () => {
+			observer.disconnect();
+			gliding?.cancel();
+		};
+	});
+
+	/**
+	 * iOS (and Android without `interactive-widget=resizes-content`) slides the keyboard
+	 * over the page without resizing it, so a dialog at the bottom edge ends up behind it.
+	 * Keep the dialog inside what the keyboard leaves visible.
+	 */
+	let visible = $state<{ top: number; bottom: number } | undefined>();
+	$effect(() => {
+		const viewport = window.visualViewport;
+		if (!_open || !viewport) return;
+		const update = () => {
+			// The backdrop covers the whole layout viewport
+			const layout_h = backdrop_el?.clientHeight ?? 0;
+			const covered = layout_h - viewport.height;
+			const has_keyboard = isPhone() && covered > 100 && viewport.scale < 1.05;
+			const had_keyboard = !!visible;
+			visible = has_keyboard
+				? {
+						top: viewport.offsetTop,
+						bottom: Math.max(0, covered - viewport.offsetTop),
+					}
+				: undefined;
+			if (!has_keyboard || had_keyboard) return;
+			requestAnimationFrame(() => {
+				const field = document.activeElement;
+				if (field && body_el?.contains(field)) field.scrollIntoView({ block: 'nearest' });
+			});
+		};
+		untrack(update);
+		viewport.addEventListener('resize', update);
+		viewport.addEventListener('scroll', update);
+		return () => {
+			viewport.removeEventListener('resize', update);
+			viewport.removeEventListener('scroll', update);
+			visible = undefined;
+		};
+	});
+
+	/* ---- Swiping a sheet closed ---- */
+
+	const SWIPE_THRESHOLD = 4; // px before a touch is a swipe
+	const COAST_MS = 250; // a let-go sheet carries on at its speed for this long
+
+	/** Something with its own drag under the finger: a slider, a grip, a signature field */
+	function hasOwnDrag(target: Element) {
+		for (let el: Element | null = target; el && el !== modal_el; el = el.parentElement) {
+			if (el.hasAttribute('data-no-drag') || el.matches('input[type="range"]'))
+				return true;
+			if (getComputedStyle(el).touchAction === 'none') return true;
+		}
+		return false;
+	}
+	/** Whether the finger is on something scrolled down, which it scrolls back up first */
+	function isScrolled(target: Element) {
+		for (let el: Element | null = target; el && el !== modal_el; el = el.parentElement) {
+			if (el.scrollTop <= 0 || el.scrollHeight <= el.clientHeight + 1) continue;
+			if (/auto|scroll/.test(getComputedStyle(el).overflowY)) return true;
+		}
+		return false;
+	}
+
+	/* Touch events rather than pointer events: cancelling the first downward move is what
+	   keeps the browser from turning it into a scroll */
+	$effect(() => {
+		const modal = modal_el;
+		if (!modal || !is_sheet || !closable) return;
+		let start: { x: number; y: number } | undefined;
+		let samples: { t: number; y: number }[] = [];
+		let swiping = false;
+		/** From the title bar at the foot, where there is hardly any screen left to pull over */
+		let from_bar = false;
+
+		function onStart(e: TouchEvent) {
+			const target = e.target as Element;
+			if (e.touches.length !== 1) return onCancel();
+			// A dialog opened from inside this one has its own
+			if (is_full || !isPhone() || target.closest('.modal') !== modal) return;
+			if (hasOwnDrag(target) || isScrolled(target)) return;
+			const { clientX: x, clientY: y } = e.touches[0];
+			start = { x, y };
+			samples = [{ t: e.timeStamp, y }];
+			from_bar = !!target.closest('header.bar');
+		}
+		function onMove(e: TouchEvent) {
+			if (!start) return;
+			const { clientX, clientY } = e.touches[0];
+			const down = clientY - start.y;
+			if (!swiping) {
+				const across = Math.abs(clientX - start.x);
+				if (Math.max(Math.abs(down), across) < SWIPE_THRESHOLD) return;
+				// Up or sideways is the browser's: a scroll, a text selection
+				if (down <= across || !e.cancelable) return void (start = undefined);
+				swiping = true;
+				springing = false;
+			}
+			if (e.cancelable) e.preventDefault();
+			samples.push({ t: e.timeStamp, y: clientY });
+			while (samples.length > 2 && e.timeStamp - samples[0].t > 80) samples.shift();
+			swiped = Math.max(0, down);
+		}
+		function onEnd(e: TouchEvent) {
+			if (!swiping) return void (start = undefined);
+			// The finger lifts over a button: that is no tap
+			if (e.cancelable) e.preventDefault();
+			const first = samples[0];
+			const last = samples[samples.length - 1];
+			const still = e.timeStamp - last.t > 100 || last.t <= first.t;
+			const speed = still ? 0 : (last.y - first.y) / (last.t - first.t);
+			const far_enough = from_bar
+				? 24
+				: Math.max(80, Math.min(220, (body_el?.offsetHeight ?? 0) * 0.4));
+			if (swiped + speed * COAST_MS > far_enough) close();
+			onCancel();
+		}
+		/** Ends the swipe. A sheet that stays open (`onclose` may refuse) goes back up. */
+		function onCancel() {
+			start = undefined;
+			if (swiping && _open && swiped) {
+				springing = true;
+				swiped = 0;
+			}
+			swiping = false;
+		}
+
+		modal.addEventListener('touchstart', onStart, { passive: true });
+		modal.addEventListener('touchmove', onMove, { passive: false });
+		modal.addEventListener('touchend', onEnd, { passive: false });
+		modal.addEventListener('touchcancel', onCancel);
+		return () => {
+			modal.removeEventListener('touchstart', onStart);
+			modal.removeEventListener('touchmove', onMove);
+			modal.removeEventListener('touchend', onEnd);
+			modal.removeEventListener('touchcancel', onCancel);
+		};
+	});
+	const backdrop_opacity = $derived(
+		swiped ? Math.max(0, 1 - swiped / (body_el?.offsetHeight || 1)) : undefined,
+	);
 
 	/**
 	 * Content that asked for focus keeps it: an element inside that already has focus,
@@ -215,7 +503,9 @@
 		return modal_el.querySelector<HTMLElement>('[autofocus]') ?? modal_el;
 	}
 
-	function mountModal(node: HTMLElement) {
+	function mountModal(_node: HTMLElement) {
+		swiped = 0;
+		springing = false;
 		if (onopen) onopen();
 		return {
 			destroy: () => {
@@ -232,7 +522,17 @@
 {#if _open}
 	<div
 		class={['modal', class_name].filter(Boolean).join(' ')}
+		class:sheet={is_sheet}
+		class:full={is_sheet && is_full}
+		class:springing
 		{style}
+		style:--_depth={depth || undefined}
+		style:translate={swiped ? `0 ${swiped}px` : undefined}
+		style:top={visible ? `${visible.top}px` : undefined}
+		style:bottom={visible ? `${visible.bottom}px` : undefined}
+		ontransitionend={(e) => {
+			if (e.target === modal_el) springing = false;
+		}}
 		in:modalIn={{ key: 'modal' }}
 		out:modalOut
 		id={modal_id || undefined}
@@ -251,13 +551,18 @@
 		use:mountModal
 		{...rest}>
 		<div
+			bind:this={body_el}
 			class="body"
 			class:has-footer={!!(footer || footer_start || footer_end)}
+			class:has-bar={!!(title || header || header_start || header_end)}
 			style:--_width={width || undefined}
 			style:--_height={height || undefined}
 			style:--_max-width={max_width || undefined}
 			style:--_max-height={max_height || undefined}
 			{@attach scrollbar()}>
+			{#if is_sheet && closable}
+				<div class="handle" aria-hidden="true"></div>
+			{/if}
 			{#if (closable && !disable_close_icon) || title || header || header_start || header_end}
 				<header
 					class:bar={title || header || header_start || header_end}
@@ -307,7 +612,10 @@
 	</div>
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<div
+		bind:this={backdrop_el}
 		class="modal-bg"
+		style:--_depth={depth || undefined}
+		style:opacity={backdrop_opacity}
 		style:--modal-backdrop={backdrop_color || undefined}
 		style:cursor={closable ? 'pointer' : ''}
 		style:pointer-events={closable ? '' : 'none'}
@@ -319,7 +627,7 @@
 			close();
 		}}
 		in:fade={{ duration: 250, delay: 50 }}
-		out:fade={{ duration: 120 }}>
+		out:backdropOut>
 	</div>
 {/if}
 
@@ -355,7 +663,7 @@
 		   (a prose `> * + *` margin) can land on it; on a fixed, inset-0 box
 		   that margin shifts the whole layer and opens a strip of page. */
 		margin: 0;
-		z-index: var(--layer);
+		z-index: calc(var(--layer) + 2 * var(--_depth, 0));
 		top: 0;
 		left: 0;
 		bottom: 0;
@@ -367,6 +675,20 @@
 		align-content: center;
 		justify-content: center;
 		pointer-events: none;
+
+		@media (max-width: 767px) {
+			/* Not 100%, so a phone keyboard can shrink it by its insets */
+			height: auto;
+			/* As tall as its content, up to the whole screen, on the bottom edge. The
+			   title bar is pinned to this box, so it stays at the foot either way. */
+			&.sheet {
+				grid-template-rows: minmax(0, max-content);
+				align-content: end;
+			}
+			&.springing {
+				transition: translate 320ms cubic-bezier(0.22, 1, 0.36, 1);
+			}
+		}
 
 		/* No clip here: this box is the whole viewport and the panel never
 		   reaches its edges. A squircle clip on it made Chrome raster a
@@ -430,6 +752,12 @@
 				}
 				h2 {
 					font-size: 1.15rem;
+					/* A long title on its own ends in an ellipsis; beside actions the
+					   bar scrolls sideways */
+					max-width: calc(100% - 4rem);
+					overflow: hidden;
+					text-overflow: ellipsis;
+					white-space: nowrap;
 				}
 				&.bar {
 					/* What .body's bottom padding reserves for it */
@@ -469,8 +797,9 @@
 				}
 			}
 			@media (max-width: 767px) {
+				/* In line with the content above it */
 				&.no-close {
-					padding-inline-start: 0.75rem;
+					padding-inline-start: 1rem;
 				}
 			}
 			&:not(.bar) {
@@ -531,6 +860,29 @@
 			padding-top: max(1rem, env(safe-area-inset-top));
 			/* Clears the title bar pinned to the bottom edge */
 			padding-bottom: calc(4rem + env(safe-area-inset-bottom));
+			/* ...and so does a field that takes focus, with the footer if there is one */
+			scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));
+			&.has-footer {
+				scroll-padding-bottom: calc(9rem + env(safe-area-inset-bottom));
+			}
+			/* `:where`, so an app that gives the body a height of its own keeps it */
+			:where(.modal.sheet) > & {
+				height: auto;
+				max-height: 100%;
+			}
+			/* Short of the whole screen it is a sheet: rounded like BottomSheet, with its
+			   handle in the padding */
+			:where(.modal.sheet:not(.full)) > &:not(.has-bar) {
+				padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+			}
+			.modal.sheet:not(.full) > & {
+				padding-top: 1.5rem;
+				border-radius: var(--_radius) var(--_radius) 0 0;
+				@supports (corner-shape: squircle) {
+					border-radius: calc(var(--_radius) * var(--squircle-ratio, 2))
+						calc(var(--_radius) * var(--squircle-ratio, 2)) 0 0;
+				}
+			}
 			/* The actions dock on the title bar, wherever the content ends */
 			&.has-footer {
 				display: flex;
@@ -565,6 +917,26 @@
 		/* Corner inset for the styled-native fallback (pre-JS / no overlay) */
 		--scrollbar-track-inset: calc(var(--_radius, 10px) / 2);
 	}
+	.handle {
+		display: none;
+		@media (max-width: 767px) {
+			.modal.sheet:not(.full) & {
+				display: flex;
+				justify-content: center;
+				align-items: center;
+				height: 1.5rem;
+				margin: -1.5rem 0 0.5rem;
+				flex-shrink: 0;
+				&::before {
+					content: '';
+					width: 40px;
+					height: 5px;
+					border-radius: var(--radius-full, 9999px);
+					background-color: color-mix(in oklch, transparent, var(--color-text, #888) 38%);
+				}
+			}
+		}
+	}
 	/* Only there for the phone layout, where it pushes the footer down */
 	.content {
 		display: contents;
@@ -589,6 +961,20 @@
 			position: sticky;
 			bottom: 0;
 			z-index: 2;
+			/* One action fills the line and two share it. A label too long for its half
+			   takes a line of its own. */
+			flex-wrap: wrap;
+			> .spacer {
+				display: none;
+			}
+			> :global(.button:not(.icon)) {
+				flex: 1 1 calc(50% - 0.25rem);
+				max-width: none;
+			}
+			> :global(.button:not(.icon) > :is(button, a)) {
+				width: 100%;
+				max-width: none;
+			}
 		}
 		@media (min-width: 768px) {
 			/* The body drops its bottom padding when a footer is present (see
@@ -614,6 +1000,24 @@
 		background-color: var(--color-surface, var(--color-bg));
 		z-index: -1;
 		box-shadow: var(--_shadow);
+		@media (max-width: 767px) {
+			/* Full-screen content can end up to HANDLE_ROOM short of the top */
+			.modal.sheet.full > & {
+				height: auto;
+				margin-top: -24px;
+			}
+			.modal.sheet:not(.full) > & {
+				box-shadow:
+					var(--_shadow),
+					0 0 0 1px light-dark(transparent, var(--color-border));
+				border-radius: var(--_radius) var(--_radius) 0 0;
+				@supports (corner-shape: squircle) {
+					corner-shape: squircle;
+					border-radius: calc(var(--_radius) * var(--squircle-ratio, 2))
+						calc(var(--_radius) * var(--squircle-ratio, 2)) 0 0;
+				}
+			}
+		}
 		@media (min-width: 768px) {
 			/* Dark mode has no shadow (it blurs a dark edge); a 1px ring in the
 			   border color separates the panel from the page instead. */
@@ -637,7 +1041,7 @@
 		right: 0;
 		left: 0;
 		backdrop-filter: blur(15px);
-		z-index: var(--layer);
+		z-index: calc(var(--layer) + 2 * var(--_depth, 0));
 		&::after {
 			content: '';
 			background-color: var(--modal-backdrop, oklch(from var(--color-text) l c h / 0.2));
