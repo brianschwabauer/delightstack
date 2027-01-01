@@ -1,5 +1,13 @@
 # @delightstack/components
 
+## 3.2.1
+
+### Patch Changes
+
+- aaaa074: `Tree`: a node that `can_drop` refuses to put something in is outlined in red, not as one that takes it.
+- Updated dependencies [bbd1cae]
+  - @delightstack/styles@1.6.3
+
 ## 3.2.0
 
 ### Minor Changes
