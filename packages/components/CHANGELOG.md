@@ -1,5 +1,11 @@
 # @delightstack/components
 
+## 3.4.2
+
+### Patch Changes
+
+- 4351f39: Input: wrapped rows of chips (`multiple`) sit as far apart as the chips in a row do. They were up to twice as far apart. A one-row field keeps its height.
+
 ## 3.4.1
 
 ### Patch Changes
