@@ -3215,32 +3215,26 @@
 		/* A one-row field is exactly --_field-height in every density, with the row
 		   centered in it, so the resting label, a leading icon and the typed
 		   text share one center line (and a dense Input/Select/Button row still
-		   lands on one height). The padding centers the 1.9em .chip-input row;
-		   the floor keeps some air at very small height ratios. */
+		   lands on one height). Every row is one chip tall (--_chip-height), the
+		   text input's too, so wrapped rows sit as far apart as chips do side by
+		   side. The padding centers that row; the floor keeps some air at very
+		   small height ratios. */
+		--_chip-height: calc(var(--_font) * 1.53);
 		box-sizing: border-box;
 		min-height: var(--_field-height);
 		padding-block: max(
-			calc(var(--_font) * 0.25),
-			calc((var(--_field-height) - var(--_font) * 1.9) / 2)
+			calc(var(--_font) * 1.2 - var(--_chip-height) / 2),
+			calc((var(--_field-height) - var(--_chip-height)) / 2)
 		);
-	}
-
-	/* Invisible strut holding the first row at the .chip-input's 1.9em even
-	   once the input wraps to a later row. A row of chips alone is only a
-	   chip tall, which would start it at the top padding, into the floated
-	   label straddling the top edge. The negative margin cancels the gap so
-	   the strut takes no horizontal room. */
-	.chips::before {
-		content: '';
-		height: calc(var(--_font) * 1.9);
-		margin-inline-end: -0.4em;
 	}
 
 	.chip {
 		display: inline-flex;
 		align-items: center;
 		gap: 0.35em;
-		padding: 0.2em 0.3em 0.2em 0.7em;
+		box-sizing: border-box;
+		height: var(--_chip-height);
+		padding: 0 0.3em 0 0.7em;
 		border-radius: var(--radius-full, 999px);
 		background: var(--_chip-bg);
 		color: var(--_chip-text);
@@ -3254,8 +3248,8 @@
 
 	/* Dense leaves the least room above the row, so slim the chip to keep it
 	   clear of the floated label's descenders straddling the top edge. */
-	.input.dense .chip {
-		padding-block: 0.1em;
+	.input.dense .chips {
+		--_chip-height: calc(var(--_font) * 1.36);
 	}
 
 	.chip:active {
@@ -3335,6 +3329,9 @@
 		color: var(--_text);
 		padding: 0;
 		height: 1.9em;
+		/* Taller than a chip, for an easy target: what's over hangs into the gaps
+		   above and below, which keeps its row one chip tall. */
+		margin-block: calc((var(--_chip-height) - 1.9em) / 2);
 	}
 
 	.chip-input::placeholder {
