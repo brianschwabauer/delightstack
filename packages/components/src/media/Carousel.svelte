@@ -132,6 +132,10 @@
 		 * - `gesture_disabled` — true when the item has `disable_swipe` set
 		 *   (lets the renderer hide UI that would conflict with its own
 		 *   horizontal input).
+		 *
+		 * The snippet's outermost element fills the slide. When it wraps other
+		 * elements, the space around them is the lightbox's background: a click
+		 * there closes it, as it does beside an image.
 		 */
 		custom = undefined as
 			| Snippet<
@@ -313,6 +317,12 @@
 
 	/** The timestamp when the gesture/touch first started (on pointer down) */
 	let gestureStart = 0;
+
+	/**
+	 * Where the gesture's first pointer went down, while it can still be a click on the
+	 * background. Cleared once it moves away or a second finger joins.
+	 */
+	let backgroundPress: { x: number; y: number } | undefined;
 
 	/** Handles canceling an animation on the container element (in Safari only) */
 	let destroySafariAnimation = () => {};
@@ -1346,12 +1356,29 @@
 		}
 	}
 
+	/**
+	 * Whether the element is the empty space around a slide's content: the slide itself, or the
+	 * outermost element of a `custom` slide, which always fills the slide. An outermost element
+	 * with no elements inside it is the content itself (a canvas, an image, plain text).
+	 */
+	function isBackground(target: EventTarget | null) {
+		if (!(target instanceof Element)) return false;
+		if (target.classList.contains('item')) return true;
+		return (
+			list[index]?.type === 'custom' &&
+			!!target.parentElement?.classList.contains('item') &&
+			target.childElementCount > 0
+		);
+	}
+
 	/** Called when a multi-pointer interaction starts */
 	function onInteractionStart(e: PointerEvent) {
 		if (!viewport) return;
 		destroySafariAnimation();
 		gestureStart = e.timeStamp;
 		gestureEmitted = false;
+		backgroundPress =
+			!inline && isBackground(e.target) ? { x: e.clientX, y: e.clientY } : undefined;
 		if (!dragging) dragging = true;
 		document.removeEventListener('pointermove', onPointerMove);
 		document.removeEventListener('pointerup', onPointerUp);
@@ -1404,7 +1431,12 @@
 			['none', 'indeterminate', 'pinch-zoom'].includes(gesture || 'none');
 		const isDoubleTap = e.timeStamp - lastTapEvent < 300 && isTap;
 		if (isTap) lastTapEvent = e.timeStamp;
-		if (isTap) gesture = undefined;
+		// A click beside the content closes the lightbox. People hold a mouse button or a finger
+		// down longer than a quick tap, so only a long press or a real drag isn't one.
+		const isBackgroundClick =
+			!!backgroundPress && e.type === 'pointerup' && e.timeStamp - gestureStart < 600;
+		backgroundPress = undefined;
+		if (isTap || isBackgroundClick) gesture = undefined;
 
 		// Add inertia to the pan after the user lifts their finger
 		if (gesture === 'pinch-zoom') {
@@ -1498,18 +1530,10 @@
 			}
 		}
 
-		// Close the carousel if the user taps on the background
-		if (isTap && e.target) {
-			if ((e.target as HTMLElement).classList.contains('item')) {
-				if (!inline) {
-					setTimeout(() => {
-						close();
-					}, 0);
-				}
-			}
-		}
+		// Close the carousel if the user clicks on the background
+		if (isBackgroundClick) setTimeout(() => close(), 0);
 
-		if (isTap || isDoubleTap) animateContainer('reset');
+		if (isTap || isBackgroundClick) animateContainer('reset');
 
 		document.removeEventListener('pointermove', onPointerMove);
 		document.removeEventListener('pointerup', onPointerUp);
@@ -1740,6 +1764,12 @@
 		if (e.button === 2) return; // Ignore right clicks
 		const pointer = pointers[`${e.pointerId}`];
 		if (!pointer) return;
+		if (
+			backgroundPress &&
+			Math.hypot(e.clientX - backgroundPress.x, e.clientY - backgroundPress.y) > 8
+		) {
+			backgroundPress = undefined;
+		}
 		const offsetX = list[index]?.pages?.[list[index]?.page]?.offsetX || 0;
 		const offsetY = list[index]?.pages?.[list[index]?.page]?.offsetY || 0;
 		const x = e.clientX - viewportX - offsetX;
@@ -1824,6 +1854,7 @@
 		e.stopPropagation();
 
 		if (!Object.keys(pointers).length) onInteractionStart(e);
+		else backgroundPress = undefined; // a second finger: a pinch, not a click
 
 		// Handle if the pointer should be treated as two pointers (to simulate pinch to zoom on desktop)
 		if (e.ctrlKey) {
