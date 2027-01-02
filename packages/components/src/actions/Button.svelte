@@ -488,13 +488,18 @@
 
 	/** Without a `popover_placement` a menu lines up with the edge of the button that
 	 *  leaves it the most room: the start on the left half of the window, the end on
-	 *  the right half. */
+	 *  the right half. Worked out as it opens and kept as it closes: back to a default
+	 *  side then, the menu would jump there before its closing animation. */
+	let menu_side: PopoverPlacement = 'bottom-end';
 	const menu_placement = $derived.by((): PopoverPlacement => {
 		if (popover_placement) return popover_placement;
 		const trigger = dropdownActive ? dropdownTrigger : menuActive ? button_element : null;
-		if (!trigger) return 'bottom-end';
-		const { left, width } = trigger.getBoundingClientRect();
-		return left + width / 2 < window.innerWidth / 2 ? 'bottom-start' : 'bottom-end';
+		if (trigger) {
+			const { left, width } = trigger.getBoundingClientRect();
+			menu_side =
+				left + width / 2 < window.innerWidth / 2 ? 'bottom-start' : 'bottom-end';
+		}
+		return menu_side;
 	});
 
 	function closeMenu() {
