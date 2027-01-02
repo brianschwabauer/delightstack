@@ -1,5 +1,11 @@
 # @delightstack/components
 
+## 3.4.4
+
+### Patch Changes
+
+- 226230d: Button: a `menu` or `dropdown` stays where it opened while it closes. On the left half of the window it jumped to the button's other edge first, then played its closing animation there.
+
 ## 3.4.3
 
 ### Patch Changes
